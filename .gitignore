@@ -1,0 +1,7 @@
+/target/
+/.local/
+/artifacts/
+*.etl
+*.db
+*.db-shm
+*.db-wal
