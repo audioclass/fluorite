@@ -57,17 +57,25 @@ Synthetic regression requirements:
 
 Platform references: [Process V2](https://learn.microsoft.com/en-us/windows/win32/etw/process-v2), [ProcessTrace](https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-processtrace), [TDH](https://learn.microsoft.com/en-us/windows/win32/etw/retrieving-event-data-using-tdh).
 
-### Process-lifetime implementation (synthetic checks passed, elevated check pending)
+### Process-lifetime implementation
 
 The collector has an optional bounded attribution diagnostic using the legacy SystemTraceProvider process events in the same QPC clock as network events. It requests only ProcessId, UniqueProcessKey and ImageFileName via TDH. A process label is not a durable canonical application key: the diagnostic only accepts losslessly representable ASCII labels until path/Unicode corroboration is built. Start/stop/rundown reconciliation operates on event time. Ambiguous boundaries, missing identities, and exceeded buffers remain Unknown; verified plus Unknown decoded bytes must equal all decoded network bytes. An unreliable lifecycle window (event or metadata loss) is not assigned names.
 
-The synthetic suite passes PID reuse and delayed delivery, startup rundown and duplicate events, ambiguous boundaries, stale endings, missing endings, capacity exhaustion and metadata-loss cases. The live diagnostic is not qualified until the exact original loopback test, the startup process and four short-lived fixture clients pass; an aggregate-only normal workload audit then measures coverage. No named real history is stored at this stage.
+The synthetic suite passes PID reuse and delayed delivery, startup rundown and duplicate events, ambiguous boundaries, stale endings, missing endings, capacity exhaustion and metadata-loss cases. The exact original loopback test, startup process and four short-lived fixture clients passed the elevated live diagnostic. The ordinary-workload audit then measured lifetime coverage. No named real history is stored at this stage.
 
 ```powershell
 .\target\release\fluorite-collector.exe self-test
 .\target\release\fluorite-collector.exe attribution-test
 .\target\release\fluorite-collector.exe attribution-capture 60
 ```
+
+### Elevated live attribution validation
+
+On a Windows release build, the original 16 transport comparisons and the same 16 attribution-fixture comparisons all matched exact payload and endpoint expectations. The startup process and four short-lived clients had exact expected TX/RX sums, with 100% known-lifetime byte coverage and no metadata errors, ambiguity, flow or audit overflow, or ETW loss. The fixture took 1.752 seconds, with 21.17 MiB peak working set.
+
+An independent 60.650-second ordinary-traffic window passed accounting for 53,339 decoded network events. Known-lifetime byte coverage was 100%, with no metadata errors, unavailable labels, unsupported versions, truncation, buffer or event loss, or audit-cap overflow. The collector used 21.94 MiB peak working set, 17.85 MiB final working set, 4.02 MiB private bytes, and averaged 0.024% of the 16-logical-processor host. ETW allocated 33 x 64 KiB buffers separately.
+
+This is evidence for bounded process-lifetime correlation, not for durable canonical application identity, indefinite streaming, complete per-app history, loss-free arbitrary loads, or whole-product resource use. The next gate is corroborated full Unicode executable identity and bounded continuous collection before named persistence.
 
 ### Unprivileged history and writer validation
 
