@@ -91,3 +91,36 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo run -p fluorite-history --example history_bench --release --locked
 cargo run -p fluorite-history --example history_bench --release --locked -- --worker
 ```
+
+## Four-resolution timeline
+
+The original timeline implementation uses finalized, ordered one-second samples. Sparse per-app byte/event rows use internal numeric identities, with a separate all-traffic total computed from each simultaneous second. Independent per-tier totals and directional one-second peaks are updated transactionally with the sequence watermark; a sample is never double counted when zooming. Missing seconds and partial observations are distinct from fully observed zero traffic. A graph request selects a compatible aligned retained tier, returns at most 4,096 points, and refuses an unavailable fine range instead of inventing data. The UI is not yet built: smoothing must be presentation-only, with exact raw totals, resolution, peaks and coverage available to the user.
+
+| Resolution | Default maximum age | Provisional usage row cap |
+|---|---:|---:|
+| 1 second | 1 hour | 400,000 |
+| 5 seconds | 24 hours | 250,000 |
+| 1 minute | 30 days | 600,000 |
+| 1 hour | 366 days | 350,000 |
+
+Caps include total and application rows. Rows and coverage expire by whole buckets; coarse buckets may straddle an age cutoff by less than one bucket. The total retention horizon can be changed between one hour and one year without altering resolution. Shortening it removes expired rows and unreferenced app keys, and bounded incremental vacuum can return reusable pages to the filesystem. Raising the horizon cannot restore pruned history. The service/UI still must persist the selected user setting. Persisted tier floors and explicit coverage show actual availability independent of the requested policy. The previous prototype schema is refused by the timeline; no live v1 history needs migration.
+
+The new worker has a four-entry bounded queue, returns immutable rejected batches, materializes bounded graph queries on its sole database connection, and acknowledges durability separately from submission. A 128 MiB main-database page limit and independent row caps are provisional. If a fine cap is hit, the older coarse totals remain usable; the database returns an error on write/identity-cap exhaustion rather than discarding unacknowledged input. WAL checkpoint pressure is detected before further writes once the WAL reaches 8 MiB, with a blocked checkpoint returned as a visible error; this is a pressure threshold, **not** an absolute on-disk WAL cap during a transaction. A scratch-test reader pinned a snapshot, triggered that pressure, then released it; the same pending batch committed exactly once. The normal graph reader uses the worker, not an independent long-lived reader.
+
+### Release synthetic benchmark
+
+A synthetic year-horizon fixture generated one observed second per retained hour/minute/five-second bucket at older ages and one per second in the latest hour. Application cardinality was 24 for older hourly buckets and 10 for the more recent ranges. This deliberately sparse fixture sizes the retained rows; it does not represent continuous observed coverage of an actual year or destination-level history. It inserted 812,736 application samples in 69,984 observed seconds over 452 bounded batches, retaining 914,400 usage rows across four tiers. No capacity or age eviction occurred in the fixture.
+
+- Ingestion: 3.823 seconds; 7 graph queries during ingestion, worst 66.7 ms.
+- Database: 28.48 MiB with zero WAL bytes after checkpoint.
+- Peak working set: 11.39 MiB during ingestion; 12.25 MiB including reopening and graph verification.
+- Reopened 1-hour, 24-hour, 30-day and year queries: 3.8, 13.6, 33.1 and 13.3 ms respectively. On the hourly range, 1-, 5-, 60- and 3,600-second display steps returned exactly the same upload/download/event totals and observed directional peaks.
+- All 38 workspace tests and Clippy passed, including exact zoom/coverage conservation, full/disconnected queue recovery, sequence idempotence, overflow rollback, tier expiration, capacity, configurable horizon, physical file reclamation and blocked-reader WAL recovery.
+
+```powershell
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo run -p fluorite-history --example timeline_bench --release --locked
+```
+
+These results qualify the standalone app-level storage model, not background ETW capture, whole-service resource targets, secure IPC, destination-level detail, or the graph renderer. Canonical executable identity and continuous second finalization with gap/loss handling are the next gates before named real history.

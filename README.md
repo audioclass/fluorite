@@ -32,7 +32,28 @@ These start a uniquely named real-time ETW system session, count documented vers
 
 The probe reports raw ETW byte fields, bounded endpoint/PID key counts, loss counters and process memory/CPU. It does not print live addresses, paths, or PIDs. The controlled test compares the same endpoints and test process PIDs against known application byte counts; any mismatch is reported as unqualified. ETW byte semantics and orientation are not assumed correct until measured. The optional process-lifetime diagnostic passes synthetic regressions, live startup and short-lived process fixtures, and a bounded ordinary-traffic audit. Canonical executable identity remains unqualified. The separate bounded SQLite history/worker library passes synthetic tests only. Continuous service, canonical app identity, UI and filtering remain future steps.
 
-## History foundation
+## Multi-resolution history foundation
+
+The new timeline store records finalized one-second app measurements and
+keeps four fixed resolutions: 1 second for 1 hour, 5 seconds for 24 hours,
+1 minute for 30 days, and 1 hour for 366 days. The total retention horizon
+is adjustable (one hour to one year); current disk and per-tier row limits
+remain independent safeguards. The actual collected and retained coverage is
+reported separately from the desired policy. A graph query uses a single
+compatible retained tier, includes observed peaks and coverage, and never
+fabricates data at a finer resolution. Visual interpolation belongs only
+in the eventual presentation layer.
+
+```powershell
+cargo run -p fluorite-history --example timeline_bench --release --locked
+```
+
+This is a synthetic full-horizon sizing and graph-conservation fixture,
+not a continuous live monitoring test. No actual network records are
+persisted yet. The earlier minute-only store remains an isolated regression
+baseline and is not silently converted to the new format.
+
+## Minute-only prototype history foundation
 
 `powershell
 cargo run -p fluorite-history --example history_bench --release --locked -- --worker

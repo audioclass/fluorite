@@ -1,6 +1,7 @@
 //! Bounded local history foundation. This library accepts already-verified
 //! application identifiers or Unknown; it deliberately cannot resolve a PID.
 //! No live capture is written here until process identity has been qualified.
+pub mod timeline;
 pub mod worker;
 
 use rusqlite::{Connection, OpenFlags, Transaction, params};
