@@ -14,3 +14,10 @@
 - [UDP/IP events](https://learn.microsoft.com/en-us/windows/win32/etw/udpip)
 - [EVENT_TRACE_PROPERTIES](https://learn.microsoft.com/en-us/windows/win32/api/evntrace/ns-evntrace-event_trace_properties)
 - [WFP callout driver considerations](https://learn.microsoft.com/en-us/windows-hardware/drivers/network/callout-driver-programming-considerations)
+- [Microsoft PerfView kernel event schema](https://github.com/microsoft/perfview/blob/main/src/TraceEvent/Parsers/kerneltraceeventparser.mof)
+
+## Initial observation
+In the first controlled test, all raw ETW byte counts matched application bytes with zero reported losses. Both TCP receive families reported local-to-remote endpoints; UDP receive used packet direction. Normalize TCP receive only, then repeat the exact test. A non-loopback test remains mandatory before generalizing. The initial result was not qualified because endpoint direction was incorrect.
+
+### Corrected controlled loopback run
+All 16 process/direction/family/protocol comparisons matched precisely (1,048,576 TCP payload bytes per direction and 65,536 UDP bytes per direction, both IPv4 and IPv6). Zero ETW events lost, real-time buffers lost, flow-cap overflow, unknown versions, or truncated records. This validates the loopback test only; independent LAN traffic, process lifetime attribution, sustained and burst throughput testing, and history retention are still open.

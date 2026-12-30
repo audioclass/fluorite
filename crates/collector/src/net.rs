@@ -72,12 +72,24 @@ pub fn decode(protocol: Protocol, version: u8, opcode: u8, data: &[u8]) -> Decod
     let ports = 8 + width * 2;
     let dport = u16::from_be_bytes(data[ports..ports + 2].try_into().unwrap());
     let sport = u16::from_be_bytes(data[ports + 2..ports + 4].try_into().unwrap());
+    // The version-2 TCP receive group describes endpoints local-to-remote,
+    // not packet direction. This is corroborated by the Microsoft PerfView
+    // MOF and observed in controlled IPv4 and IPv6 transfers. UDP receive
+    // records on the tested Windows host use packet direction instead.
+    // Independently validate each protocol on non-loopback traffic as well.
+    let source = SocketAddr::new(ip(8 + width), sport);
+    let destination = SocketAddr::new(ip(8), dport);
+    let (source, destination) = if protocol == Protocol::Tcp && direction == Direction::Receive {
+        (destination, source)
+    } else {
+        (source, destination)
+    };
     Decode::Data(Event {
         flow: Flow {
             pid,
             protocol,
-            source: SocketAddr::new(ip(8 + width), sport),
-            destination: SocketAddr::new(ip(8), dport),
+            source,
+            destination,
             direction,
         },
         bytes,
@@ -177,8 +189,13 @@ mod tests {
                         Direction::Receive
                     }
                 );
-                assert_eq!(event.flow.source, "198.51.100.7:40000".parse().unwrap());
-                assert_eq!(event.flow.destination, "192.0.2.8:443".parse().unwrap());
+                let (source, destination) = if protocol == Protocol::Tcp && opcode == 11 {
+                    ("192.0.2.8:443", "198.51.100.7:40000")
+                } else {
+                    ("198.51.100.7:40000", "192.0.2.8:443")
+                };
+                assert_eq!(event.flow.source, source.parse().unwrap());
+                assert_eq!(event.flow.destination, destination.parse().unwrap());
             }
         }
     }
@@ -195,8 +212,13 @@ mod tests {
                 let Decode::Data(event) = decode(protocol, 2, opcode, &data) else {
                     panic!("valid IPv6 event not decoded");
                 };
-                assert_eq!(event.flow.source, "[2001:db8::1]:40000".parse().unwrap());
-                assert_eq!(event.flow.destination, "[2001:db8::2]:443".parse().unwrap());
+                let (source, destination) = if protocol == Protocol::Tcp && opcode == 27 {
+                    ("[2001:db8::2]:443", "[2001:db8::1]:40000")
+                } else {
+                    ("[2001:db8::1]:40000", "[2001:db8::2]:443")
+                };
+                assert_eq!(event.flow.source, source.parse().unwrap());
+                assert_eq!(event.flow.destination, destination.parse().unwrap());
             }
         }
     }
