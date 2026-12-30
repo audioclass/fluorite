@@ -1,6 +1,10 @@
 //! Time-bounded capture in an explicitly owned real-time system logger.
 //! No file logging or changes to shared trace sessions.
-use crate::net::{Protocol, Stats, decode};
+use crate::{
+    attribution::{Audit, Network},
+    net::{Decode, Protocol, Stats, decode},
+    process_etw,
+};
 use std::{
     ffi::c_void,
     io,
@@ -21,6 +25,7 @@ use windows_sys::{
 const TCP: GUID = GUID::from_u128(0x9a280ac0_c8e0_11d1_84e2_00c04fb998a2);
 const UDP: GUID = GUID::from_u128(0xbf3a50c5_a9c9_4988_a005_2df0b7c80f80);
 const MAX_FLOWS: usize = 16_384;
+const PROCESS: GUID = GUID::from_u128(0x3d6fa8d0_fe05_11d0_9dda_00c04fd7ba7c);
 
 fn same_guid(a: &GUID, b: &GUID) -> bool {
     a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
@@ -33,7 +38,7 @@ struct Properties {
 }
 
 impl Properties {
-    fn new(name: &[u16], guid: GUID) -> Self {
+    fn new(name: &[u16], guid: GUID, audit: bool) -> Self {
         // SAFETY: EVENT_TRACE_PROPERTIES and its unions contain integer and
         // nullable pointer fields. All-zero is the documented initialization.
         let mut result: Self = unsafe { std::mem::zeroed() };
@@ -47,7 +52,8 @@ impl Properties {
         result.header.MaximumBuffers = 64;
         result.header.FlushTimer = 1;
         result.header.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE;
-        result.header.EnableFlags = EVENT_TRACE_FLAG_NETWORK_TCPIP;
+        result.header.EnableFlags =
+            EVENT_TRACE_FLAG_NETWORK_TCPIP | if audit { EVENT_TRACE_FLAG_PROCESS } else { 0 };
         result.name[..name.len()].copy_from_slice(name);
         result
     }
@@ -65,10 +71,11 @@ struct Session {
     name: Vec<u16>,
     guid: GUID,
     stopped: bool,
+    audit: bool,
 }
 
 impl Session {
-    fn start() -> io::Result<Self> {
+    fn start(audit: bool) -> io::Result<Self> {
         let mut guid = GUID::from_u128(0);
         // SAFETY: valid output pointer to GUID.
         let hr = unsafe { CoCreateGuid(&mut guid) };
@@ -85,7 +92,7 @@ impl Session {
         .encode_utf16()
         .chain(Some(0))
         .collect();
-        let mut props = Properties::new(&name, guid);
+        let mut props = Properties::new(&name, guid, audit);
         let mut handle = CONTROLTRACE_HANDLE { Value: 0 };
         // SAFETY: properties owns enough storage for the NUL-terminated name.
         let status = unsafe { StartTraceW(&mut handle, name.as_ptr(), &mut props.header) };
@@ -100,11 +107,12 @@ impl Session {
             name,
             guid,
             stopped: false,
+            audit,
         })
     }
 
     fn control(&self, code: u32) -> io::Result<EVENT_TRACE_PROPERTIES> {
-        let mut props = Properties::new(&self.name, self.guid);
+        let mut props = Properties::new(&self.name, self.guid, self.audit);
         // SAFETY: valid owned session handle and writable properties storage.
         let status = unsafe { ControlTraceW(self.handle, ptr::null(), &mut props.header, code) };
         if status == 0 {
@@ -125,21 +133,49 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if !self.stopped {
-            if let Err(error) = self.stop() {
-                eprintln!("Could not stop fluorite's own ETW session: {error}");
-            }
+        if !self.stopped
+            && let Err(error) = self.stop()
+        {
+            eprintln!("Could not stop fluorite's own ETW session: {error}");
         }
     }
 }
 
+struct Consumer {
+    stats: Stats,
+    audit: Option<Audit>,
+    metadata_error: Option<String>,
+}
+
 unsafe extern "system" fn callback(record: *mut EVENT_RECORD) {
     // SAFETY: Windows calls this with a valid EVENT_RECORD for the duration
-    // of the callback. The Box<Stats> belongs exclusively to ProcessTrace's
+    // of the callback. The Box<Consumer> belongs exclusively to ProcessTrace's
     // thread and remains alive until that function returns.
     let Some(record) = (unsafe { record.as_ref() }) else {
         return;
     };
+    let Some(consumer) = (unsafe { record.UserContext.cast::<Consumer>().as_mut() }) else {
+        return;
+    };
+    if same_guid(&record.EventHeader.ProviderId, &PROCESS) {
+        if let Some(audit) = consumer.audit.as_mut() {
+            match process_etw::decode(record) {
+                Ok(Some(event)) => audit.process(event),
+                Ok(None) => {}
+                Err(error) => {
+                    audit.metadata_errors += 1;
+                    if consumer.metadata_error.is_none() {
+                        consumer.metadata_error = Some(format!(
+                            "process opcode={}, version={}: {error}",
+                            record.EventHeader.EventDescriptor.Opcode,
+                            record.EventHeader.EventDescriptor.Version
+                        ));
+                    }
+                }
+            }
+        }
+        return;
+    }
     let protocol = if same_guid(&record.EventHeader.ProviderId, &TCP) {
         Protocol::Tcp
     } else if same_guid(&record.EventHeader.ProviderId, &UDP) {
@@ -147,9 +183,7 @@ unsafe extern "system" fn callback(record: *mut EVENT_RECORD) {
     } else {
         return;
     };
-    let Some(stats) = (unsafe { record.UserContext.cast::<Stats>().as_mut() }) else {
-        return;
-    };
+
     let data = if record.UserData.is_null() || record.UserDataLength == 0 {
         &[]
     } else {
@@ -161,16 +195,27 @@ unsafe extern "system" fn callback(record: *mut EVENT_RECORD) {
             )
         }
     };
-    stats.observe(decode(
+    let decoded = decode(
         protocol,
         record.EventHeader.EventDescriptor.Version,
         record.EventHeader.EventDescriptor.Opcode,
         data,
-    ));
+    );
+    if let (Some(audit), Decode::Data(event)) = (consumer.audit.as_mut(), &decoded) {
+        audit.network(Network {
+            pid: event.flow.pid,
+            time: record.EventHeader.TimeStamp,
+            direction: event.flow.direction,
+            bytes: event.bytes,
+        });
+    }
+    consumer.stats.observe(decoded);
 }
 
 pub struct Capture {
     pub stats: Stats,
+    pub audit: Option<Audit>,
+    pub process_metadata_error: Option<String>,
     pub events_lost: u32,
     pub realtime_buffers_lost: u32,
     pub buffers_allocated: u32,
@@ -179,19 +224,38 @@ pub struct Capture {
 
 /// Run work while collecting. Stop and join before returning any work error.
 pub fn capture<T>(work: impl FnOnce() -> io::Result<T>) -> io::Result<(Capture, T)> {
-    let mut session = Session::start()?;
+    capture_inner(false, work)
+}
+
+/// Attribution diagnostics retain a bounded timestamped window; ordinary
+/// captures do not allocate this additional buffer.
+pub fn capture_attribution<T>(work: impl FnOnce() -> io::Result<T>) -> io::Result<(Capture, T)> {
+    capture_inner(true, work)
+}
+
+fn capture_inner<T>(audit: bool, work: impl FnOnce() -> io::Result<T>) -> io::Result<(Capture, T)> {
+    let mut session = Session::start(audit)?;
     let mut logger_name = session.name.clone();
     let (tx, rx) = mpsc::sync_channel(1);
-    let consumer = thread::spawn(move || -> io::Result<Stats> {
-        let mut stats = Box::new(Stats::new(MAX_FLOWS));
+    let consumer = thread::spawn(move || -> io::Result<Consumer> {
+        let mut state = Box::new(Consumer {
+            stats: Stats::new(MAX_FLOWS),
+            audit: if audit { Some(Audit::new()) } else { None },
+            metadata_error: None,
+        });
         // SAFETY: this POD structure is documented as zero-initialized before
         // setting logger name, callback, mode, and context.
         let mut logfile: EVENT_TRACE_LOGFILEW = unsafe { std::mem::zeroed() };
         logfile.LoggerName = logger_name.as_mut_ptr();
-        logfile.Anonymous1.ProcessTraceMode =
-            PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+        logfile.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME
+            | PROCESS_TRACE_MODE_EVENT_RECORD
+            | if audit {
+                PROCESS_TRACE_MODE_RAW_TIMESTAMP
+            } else {
+                0
+            };
         logfile.Anonymous2.EventRecordCallback = Some(callback);
-        logfile.Context = (&raw mut *stats).cast::<c_void>();
+        logfile.Context = (&raw mut *state).cast::<c_void>();
         // SAFETY: logfile, logger name and callback context live on this thread
         // until ProcessTrace returns.
         let handle = unsafe { OpenTraceW(&mut logfile) };
@@ -214,7 +278,7 @@ pub fn capture<T>(work: impl FnOnce() -> io::Result<T>) -> io::Result<(Capture, 
         if close != 0 {
             return Err(win_error("CloseTrace", close));
         }
-        Ok(*stats)
+        Ok(*state)
     });
     let handle = match rx.recv_timeout(Duration::from_secs(5)) {
         Ok(Ok(handle)) => PROCESSTRACE_HANDLE { Value: handle },
@@ -239,14 +303,16 @@ pub fn capture<T>(work: impl FnOnce() -> io::Result<T>) -> io::Result<(Capture, 
             CloseTrace(handle);
         }
     }
-    let stats = consumer
+    let state = consumer
         .join()
         .map_err(|_| io::Error::other("ETW consumer panicked"))??;
     flush?;
     let properties = stop?;
     Ok((
         Capture {
-            stats,
+            stats: state.stats,
+            audit: state.audit,
+            process_metadata_error: state.metadata_error,
             events_lost: properties.EventsLost,
             realtime_buffers_lost: properties.RealTimeBuffersLost,
             buffers_allocated: properties.NumberOfBuffers,

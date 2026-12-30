@@ -47,8 +47,8 @@ pub struct TestCase {
     protocol: Protocol,
     server: SocketAddr,
     client: SocketAddr,
-    client_pid: u32,
-    expected_each_way: u64,
+    pub client_pid: u32,
+    pub expected_each_way: u64,
 }
 
 fn spawn_client(protocol: Protocol, peer: SocketAddr) -> io::Result<ChildGuard> {

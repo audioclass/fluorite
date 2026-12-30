@@ -1,10 +1,14 @@
 #[cfg(windows)]
+mod attribution;
+#[cfg(windows)]
 mod bench;
 #[cfg(windows)]
 mod etw;
 #[cfg(windows)]
 mod metrics;
 mod net;
+#[cfg(windows)]
+mod process_etw;
 #[cfg(windows)]
 mod traffic;
 
@@ -38,6 +42,101 @@ fn report(capture: &etw::Capture) -> bool {
         && s.over_cap.events == 0
         && s.unsupported == 0
         && s.truncated == 0
+}
+
+#[cfg(windows)]
+fn report_attribution(
+    capture: &mut etw::Capture,
+) -> Result<(attribution::Attribution, bool), Box<dyn std::error::Error>> {
+    let audit = capture
+        .audit
+        .take()
+        .ok_or_else(|| std::io::Error::other("No process audit"))?;
+    let lost = capture.events_lost != 0 || capture.realtime_buffers_lost != 0;
+    let r = audit.reconcile(lost);
+    let known = r.known_totals();
+    let total = r.totals();
+    let conserved = total.sent == capture.stats.sent.bytes
+        && total.received == capture.stats.received.bytes
+        && total.events == capture.stats.sent.events + capture.stats.received.events;
+    println!(
+        "Process transitions: {} start, {} end, {} startup rundown",
+        r.starts, r.ends, r.rundown
+    );
+    println!(
+        "Metadata errors: {}, labels unavailable: {}, lifecycle-cap overflow: {}, ambiguous window: {}",
+        r.metadata_errors, r.labels_unavailable, r.lifecycle_overflow, r.metadata_unreliable
+    );
+    if let Some(error) = &capture.process_metadata_error {
+        println!("First process metadata error: {error}");
+    }
+    println!(
+        "Known lifetimes: {}, known TX/RX bytes: {}/{}; Unknown TX/RX: {}/{}",
+        r.known.len(),
+        known.sent,
+        known.received,
+        r.unknown.sent,
+        r.unknown.received
+    );
+    println!(
+        "Audit buffer overflow: {} events, {}/{} TX/RX bytes (included in Unknown)",
+        r.overflow.events, r.overflow.sent, r.overflow.received
+    );
+    let coverage =
+        (known.sent + known.received) as f64 / (total.sent + total.received).max(1) as f64 * 100.0;
+    println!("Known-lifetime byte coverage: {coverage:.2}%; totals conserved: {conserved}");
+    let clean = conserved && !r.metadata_unreliable && r.overflow.events == 0 && r.rundown > 0;
+    Ok((r, clean))
+}
+
+#[cfg(windows)]
+fn verify_attribution(
+    capture: &mut etw::Capture,
+    cases: &[traffic::TestCase],
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let (r, clean) = report_attribution(capture)?;
+    let executable = std::env::current_exe()?;
+    let basename = executable
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("Missing executable name"))?
+        .to_string_lossy();
+    let mut expected = std::collections::HashMap::<u32, u64>::new();
+    let mut parent_expected = 0u64;
+    for case in cases {
+        *expected.entry(case.client_pid).or_default() += case.expected_each_way;
+        parent_expected += case.expected_each_way;
+    }
+    expected.insert(std::process::id(), parent_expected);
+    let mut matches = true;
+    for (pid, expected) in expected {
+        let mut found = attribution::Totals::default();
+        let mut lifetimes = 0;
+        for (k, v) in &r.known {
+            if k.pid == pid
+                && k.label
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(&basename))
+            {
+                found.merge(*v);
+                lifetimes += 1;
+            }
+        }
+        let pass = found.sent == expected && found.received == expected && lifetimes >= 1;
+        matches &= pass;
+        let role = if pid == std::process::id() {
+            "startup process"
+        } else {
+            "short-lived child"
+        };
+        println!(
+            "{role}: expected each direction={expected}, known TX/RX={}/{}, lifetimes={lifetimes}; {}",
+            found.sent,
+            found.received,
+            if pass { "MATCH" } else { "DIFFERENCE" }
+        );
+    }
+    Ok(clean && r.starts > 0 && r.ends > 0 && matches)
 }
 
 #[cfg(windows)]
@@ -122,6 +221,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             clean && plausible
         }
+        Some("attribution-capture") => {
+            let seconds: u64 = args.get(2).map(String::as_str).unwrap_or("30").parse()?;
+            if !(1..=120).contains(&seconds) {
+                return Err(io::Error::other("duration must be 1-120 seconds").into());
+            }
+            let (mut capture, ()) = etw::capture_attribution(|| {
+                thread::sleep(Duration::from_secs(seconds));
+                Ok(())
+            })?;
+            let clean = report(&capture);
+            let (_, attribution_ok) = report_attribution(&mut capture)?;
+            metrics::print(start.elapsed())?;
+            println!(
+                "Attribution window accounting: {}",
+                if clean && attribution_ok {
+                    "PASS"
+                } else {
+                    "NOT QUALIFIED"
+                }
+            );
+            clean && attribution_ok
+        }
+        Some("attribution-test") => {
+            let (mut capture, cases) = etw::capture_attribution(|| {
+                // Keep this already-running process in the initial rundown,
+                // and use short-lived children for the known transfer cases.
+                let cases = traffic::run()?;
+                thread::sleep(Duration::from_secs(1));
+                Ok(cases)
+            })?;
+            let clean = report(&capture);
+            let bytes = traffic::verify(&capture.stats, &cases);
+            let names = verify_attribution(&mut capture, &cases)?;
+            metrics::print(start.elapsed())?;
+            println!(
+                "Process attribution comparison: {}",
+                if clean && bytes && names {
+                    "PASS"
+                } else {
+                    "NOT QUALIFIED"
+                }
+            );
+            clean && bytes && names
+        }
         Some("self-test") => {
             let (capture, cases) = etw::capture(|| {
                 let cases = traffic::run()?;
@@ -143,7 +286,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => {
             println!(
-                "fluorite-collector capture [seconds] | self-test | traffic-test | lan-test <ip> <tcp> <udp> <token> | download-test"
+                "fluorite-collector capture [seconds] | self-test | attribution-test | attribution-capture [seconds] | traffic-test | lan-test <ip> <tcp> <udp> <token> | download-test"
             );
             return Ok(());
         }
