@@ -1,4 +1,6 @@
 #[cfg(windows)]
+mod bench;
+#[cfg(windows)]
 mod etw;
 #[cfg(windows)]
 mod metrics;
@@ -64,6 +66,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
+    if command == Some("lan-worker") {
+        return Ok(bench::worker(bench::Peer::parse(&args[2..])?)?);
+    }
     let start = Instant::now();
     let clean = match command {
         Some("capture") => {
@@ -78,6 +83,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let clean = report(&capture);
             metrics::print(start.elapsed())?;
             clean
+        }
+        Some("lan-test") => {
+            let (capture, (pid, receipts)) = etw::capture(|| {
+                let result = bench::lan(&args[2..])?;
+                thread::sleep(Duration::from_secs(1));
+                Ok(result)
+            })?;
+            let clean = report(&capture);
+            let matches = bench::verify_lan(&capture.stats, pid, &receipts);
+            metrics::print(start.elapsed())?;
+            println!(
+                "LAN comparison: {}",
+                if clean && matches {
+                    "PASS"
+                } else {
+                    "NOT QUALIFIED"
+                }
+            );
+            clean && matches
+        }
+        Some("download-test") => {
+            let (capture, (pid, body, rate)) = etw::capture(|| {
+                let result = bench::download()?;
+                thread::sleep(Duration::from_secs(1));
+                Ok(result)
+            })?;
+            let clean = report(&capture);
+            let plausible = bench::verify_download(&capture.stats, pid, body, rate);
+            metrics::print(start.elapsed())?;
+            println!(
+                "HTTPS download plausibility: {}",
+                if clean && plausible {
+                    "PASS"
+                } else {
+                    "NOT QUALIFIED"
+                }
+            );
+            clean && plausible
         }
         Some("self-test") => {
             let (capture, cases) = etw::capture(|| {
@@ -99,7 +142,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             clean && matches
         }
         _ => {
-            println!("fluorite-collector capture [seconds] | self-test | traffic-test");
+            println!(
+                "fluorite-collector capture [seconds] | self-test | traffic-test | lan-test <ip> <tcp> <udp> <token> | download-test"
+            );
             return Ok(());
         }
     };
