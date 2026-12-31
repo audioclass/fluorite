@@ -29,6 +29,15 @@ impl Summary {
         totals
     }
 
+    pub fn from_apps(apps: &Apps, range: Range) -> Self {
+        Self {
+            tx: apps.total[0],
+            rx: apps.total[1],
+            observed: apps.observed,
+            complete: apps.complete,
+            elapsed: range.values().0 as u64,
+        }
+    }
     fn total(self) -> u64 {
         self.tx.saturating_add(self.rx)
     }
@@ -168,6 +177,52 @@ fn summary_card(
     }
 }
 
+/// Global measured all-application totals; same range/scope as the remaining
+/// traffic views. Separate smaller app totals remain on selected-app details.
+pub(super) fn compact_totals(ui: &mut egui::Ui, summary: Option<Summary>, range: Range) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(304., 34.), egui::Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 6., ELEVATED);
+    let s = summary.filter(|s| s.observed > 0);
+    let (rx, tx, total) = s.map_or_else(
+        || ("—".into(), "—".into(), "—".into()),
+        |s| (size(s.rx), size(s.tx), size(s.total())),
+    );
+    for (i, (label, value, color)) in [
+        ("DOWNLOAD", rx, MINT),
+        ("UPLOAD", tx, LILAC),
+        ("TOTAL", total, TEXT),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x = rect.left() + 7. + i as f32 * (rect.width() - 14.) / 3.;
+        let w = (rect.width() - 14.) / 3.;
+        label_in(
+            ui,
+            egui::Rect::from_min_size(egui::pos2(x, rect.top() + 1.), Vec2::new(w, 12.)),
+            RichText::new(label).size(9.).color(color).strong(),
+        );
+        let response = label_in(
+            ui,
+            egui::Rect::from_min_size(egui::pos2(x, rect.top() + 12.), Vec2::new(w, 16.)),
+            text(value).size(13.).strong(),
+        );
+        response.on_hover_text(format!(
+            "All applications · {} · measured period totals",
+            range.label()
+        ));
+    }
+    let bar = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 7., rect.bottom() - 5.),
+        egui::pos2(rect.right() - 7., rect.bottom() - 2.),
+    );
+    p.rect_filled(bar, 1.5, PANEL);
+    if let Some(ratio) = s.and_then(Summary::download_fraction) {
+        p.rect_filled(bar, 1.5, LILAC);
+        p.rect_filled(bar.with_max_x(bar.left() + ratio * bar.width()), 1.5, MINT);
+    }
+}
 fn status(ui: &mut egui::Ui, rect: egui::Rect, label: &str, color: Color32) {
     ui.painter()
         .circle_filled(egui::pos2(rect.left() + 8.0, rect.center().y), 3.0, color);
@@ -496,9 +551,12 @@ mod tests {
                 "{visible:?}"
             );
             assert!(visible.iter().any(|t| t == "Live details"), "{visible:?}");
-            assert!(visible.iter().any(|t| t == "↓ DOWNLOAD"), "{visible:?}");
-            assert!(visible.iter().any(|t| t == "↑ UPLOAD"), "{visible:?}");
-            assert!(visible.iter().any(|t| t == "TOTAL · 5m"), "{visible:?}");
+            assert!(visible.iter().any(|t| t == "DOWNLOAD"), "{visible:?}");
+            assert!(visible.iter().any(|t| t == "UPLOAD"), "{visible:?}");
+            assert!(
+                visible.iter().any(|t| t == "TOTAL") && visible.iter().any(|t| t == "5m"),
+                "{visible:?}"
+            );
             assert!(!visible.iter().any(|t| t == "Live observations"
                 || t.starts_with("Application breakdown:")
                 || t.starts_with("Latest finalized bin:")));

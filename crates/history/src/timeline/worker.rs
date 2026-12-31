@@ -1,7 +1,7 @@
 //! Bounded asynchronous timeline writer. The sole DB connection owns queries
 //! as well as writes, so dashboard paging cannot pin a second WAL snapshot.
 use super::{
-    AppTotals, Graph, Policy, TierStatus, Timeline, TimelineBatch, TimelineCommit,
+    AppTotals, CountryTotals, Graph, Policy, TierStatus, Timeline, TimelineBatch, TimelineCommit,
     health::{Fault, Gap},
 };
 use crate::{AppId, EpochStart, Result};
@@ -77,6 +77,14 @@ enum ReadRequest {
         network: bool,
         reply: Reply<AppTotals>,
     },
+    CountryTotals {
+        start: i64,
+        end: i64,
+        step: i64,
+        app: Option<AppId>,
+        network: bool,
+        reply: Reply<CountryTotals>,
+    },
     Graph {
         start: i64,
         end: i64,
@@ -109,6 +117,29 @@ impl Reader {
                 start,
                 end,
                 step,
+                network,
+                reply,
+            })
+            .map_err(|_| io::Error::other("Timeline busy"))?;
+        Ok(rx
+            .recv_timeout(std::time::Duration::from_secs(2))?
+            .map_err(io::Error::other)?)
+    }
+    pub fn country_totals(
+        &self,
+        start: i64,
+        end: i64,
+        step: i64,
+        app: Option<AppId>,
+        network: bool,
+    ) -> Result<CountryTotals> {
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .try_send(ReadRequest::CountryTotals {
+                start,
+                end,
+                step,
+                app,
                 network,
                 reply,
             })
@@ -164,6 +195,19 @@ fn service_read(db: &mut Timeline, request: ReadRequest) {
         } => {
             let _ = reply.send(
                 db.app_totals_scoped(start, end, step, network)
+                    .map_err(|e| e.to_string()),
+            );
+        }
+        ReadRequest::CountryTotals {
+            start,
+            end,
+            step,
+            app,
+            network,
+            reply,
+        } => {
+            let _ = reply.send(
+                db.country_totals(start, end, step, app.as_ref(), network)
                     .map_err(|e| e.to_string()),
             );
         }

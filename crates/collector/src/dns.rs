@@ -27,15 +27,55 @@ pub(crate) enum Evidence {
     #[default]
     Unknown,
     Name(Arc<str>),
-    Ambiguous,
+    Ambiguous {
+        names: [Option<Arc<str>>; 8],
+        more: bool,
+    },
 }
 impl Evidence {
+    fn add_name(&mut self, name: Arc<str>) {
+        match self {
+            Self::Unknown => *self = Self::Name(name),
+            Self::Name(old) if old == &name => {}
+            Self::Name(old) => {
+                *self = Self::Ambiguous {
+                    names: [
+                        Some(old.clone()),
+                        Some(name),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ],
+                    more: false,
+                }
+            }
+            Self::Ambiguous { names, more } => {
+                if names.iter().flatten().any(|n| n == &name) {
+                    return;
+                }
+                if let Some(empty) = names.iter_mut().find(|n| n.is_none()) {
+                    *empty = Some(name);
+                } else {
+                    *more = true;
+                }
+            }
+        }
+    }
     pub(crate) fn merge(&mut self, other: Self) {
-        match (&*self, other) {
-            (_, Self::Unknown) | (Self::Ambiguous, _) => {}
-            (Self::Unknown, o) => *self = o,
-            (Self::Name(a), Self::Name(b)) if *a == b => {}
-            _ => *self = Self::Ambiguous,
+        match other {
+            Self::Unknown => {}
+            Self::Name(n) => self.add_name(n),
+            Self::Ambiguous { names, more } => {
+                for n in names.into_iter().flatten() {
+                    self.add_name(n);
+                }
+                if more && let Self::Ambiguous { more, .. } = self {
+                    *more = true;
+                }
+            }
         }
     }
 }
@@ -265,6 +305,17 @@ mod tests {
         }
     }
     #[test]
+    fn ambiguous_names_are_distinct_and_bounded() {
+        let mut evidence = Evidence::default();
+        for i in 0..12 {
+            evidence.merge(Evidence::Name(format!("host{i}.test").into()));
+        }
+        evidence.merge(Evidence::Name("host0.test".into()));
+        assert!(
+            matches!(evidence,Evidence::Ambiguous{names,more:true} if names.iter().flatten().count()==8 && names[0].as_deref()==Some("host0.test"))
+        );
+    }
+    #[test]
     fn strict_native_format() {
         assert_eq!(hostname("GitHub.COM.").as_deref(), Some("github.com"));
         for n in [
@@ -327,7 +378,9 @@ mod tests {
         assert_eq!(r.evidence(old, ip, 19, 1, &m), Evidence::Unknown);
         assert_eq!(r.evidence(old, ip, 51, 1, &m), Evidence::Unknown);
         r.insert(ans(22, "b.test"), 22, 1);
-        assert_eq!(r.evidence(old, ip, 23, 1, &m), Evidence::Ambiguous);
+        let proof = r.evidence(old, ip, 23, 1, &m);
+        assert!(matches!(proof,Evidence::Ambiguous{names,more:false}
+            if names.iter().flatten().map(AsRef::as_ref).collect::<Vec<&str>>()==["a.test","b.test"]));
         r.insert(ans(98, "old.test"), 98, 1);
         assert_eq!(r.evidence(new, ip, 110, 1, &m), Evidence::Unknown);
         r.insert(ans(109, "new.test"), 110, 1);

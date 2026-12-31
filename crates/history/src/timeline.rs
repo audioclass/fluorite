@@ -11,7 +11,9 @@ use std::{
 };
 
 pub const YEAR: i64 = 366 * 86_400;
+pub mod country;
 pub mod health;
+pub use country::{CountryKey, CountrySample, CountrySecond, CountryTotal, CountryTotals};
 pub mod worker;
 const STEPS: [i64; 4] = [1, 5, 60, 3600];
 const WINDOWS: [i64; 4] = [3600, 86_400, 30 * 86_400, YEAR];
@@ -85,6 +87,8 @@ pub struct TimelineBatch {
     now: i64,
     seconds: Vec<Second>,
     provisional: bool,
+    countries: Vec<CountrySecond>,
+    country_rejected: usize,
 }
 impl TimelineBatch {
     pub fn new(
@@ -158,6 +162,8 @@ impl TimelineBatch {
             now,
             seconds,
             provisional: false,
+            countries: Vec::new(),
+            country_rejected: 0,
         })
     }
     /// Production capture may write observed bytes before its health
@@ -368,6 +374,7 @@ impl Timeline {
             ) STRICT, WITHOUT ROWID;
             COMMIT;"
         )?;
+        country::open_schema(&conn)?;
         let durable: i64 = conn.query_row(
             "SELECT seconds FROM retention_policy WHERE singleton=1",
             [],
@@ -460,6 +467,19 @@ impl Timeline {
     /// One owner, one transaction: per-second input, four tiers, coverage
     /// and durable sequence advance. No dropping input on writer pressure.
     pub fn write(&mut self, batch: &TimelineBatch) -> Result<TimelineCommit> {
+        // Country context is optional. Any failure in its transaction may
+        // abort SQLite's transaction; retry ordinary measured bytes with the
+        // same sequence and batch ID, never retry with a fabricated map.
+        match self.write_inner(batch, !batch.countries.is_empty()) {
+            Err(_) if !batch.countries.is_empty() => self.write_inner(batch, false),
+            result => result,
+        }
+    }
+    fn write_inner(
+        &mut self,
+        batch: &TimelineBatch,
+        include_countries: bool,
+    ) -> Result<TimelineCommit> {
         self.check_wal_pressure()?;
         let tx = self
             .conn
@@ -677,6 +697,9 @@ impl Timeline {
             }
             status[i].rows = count - evicted;
         }
+        if include_countries {
+            country::write_batch(&tx, &batch.countries, &app_cache, &status, self.policy)?;
+        }
         // Numeric identifiers are internal; remove keys that no retained
         // row references. They can be safely interned again by canonical key.
         tx.execute("DELETE FROM apps WHERE id>1 AND refs=0", [])?;
@@ -797,14 +820,7 @@ impl Timeline {
     pub fn graph(&self, start: i64, end: i64, step: i64, app: Option<&AppId>) -> Result<Graph> {
         self.graph_scoped(start, end, step, app, false)
     }
-    pub fn graph_scoped(
-        &self,
-        start: i64,
-        end: i64,
-        step: i64,
-        app: Option<&AppId>,
-        network: bool,
-    ) -> Result<Graph> {
+    fn source_tier(&self, start: i64, end: i64, step: i64) -> Result<usize> {
         if start < 0
             || end <= start
             || step < 1
@@ -829,7 +845,17 @@ impl Timeline {
                 break;
             }
         }
-        let i = source.ok_or_else(|| err("Requested resolution or range no longer retained"))?;
+        source.ok_or_else(|| err("Requested resolution or range no longer retained"))
+    }
+    pub fn graph_scoped(
+        &self,
+        start: i64,
+        end: i64,
+        step: i64,
+        app: Option<&AppId>,
+        network: bool,
+    ) -> Result<Graph> {
+        let i = self.source_tier(start, end, step)?;
         let length = ((end - start) / step) as usize;
         let mut points = (0..length)
             .map(|n| GraphPoint {
@@ -1046,6 +1072,16 @@ fn reserve_pages(
         return Ok(());
     }
     let target = cap.saturating_sub(reserve.saturating_add(reserve / 8));
+    // Reclaim optional derived detail first, with a separate bounded
+    // pass so the established base-history pressure handling is unchanged.
+    for _ in 0..64 {
+        if active(tx)? <= target {
+            return Ok(());
+        }
+        if !country::relieve_one(tx, first)? {
+            break;
+        }
+    }
     for _ in 0..64 {
         if active(tx)? <= target {
             return Ok(());

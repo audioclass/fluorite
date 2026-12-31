@@ -5,11 +5,13 @@ claim about the physical server, owner, identity, user, or intended website.
 CDNs, VPNs, anycast addresses and stale data can produce misleading labels.
 Private and special-use addresses get local-purpose labels, not countries.
 
-The foreground UI alone contains the optional data; it does not contact
-DB-IP, a resolver, an analytics provider, or any other remote service for
-lookups. A plain source build without data leaves public countries Unknown.
-The data is not persisted with traffic history. There is no automatic
-download or update. A future updated release can bundle new offline data.
+The shared classifier is used by the collector and foreground UI. It does
+not contact DB-IP, a resolver, an analytics provider or any other remote
+service. A source-only build without data classifies public countries as
+Unknown. Only aggregate per-application country buckets and coverage are
+retained with traffic history, not raw IPs, DNS names or a copy of the
+geolocation database. Existing history has no invented country backfill.
+There is no automatic download or update; future releases may bundle new data.
 
 ## Attribution and licensing
 
@@ -35,7 +37,7 @@ and run the local converter. From the repository root, for example:
 New-Item -ItemType Directory -Force .local/geo | Out-Null
 curl.exe --fail --location --output .local/geo/dbip-country-lite-2026-12.csv.gz https://download.db-ip.com/free/dbip-country-lite-2026-12.csv.gz
 python tools/prepare-country-data.py .local/geo/dbip-country-lite-2026-12.csv.gz
-cargo build --release -p fluorite-ui
+cargo build --release -p fluorite-ui -p fluorite-collector
 ```
 
 The converter verifies length and the pinned SHA256 of the decompressed CSV.
@@ -54,8 +56,9 @@ prepared compact file before embedding it and verifies its approved version.
 No data file belongs in Git. Keep only the prepared file for subsequent
 data-enabled builds, and discard the downloaded archive after conversion.
 Removing the prepared file causes future source-only builds to omit it.
-The installed executable contains read-only data; no separate database
-file, service memory, or installation privilege change is needed.
+The installed binaries contain shared read-only embedded data, avoiding a
+separate database file or installation privilege change. Collector lookups
+use a bounded ephemeral IP cache; only country aggregates reach SQLite.
 
 For future data versions, review upstream licensing, validate download
 and partition, update the pinned release, converter, tests and attribution,

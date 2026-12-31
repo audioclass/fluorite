@@ -152,7 +152,7 @@ impl AppDetail {
         let mut open = false;
         panel().inner_margin(10.).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(text("Recent destinations").size(19.).strong());
+                ui.label(text("Recent destinations · 5m").size(19.).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("View all destinations").clicked() {
                         open = true;

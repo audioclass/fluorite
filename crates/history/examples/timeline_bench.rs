@@ -4,7 +4,8 @@
 use fluorite_history::{
     AppId, Result,
     timeline::{
-        AppSecond, Graph, Policy, Second, Timeline, TimelineBatch, TimelineCommit, YEAR,
+        AppSecond, CountryKey, CountrySample, CountrySecond, Graph, Policy, Second, Timeline,
+        TimelineBatch, TimelineCommit, YEAR,
         worker::{QueueError, Receipt, Worker},
     },
 };
@@ -163,7 +164,9 @@ impl Expected {
     }
 }
 fn main() -> Result<()> {
-    let network = std::env::args().any(|arg| arg == "--network");
+    let country = std::env::args().any(|arg| arg == "--country");
+    let country_fixture = country || std::env::args().any(|arg| arg == "--country-baseline");
+    let network = country_fixture || std::env::args().any(|arg| arg == "--network");
     let scratch = Scratch::new()?;
     let p = Policy::default();
     let end = 2_000_000_000i64 / 86400 * 86400;
@@ -185,6 +188,7 @@ fn main() -> Result<()> {
     let mut max_query = DurationMetric::default();
     for tier in 0..4 {
         let mut seconds = Vec::new();
+        let mut countries = Vec::new();
         let mut input = 0;
         for at in (cuts[tier]..cuts[tier + 1]).step_by(steps[tier] as usize) {
             let entries = apps[..sizes[tier]]
@@ -196,7 +200,7 @@ fn main() -> Result<()> {
                         app: app.clone(),
                         sent: (i as u64 + 1) * burst * 1024,
                         received: (i as u64 + 1) * burst * 2048,
-                        events: 1,
+                        events: if country_fixture { 2 } else { 1 },
                     }
                 })
                 .collect::<Vec<_>>();
@@ -205,7 +209,7 @@ fn main() -> Result<()> {
             expected[tier].add(Expected {
                 tx,
                 rx,
-                events: entries.len() as u64,
+                events: entries.iter().map(|r| r.events).sum(),
                 coverage: 1,
                 peak_tx: tx,
                 peak_rx: rx,
@@ -213,6 +217,42 @@ fn main() -> Result<()> {
             input += entries.len();
             total_input += entries.len();
             total_seconds += 1;
+            if country {
+                let mut rows = Vec::new();
+                for (i, r) in entries.iter().enumerate() {
+                    let codes = [
+                        *b"US", *b"CA", *b"DE", *b"JP", *b"GB", *b"FR", *b"AU", *b"NL",
+                    ];
+                    let primary = CountryKey::from_code(codes[i % codes.len()]).unwrap();
+                    if (at / (steps[tier] as i64) + i as i64) % 4 == 0 {
+                        let secondary =
+                            CountryKey::from_code(codes[(i + 3) % codes.len()]).unwrap();
+                        rows.push(CountrySample {
+                            app: r.app.clone(),
+                            country: secondary,
+                            sent: r.sent / 4,
+                            received: r.received / 4,
+                            events: 1,
+                        });
+                        rows.push(CountrySample {
+                            app: r.app.clone(),
+                            country: primary,
+                            sent: r.sent - r.sent / 4,
+                            received: r.received - r.received / 4,
+                            events: 1,
+                        });
+                    } else {
+                        rows.push(CountrySample {
+                            app: r.app.clone(),
+                            country: primary,
+                            sent: r.sent,
+                            received: r.received,
+                            events: r.events,
+                        });
+                    }
+                }
+                countries.push(CountrySecond { at, rows });
+            }
             seconds.push(Second {
                 network_apps: network.then(|| entries.clone()),
                 at,
@@ -226,7 +266,8 @@ fn main() -> Result<()> {
                 send(
                     &w,
                     &mut pending,
-                    TimelineBatch::new(epoch, seq, id, end, std::mem::take(&mut seconds))?,
+                    TimelineBatch::new(epoch, seq, id, end, std::mem::take(&mut seconds))?
+                        .with_countries(std::mem::take(&mut countries)),
                     &mut last,
                 )?;
                 input = 0;
@@ -245,7 +286,7 @@ fn main() -> Result<()> {
             send(
                 &w,
                 &mut pending,
-                TimelineBatch::new(epoch, seq, id, end, seconds)?,
+                TimelineBatch::new(epoch, seq, id, end, seconds)?.with_countries(countries),
                 &mut last,
             )?;
         }
@@ -274,8 +315,22 @@ fn main() -> Result<()> {
         max_query.count,
         max_query.maximum * 1000.
     );
+    if country {
+        let conn = rusqlite::Connection::open_with_flags(
+            scratch.db(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let mut q = conn.prepare("SELECT row_count FROM country_state ORDER BY tier")?;
+        let rows = q
+            .query_map([], |r| r.get::<_, u64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        println!(
+            "Retained country rows, fine to coarse: {rows:?}; total {}",
+            rows.iter().sum::<u64>()
+        );
+    }
     memory("Ingest")?;
-    let db = Timeline::open(&scratch.db(), p)?;
+    let mut db = Timeline::open(&scratch.db(), p)?;
     let mut running = Expected::default();
     for n in (0..4).rev() {
         running.add(expected[n]);
@@ -285,6 +340,27 @@ fn main() -> Result<()> {
         running.verify(&g);
         if network {
             running.verify(&db.graph_scoped(cuts[n], end, step, None, true)?);
+        }
+        if country {
+            let t = Instant::now();
+            let totals = db.country_totals(cuts[n], end, step, None, true)?;
+            assert_eq!(totals.total[0] + totals.unclassified[0], running.tx);
+            assert_eq!(totals.total[1] + totals.unclassified[1], running.rx);
+            assert_eq!(totals.total[2] + totals.unclassified[2], running.events);
+            println!(
+                "Country window {n}: {} of {} measured seconds classified; {} rows; {:.1} ms",
+                totals.observed,
+                running.coverage,
+                totals.rows.len(),
+                t.elapsed().as_secs_f64() * 1000.
+            );
+            assert_eq!(totals.observed, totals.complete);
+            let selected = db.country_totals(cuts[n], end, step, Some(&apps[0]), true)?;
+            let base = db.graph_scoped(cuts[n], end, step, Some(&apps[0]), true)?;
+            assert_eq!(
+                selected.total[0] + selected.unclassified[0],
+                base.points.iter().map(|p| p.sent).sum::<u64>()
+            );
         }
         println!(
             "Window {n} / step {step}s, source {}s, {} points: exact totals, peaks and coverage; {:.1} ms",

@@ -3,11 +3,14 @@ mod app_detail;
 mod app_identity;
 mod app_overview;
 mod connections;
+mod country_view;
 mod geo;
+mod geo_map;
 mod gl_probe;
 mod live_tail;
 mod overview;
 mod protect;
+mod window_chrome;
 use eframe::egui::{self, Color32, FontId, RichText, Stroke, Vec2};
 use fluorite_ipc::model::{self, AppRow, AppSelector, Apps, Graph, LiveState, Point, TrafficScope};
 use std::{
@@ -63,6 +66,7 @@ struct ViewRequest {
     range: Range,
     app: AppSelector,
     scope: TrafficScope,
+    metadata: bool,
 }
 #[derive(Clone)]
 struct Snapshot {
@@ -99,7 +103,7 @@ fn fetch(
     }
     let mut new_reads = 0;
     for row in &apps.rows {
-        if new_reads >= 4 || cache.len() >= 192 {
+        if !req.metadata || new_reads >= 4 || cache.len() >= 192 {
             break;
         }
         if !cache.contains_key(&row.key)
@@ -473,21 +477,28 @@ impl Fluorite {
                 }
             }
         }
-        if !self.waiting && self.page == Page::Traffic && Instant::now() >= self.next {
+        if !self.waiting && Instant::now() >= self.next {
             if let Some(tx) = &self.requests {
                 let r = ViewRequest {
                     generation: self.generation,
                     range: self.range,
-                    app: self.selection.clone(),
+                    app: if self.page == Page::Traffic {
+                        self.selection.clone()
+                    } else {
+                        AppSelector::All
+                    },
                     scope: self.scope,
+                    metadata: self.page == Page::Traffic,
                 };
                 if tx.try_send(r).is_ok() {
                     self.waiting = true;
                 }
             }
             self.next = Instant::now()
-                + if self.range == Range::Live {
+                + if self.range == Range::Live && self.page == Page::Traffic {
                     Duration::from_millis(500)
+                } else if self.range == Range::Live {
+                    Duration::from_secs(2)
                 } else {
                     Duration::from_secs(5)
                 };
@@ -523,8 +534,12 @@ impl Fluorite {
                         Color32::from_rgb(102, 77, 160),
                         Stroke::NONE,
                     ));
-                    ui.label(RichText::new("fluorite").size(25.0).strong().color(TEXT));
-                    ui.add_space(24.0);
+                    let brand = ui
+                        .label(RichText::new("fluorite").size(25.0).strong().color(TEXT))
+                        .rect;
+                    window_chrome::drag_region(ui, rect.union(brand), "brand-drag");
+                    let compact = ui.available_width() < 730.0;
+                    ui.add_space(if compact { 7.0 } else { 24.0 });
                     for (page, label) in [
                         (Page::Traffic, "Overview"),
                         (Page::Destinations, "Destinations"),
@@ -541,7 +556,7 @@ impl Fluorite {
                         )
                         .fill(if selected { ELEVATED } else { PANEL })
                         .stroke(Stroke::new(if selected { 1.0 } else { 0.0 }, BORDER))
-                        .min_size(Vec2::new(94.0, 34.0));
+                        .min_size(Vec2::new(if compact { 78.0 } else { 94.0 }, 34.0));
                         if ui.add(button).clicked() {
                             let previous = self.page;
                             self.page = page;
@@ -567,6 +582,8 @@ impl Fluorite {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        window_chrome::controls(ui);
+                        ui.add_space(6.);
                         ui.label(
                             RichText::new(if self.demo { "DEMO" } else { "LOCAL ONLY" })
                                 .size(11.0)
@@ -580,7 +597,37 @@ impl Fluorite {
                             3.5,
                             if self.demo { AMBER } else { MINT },
                         );
+                        window_chrome::drag_space(ui, 36.0);
                     });
+                });
+                ui.add_space(4.0);
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(muted("TIME").size(11.0).strong());
+                    let mut range = self.range;
+                    for r in Range::ALL {
+                        if ui
+                            .add(
+                                egui::Button::selectable(range == r, r.label())
+                                    .min_size(Vec2::new(38., 26.)),
+                            )
+                            .clicked()
+                        {
+                            range = r;
+                        }
+                    }
+                    let mut scope = self.scope;
+                    scope_picker(ui, &mut scope, "global-traffic-scope");
+                    if range != self.range || scope != self.scope {
+                        self.range = range;
+                        self.scope = scope;
+                        self.change();
+                    }
+                    let summary = self
+                        .snapshot
+                        .as_ref()
+                        .map(|s| overview::Summary::from_apps(&s.apps, self.range));
+                    overview::compact_totals(ui, summary, self.range);
                 });
             });
     }
@@ -696,44 +743,30 @@ impl Fluorite {
         } else {
             None
         };
-        overview::header_for(
-            ui,
-            if self.detail.is_some() {
-                "Application traffic"
-            } else {
-                "Traffic overview"
-            },
-            summary,
-            self.range,
-            live.as_ref()
-                .map(|(rx, tx, kind)| (rx.as_str(), tx.as_str(), *kind)),
-            (badge, color),
-        );
-        ui.horizontal_wrapped(|ui| {
-            ui.label(muted("TIME RANGE").size(11.0).strong());
-            for r in Range::ALL {
-                if ui
-                    .add(
-                        egui::Button::selectable(self.range == r, r.label())
-                            .min_size(Vec2::new(43.0, 27.0)),
-                    )
-                    .clicked()
-                    && r != self.range
-                {
-                    self.range = r;
-                    self.change();
+        if self.detail.is_some() {
+            overview::header_for(
+                ui,
+                "Application traffic",
+                summary,
+                self.range,
+                live.as_ref()
+                    .map(|(rx, tx, kind)| (rx.as_str(), tx.as_str(), *kind)),
+                (badge, color),
+            );
+        } else {
+            ui.horizontal(|ui| {
+                ui.label(text("Traffic overview").size(25.0).strong());
+                if let Some((rx, tx, kind)) = &live {
+                    ui.label(RichText::new(format!("↓ {rx}")).color(MINT))
+                        .on_hover_text(format!("Current {kind} rate"));
+                    ui.label(RichText::new(format!("↑ {tx}")).color(LILAC))
+                        .on_hover_text(format!("Current {kind} rate"));
                 }
-            }
-            let mut scope = self.scope;
-            scope_picker(ui, &mut scope, "overview-traffic-scope");
-            if scope != self.scope {
-                self.scope = scope;
-                self.change();
-            }
-            if self.detail.is_none() && ui.button("Recent destinations").clicked() {
-                self.open_selected_destinations(ui.ctx());
-            }
-        });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(badge).color(color).size(11.0).strong());
+                });
+            });
+        }
         if self.page == Page::Destinations {
             return;
         }
@@ -856,6 +889,11 @@ impl Fluorite {
                     connections::ConnectionsView::new(ui.ctx().clone(), self.demo)
                 });
                 view.set_scope(self.scope);
+                view.set_window(
+                    self.range,
+                    self.snapshot.as_ref().map(|s| s.end),
+                    self.snapshot.as_ref().map(|s| &s.apps),
+                );
                 view.ui(ui);
                 let scope = view.scope();
                 if scope != self.scope {
@@ -1383,6 +1421,7 @@ impl eframe::App for Fluorite {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll();
         ui.ctx().request_repaint_after(Duration::from_millis(250));
+        ui.painter().rect_filled(ui.max_rect(), 0., BG);
         egui::Frame::new()
             .fill(BG)
             .inner_margin(16.0)
@@ -1411,6 +1450,7 @@ impl eframe::App for Fluorite {
                         });
                 }
             });
+        window_chrome::resize_edges(ui.ctx());
     }
 }
 fn run_ui() -> eframe::Result<()> {
@@ -1467,7 +1507,9 @@ fn run_ui() -> eframe::Result<()> {
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_inner_size([1320.0, 900.0])
-                .with_min_inner_size([850.0, 640.0]),
+                .with_min_inner_size([850.0, 640.0])
+                .with_decorations(false)
+                .with_resizable(true),
             renderer,
             wgpu_options,
             ..Default::default()

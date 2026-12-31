@@ -30,9 +30,17 @@ pub enum Request {
         app: Option<AppId>,
         network: bool,
     },
+    Countries {
+        start: i64,
+        end: i64,
+        step: i64,
+        app: Option<AppId>,
+        network: bool,
+    },
     PeersDns {
         app: Option<AppId>,
         network: bool,
+        details: bool,
     },
     Graph {
         start: i64,
@@ -95,11 +103,23 @@ pub fn parse(kind: u8, body: &[u8]) -> io::Result<Request> {
             }
         }
         (
-            fluorite_ipc::model::PEERS_DNS_OP | fluorite_ipc::model::PEERS_NETWORK_DNS_OP,
+            fluorite_ipc::model::PEERS_DNS_OP
+            | fluorite_ipc::model::PEERS_NETWORK_DNS_OP
+            | fluorite_ipc::model::PEERS_DNS_NAMES_OP
+            | fluorite_ipc::model::PEERS_NETWORK_DNS_NAMES_OP,
             [selector_kind, bytes @ ..],
         ) if body.len() <= REQUEST_MAX => Ok(Request::PeersDns {
             app: selector(*selector_kind, bytes)?,
-            network: kind == fluorite_ipc::model::PEERS_NETWORK_DNS_OP,
+            network: matches!(
+                kind,
+                fluorite_ipc::model::PEERS_NETWORK_DNS_OP
+                    | fluorite_ipc::model::PEERS_NETWORK_DNS_NAMES_OP
+            ),
+            details: matches!(
+                kind,
+                fluorite_ipc::model::PEERS_DNS_NAMES_OP
+                    | fluorite_ipc::model::PEERS_NETWORK_DNS_NAMES_OP
+            ),
         }),
         (3 | fluorite_ipc::model::PEERS_NETWORK_OP, [selector_kind, bytes @ ..])
             if body.len() <= REQUEST_MAX =>
@@ -108,6 +128,35 @@ pub fn parse(kind: u8, body: &[u8]) -> io::Result<Request> {
                 app: selector(*selector_kind, bytes)?,
                 network: kind == fluorite_ipc::model::PEERS_NETWORK_OP,
             })
+        }
+        (
+            fluorite_ipc::model::COUNTRIES_OP | fluorite_ipc::model::COUNTRIES_NETWORK_OP,
+            [_, ..],
+        ) => {
+            let network = kind == fluorite_ipc::model::COUNTRIES_NETWORK_OP;
+            match parse(
+                if network {
+                    fluorite_ipc::model::GRAPH_NETWORK_OP
+                } else {
+                    2
+                },
+                body,
+            )? {
+                Request::Graph {
+                    start,
+                    end,
+                    step,
+                    app,
+                    ..
+                } => Ok(Request::Countries {
+                    start,
+                    end,
+                    step,
+                    app,
+                    network,
+                }),
+                _ => Err(invalid()),
+            }
         }
         (2 | fluorite_ipc::model::GRAPH_NETWORK_OP, [_, ..])
             if (25..=REQUEST_MAX).contains(&body.len()) =>
@@ -192,6 +241,7 @@ fn peer_body(
     app: Option<AppId>,
     network: bool,
     dns: bool,
+    details: bool,
 ) -> io::Result<Vec<u8>> {
     use crate::attribution::Totals;
     let selected = app
@@ -263,6 +313,7 @@ fn peer_body(
         out.extend(n.to_le_bytes());
     }
     out.extend((rows.len() as u32).to_le_bytes());
+    let budget = RESPONSE_MAX.saturating_sub(84 + rows.len() * 44 + 2);
     let mut names = Vec::new();
     let mut name_count = 0u16;
     for (i, (p, t)) in rows.into_iter().enumerate() {
@@ -270,16 +321,32 @@ fn peer_body(
             && name_count < 512
             && let Some(evidence) = d.names.get(&p)
         {
-            let (kind, name) = match evidence {
-                crate::dns::Evidence::Name(n) => (1u8, n.as_bytes()),
-                crate::dns::Evidence::Ambiguous => (2u8, &[][..]),
-                crate::dns::Evidence::Unknown => (0u8, &[][..]),
+            let (mut kind, mut payload) = match evidence {
+                crate::dns::Evidence::Name(n) => (1u8, n.as_bytes().to_vec()),
+                crate::dns::Evidence::Ambiguous {
+                    names: values,
+                    more,
+                } if details => {
+                    let mut data = vec![u8::from(*more), 0];
+                    for n in values.iter().flatten() {
+                        data[1] += 1;
+                        data.extend((n.len() as u16).to_le_bytes());
+                        data.extend(n.as_bytes());
+                    }
+                    (3u8, data)
+                }
+                crate::dns::Evidence::Ambiguous { .. } => (2u8, Vec::new()),
+                crate::dns::Evidence::Unknown => (0u8, Vec::new()),
             };
-            if kind != 0 && name.len() <= 253 {
+            if kind == 3 && names.len() + 5 + payload.len() > budget {
+                kind = 2;
+                payload.clear();
+            }
+            if kind != 0 && names.len() + 5 + payload.len() <= budget {
                 names.extend((i as u16).to_le_bytes());
                 names.push(kind);
-                names.extend((name.len() as u16).to_le_bytes());
-                names.extend(name);
+                names.extend((payload.len() as u16).to_le_bytes());
+                names.extend(payload);
                 name_count += 1;
             }
         }
@@ -311,6 +378,30 @@ fn peer_body(
         return Err(invalid());
     }
     Ok(out)
+}
+fn country_body(t: fluorite_history::timeline::CountryTotals) -> Vec<u8> {
+    use fluorite_history::timeline::CountryKey;
+    let mut out = Vec::with_capacity(76 + t.rows.len() * 26);
+    out.extend(t.source_resolution.to_le_bytes());
+    out.extend(t.observed.to_le_bytes());
+    out.extend(t.complete.to_le_bytes());
+    for n in t.total.into_iter().chain(t.unclassified) {
+        out.extend(n.to_le_bytes());
+    }
+    out.extend((t.rows.len() as u32).to_le_bytes());
+    for row in t.rows {
+        let key = match row.country {
+            CountryKey::Unknown => 0u16,
+            CountryKey::Local => 1,
+            CountryKey::Loopback => 2,
+            CountryKey::Country([a, b]) => 3 + u16::from(a - b'A') * 26 + u16::from(b - b'A'),
+        };
+        out.extend(key.to_le_bytes());
+        for n in [row.sent, row.received, row.events] {
+            out.extend(n.to_le_bytes());
+        }
+    }
+    out
 }
 // Read-only, no SQL, files, executable launch, policy or firewall actions.
 // The sole worker owns the connection. Errors deliberately contain no paths.
@@ -353,12 +444,25 @@ pub fn dispatch(
                 [start.to_le_bytes(), end.to_le_bytes()].concat()
             })
             .ok_or_else(|| invalid().into()),
+        Request::Countries {
+            start,
+            end,
+            step,
+            app,
+            network,
+        } => worker
+            .country_totals(start, end, step, app, network)
+            .map(country_body),
         Request::Peers { app, network } => recent
             .ok_or_else(|| invalid().into())
-            .and_then(|r| peer_body(worker, r, app, network, false).map_err(Into::into)),
-        Request::PeersDns { app, network } => recent
+            .and_then(|r| peer_body(worker, r, app, network, false, false).map_err(Into::into)),
+        Request::PeersDns {
+            app,
+            network,
+            details,
+        } => recent
             .ok_or_else(|| invalid().into())
-            .and_then(|r| peer_body(worker, r, app, network, true).map_err(Into::into)),
+            .and_then(|r| peer_body(worker, r, app, network, true, details).map_err(Into::into)),
         Request::Graph {
             start,
             end,

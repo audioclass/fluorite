@@ -151,6 +151,10 @@ pub const APPS_NETWORK_OP: u8 = 11;
 pub const PEERS_NETWORK_OP: u8 = 12;
 pub const PEERS_DNS_OP: u8 = 14;
 pub const PEERS_NETWORK_DNS_OP: u8 = 15;
+pub const COUNTRIES_OP: u8 = 16;
+pub const COUNTRIES_NETWORK_OP: u8 = 17;
+pub const PEERS_DNS_NAMES_OP: u8 = 18;
+pub const PEERS_NETWORK_DNS_NAMES_OP: u8 = 19;
 pub fn graph(start: i64, end: i64, step: i64, app: &AppSelector) -> io::Result<Graph> {
     graph_scoped(start, end, step, app, TrafficScope::All)
 }
@@ -290,7 +294,10 @@ pub enum PeerName {
     #[default]
     Unknown,
     Observed(String),
-    Ambiguous,
+    Ambiguous {
+        names: Vec<String>,
+        more: bool,
+    },
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerRow {
@@ -404,25 +411,65 @@ pub fn decode_peers_dns(b: &[u8]) -> io::Result<Peers> {
         let kind = header[2];
         let len = u16::from_le_bytes(header[3..5].try_into().unwrap()) as usize;
         at += 5;
-        if i >= count || len > 253 || !seen.insert(i) {
+        if i >= count || len > 2042 || !seen.insert(i) {
             return Err(fail());
         }
-        let name =
-            std::str::from_utf8(ext.get(at..at + len).ok_or_else(fail)?).map_err(|_| fail())?;
+        let payload = ext.get(at..at + len).ok_or_else(fail)?;
         at += len;
-        peers.rows[i].name = match kind {
-            2 if len == 0 => PeerName::Ambiguous,
-            1 if !name.is_empty()
-                && name.parse::<std::net::IpAddr>().is_err()
-                && name.split('.').all(|s| {
+        let hostname = |bytes: &[u8]| -> io::Result<String> {
+            let name = std::str::from_utf8(bytes).map_err(|_| fail())?;
+            if name.is_empty()
+                || name.len() > 253
+                || name.parse::<std::net::IpAddr>().is_ok()
+                || !name.split('.').all(|s| {
                     !s.is_empty()
                         && s.len() <= 63
                         && s.as_bytes()[0].is_ascii_alphanumeric()
                         && s.as_bytes()[s.len() - 1].is_ascii_alphanumeric()
                         && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
-                }) =>
+                })
             {
-                PeerName::Observed(name.to_owned())
+                return Err(fail());
+            }
+            Ok(name.to_ascii_lowercase())
+        };
+        peers.rows[i].name = match kind {
+            1 => PeerName::Observed(hostname(payload)?),
+            2 if len == 0 => PeerName::Ambiguous {
+                names: Vec::new(),
+                more: false,
+            },
+            3 => {
+                let flags = *payload.first().ok_or_else(fail)?;
+                let count = *payload.get(1).ok_or_else(fail)? as usize;
+                if flags > 1 || !(2..=8).contains(&count) {
+                    return Err(fail());
+                }
+                let mut cursor = 2;
+                let mut names = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let n = u16::from_le_bytes(
+                        payload
+                            .get(cursor..cursor + 2)
+                            .ok_or_else(fail)?
+                            .try_into()
+                            .unwrap(),
+                    ) as usize;
+                    cursor += 2;
+                    let name = hostname(payload.get(cursor..cursor + n).ok_or_else(fail)?)?;
+                    cursor += n;
+                    if names.contains(&name) {
+                        return Err(fail());
+                    }
+                    names.push(name);
+                }
+                if cursor != payload.len() {
+                    return Err(fail());
+                }
+                PeerName::Ambiguous {
+                    names,
+                    more: flags == 1,
+                }
             }
             _ => return Err(fail()),
         };
@@ -443,6 +490,16 @@ pub fn peers_scoped(app: &AppSelector, scope: TrafficScope) -> io::Result<Peers>
     } else {
         3
     };
+    let names_op = if scope == TrafficScope::Network {
+        PEERS_NETWORK_DNS_NAMES_OP
+    } else {
+        PEERS_DNS_NAMES_OP
+    };
+    if let Ok(body) = request(Endpoint::Collector, names_op, &req)
+        && let Ok(peers) = decode_peers_dns(&body)
+    {
+        return Ok(peers);
+    }
     let dns_op = if scope == TrafficScope::Network {
         PEERS_NETWORK_DNS_OP
     } else {
@@ -457,6 +514,136 @@ pub fn peers_scoped(app: &AppSelector, scope: TrafficScope) -> io::Result<Peers>
     decode_peers(&request(Endpoint::Collector, op, &req)?)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Ord, PartialOrd)]
+pub enum CountryId {
+    Unknown,
+    Local,
+    Loopback,
+    Country([u8; 2]),
+}
+impl CountryId {
+    fn parse(n: u16) -> Option<Self> {
+        Some(match n {
+            0 => Self::Unknown,
+            1 => Self::Local,
+            2 => Self::Loopback,
+            3..=678 => Self::Country([b'A' + ((n - 3) / 26) as u8, b'A' + ((n - 3) % 26) as u8]),
+            _ => return None,
+        })
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CountryRow {
+    pub country: CountryId,
+    pub traffic: [u64; 3],
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CountryTotals {
+    pub start: i64,
+    pub end: i64,
+    pub source_resolution: i64,
+    pub observed: u64,
+    pub complete: u64,
+    pub total: [u64; 3],
+    pub unclassified: [u64; 3],
+    pub rows: Vec<CountryRow>,
+}
+pub fn decode_countries(
+    b: &[u8],
+    start: i64,
+    end: i64,
+    step: i64,
+    network: bool,
+) -> io::Result<CountryTotals> {
+    if start < 0
+        || end <= start
+        || end - start > 366 * 86400
+        || step <= 0
+        || start % step != 0
+        || end % step != 0
+        || b.len() < 76
+    {
+        return Err(fail());
+    }
+    let source_resolution = i64at(b, 0)?;
+    let observed = u64at(b, 8)?;
+    let complete = u64at(b, 16)?;
+    if !matches!(source_resolution, 1 | 5 | 60 | 3600)
+        || step % source_resolution != 0
+        || observed > (end - start) as u64
+        || complete > observed
+    {
+        return Err(fail());
+    }
+    let total = [u64at(b, 24)?, u64at(b, 32)?, u64at(b, 40)?];
+    let unclassified = [u64at(b, 48)?, u64at(b, 56)?, u64at(b, 64)?];
+    if total
+        .iter()
+        .zip(unclassified)
+        .any(|(a, b)| a.checked_add(b).is_none())
+    {
+        return Err(fail());
+    }
+    let count = u32at(b, 72)? as usize;
+    if count > 679 || b.len() != 76 + 26 * count {
+        return Err(fail());
+    }
+    let mut rows = Vec::with_capacity(count);
+    let mut seen = std::collections::HashSet::new();
+    let mut sums = [0u64; 3];
+    for i in 0..count {
+        let at = 76 + 26 * i;
+        let country = CountryId::parse(u16::from_le_bytes(b[at..at + 2].try_into().unwrap()))
+            .ok_or_else(fail)?;
+        if !seen.insert(country) || (network && country == CountryId::Loopback) {
+            return Err(fail());
+        }
+        let traffic = [u64at(b, at + 2)?, u64at(b, at + 10)?, u64at(b, at + 18)?];
+        for (sum, n) in sums.iter_mut().zip(traffic) {
+            *sum = sum.checked_add(n).ok_or_else(fail)?;
+        }
+        rows.push(CountryRow { country, traffic });
+    }
+    if sums != total || (observed == 0 && total != [0; 3]) {
+        return Err(fail());
+    }
+    Ok(CountryTotals {
+        start,
+        end,
+        source_resolution,
+        observed,
+        complete,
+        total,
+        unclassified,
+        rows,
+    })
+}
+pub fn countries_scoped(
+    start: i64,
+    end: i64,
+    step: i64,
+    app: &AppSelector,
+    scope: TrafficScope,
+) -> io::Result<CountryTotals> {
+    let mut req = Vec::new();
+    for n in [start, end, step] {
+        req.extend(n.to_le_bytes());
+    }
+    selector(&mut req, app)?;
+    let network = scope == TrafficScope::Network;
+    let op = if network {
+        COUNTRIES_NETWORK_OP
+    } else {
+        COUNTRIES_OP
+    };
+    decode_countries(
+        &request(Endpoint::Collector, op, &req)?,
+        start,
+        end,
+        step,
+        network,
+    )
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,6 +674,30 @@ mod tests {
         b
     }
     #[test]
+    fn country_decode_validates_totals_coverage_and_scope() {
+        let mut b = Vec::new();
+        for n in [5u64, 10, 8, 10, 20, 3, 4, 5, 1] {
+            b.extend(n.to_le_bytes());
+        }
+        b.extend(1u32.to_le_bytes());
+        b.extend((3 + 20 * 26 + 18u16).to_le_bytes());
+        for n in [10u64, 20, 3] {
+            b.extend(n.to_le_bytes());
+        }
+        let d = decode_countries(&b, 0, 20, 5, true).unwrap();
+        assert_eq!(d.rows[0].country, CountryId::Country(*b"US"));
+        assert_eq!(d.unclassified, [4, 5, 1]);
+        assert_eq!(d.total, [10, 20, 3]);
+        let mut bad = b.clone();
+        bad[76] = 2;
+        bad[77] = 0;
+        assert!(decode_countries(&bad, 0, 20, 5, true).is_err());
+        assert!(decode_countries(&b[..b.len() - 1], 0, 20, 5, true).is_err());
+        bad = b.clone();
+        bad[24] = 99;
+        assert!(decode_countries(&bad, 0, 20, 5, true).is_err());
+    }
+    #[test]
     fn peer_decode_checks_address_coverage_and_accounting() {
         let good = sample_peer_reply();
         let p = decode_peers(&good).unwrap();
@@ -513,6 +724,30 @@ mod tests {
 
     #[test]
     fn dns_extension_keeps_exact_peer_totals_and_rejects_bad_names_or_indices() {
+        let mut multi = sample_peer_reply();
+        multi.extend(1u16.to_le_bytes());
+        let mut payload = vec![1, 2];
+        for n in [b"one.test", b"two.test"] {
+            payload.extend((n.len() as u16).to_le_bytes());
+            payload.extend(n);
+        }
+        multi.extend([0, 0, 3]);
+        multi.extend((payload.len() as u16).to_le_bytes());
+        multi.extend(&payload);
+        let rows = decode_peers_dns(&multi).unwrap().rows;
+        assert_eq!(
+            rows[0].name,
+            PeerName::Ambiguous {
+                names: vec!["one.test".into(), "two.test".into()],
+                more: true
+            }
+        );
+        let mut duplicate = multi.clone();
+        let end = duplicate.len();
+        duplicate[end - 8..].copy_from_slice(b"one.test");
+        assert!(decode_peers_dns(&duplicate).is_err());
+        multi.pop();
+        assert!(decode_peers_dns(&multi).is_err());
         let mut b = sample_peer_reply();
         let base = b.len();
         b.extend(2u16.to_le_bytes());
@@ -522,7 +757,13 @@ mod tests {
         let p = decode_peers_dns(&b).unwrap();
         assert_eq!(p.total, [100, 200, 10]);
         assert_eq!(p.rows[0].name, PeerName::Observed("host.test".into()));
-        assert_eq!(p.rows[1].name, PeerName::Ambiguous);
+        assert_eq!(
+            p.rows[1].name,
+            PeerName::Ambiguous {
+                names: Vec::new(),
+                more: false
+            }
+        );
         for offset in [base, base + 2, base + 4, base + 5, base + 7, base + 16] {
             let mut bad = b.clone();
             bad[offset] = 255;

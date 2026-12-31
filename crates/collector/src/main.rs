@@ -3,6 +3,8 @@ mod attribution;
 #[cfg(windows)]
 mod bench;
 #[cfg(windows)]
+mod country_classifier;
+#[cfg(windows)]
 mod destination;
 #[cfg(windows)]
 mod dns;

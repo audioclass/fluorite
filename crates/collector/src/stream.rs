@@ -10,7 +10,8 @@ use crate::{
 use fluorite_history::{
     AppId,
     timeline::{
-        AppSecond, Policy, Second, Timeline, TimelineBatch, TimelineCommit,
+        AppSecond, CountryKey, CountrySample, CountrySecond, Policy, Second, Timeline,
+        TimelineBatch, TimelineCommit,
         health::{Gap, Reason},
         worker::{QueueError, Receipt},
     },
@@ -286,6 +287,8 @@ struct Model {
     counts: Counts,
     recent: Recent,
     dns: crate::dns::RecentDns,
+    classifier: Option<crate::country_classifier::CountryClassifier>,
+    country_finalized: Vec<CountrySecond>,
 }
 impl Model {
     fn new(clock: Clock) -> Self {
@@ -305,6 +308,8 @@ impl Model {
             counts: Counts::default(),
             recent: Recent::default(),
             dns: crate::dns::RecentDns::default(),
+            classifier: None,
+            country_finalized: Vec::new(),
         }
     }
     fn net(&mut self, n: Net) -> io::Result<()> {
@@ -392,6 +397,12 @@ impl Model {
         for second in self.next..until {
             self.recent.advance(second);
             let mut apps = HashMap::<Option<&str>, (Totals, Totals)>::new();
+            // At most 512 identified app-country combinations per second,
+            // plus exact nonloopback Unknown and Loopback residual per app.
+            // With five seconds/2048 base app rows per batch this fits the
+            // independent 8192-country-row envelope.
+            let mut countries = HashMap::<(Option<&str>, CountryKey), Totals>::new();
+            let mut identified = 0usize;
             if let Some(events) = self.pending.remove(&second) {
                 self.pending_count -= events.len();
                 for event in events {
@@ -427,6 +438,19 @@ impl Model {
                         network.add(n);
                     }
 
+                    if let Some(classifier) = &mut self.classifier {
+                        let mut country = classifier.get(event.peer);
+                        if !matches!(country, CountryKey::Unknown | CountryKey::Loopback)
+                            && !countries.contains_key(&(key, country))
+                        {
+                            if identified >= 512 {
+                                country = CountryKey::Unknown;
+                            } else {
+                                identified += 1;
+                            }
+                        }
+                        countries.entry((key, country)).or_default().add(n);
+                    }
                     self.recent.observe(key, event);
                     if self.dns.has_answers()
                         && let Some(app) = key
@@ -471,6 +495,31 @@ impl Model {
                     received: all.received,
                     events: all.events,
                 });
+            }
+            if self.classifier.is_some() {
+                let rows = countries
+                    .into_iter()
+                    .map(|((path, country), total)| {
+                        let app = match path {
+                            Some(p) => AppId::verified(p).ok()?,
+                            None => AppId::unknown(),
+                        };
+                        Some(CountrySample {
+                            app,
+                            country,
+                            sent: total.sent,
+                            received: total.received,
+                            events: total.events,
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>();
+                if let Some(rows) = rows {
+                    self.country_finalized
+                        .push(CountrySecond { at: second, rows });
+                }
+                if let Some(classifier) = &mut self.classifier {
+                    classifier.trim();
+                }
             }
             result.push(Second {
                 at: second,
@@ -549,6 +598,7 @@ struct History<'a> {
     sequence: u64,
     pending: VecDeque<Receiver<Receipt>>,
     buffer: Vec<Second>,
+    country_buffer: Vec<CountrySecond>,
     rows: usize,
     committed: u64,
     confirmed: u64,
@@ -568,6 +618,7 @@ impl<'a> History<'a> {
             sequence: 0,
             pending: VecDeque::new(),
             buffer: vec![],
+            country_buffer: vec![],
             rows: 0,
             committed: 0,
             confirmed: 0,
@@ -619,7 +670,8 @@ impl<'a> History<'a> {
             now,
             std::mem::take(&mut self.buffer),
         )?
-        .provisional();
+        .provisional()
+        .with_countries(std::mem::take(&mut self.country_buffer));
         self.rows = 0;
         while self.pending.len() >= 4 {
             self.receive()?
@@ -641,10 +693,21 @@ impl<'a> History<'a> {
         }
         Ok(())
     }
+    #[cfg(test)]
     fn add(&mut self, seconds: Vec<Second>) -> Result<()> {
+        self.add_countries(seconds, Vec::new())
+    }
+    fn add_countries(&mut self, seconds: Vec<Second>, countries: Vec<CountrySecond>) -> Result<()> {
+        let mut countries = countries.into_iter().peekable();
         for second in seconds {
             if self.rows + second.apps.len() > 2048 || self.buffer.len() >= BATCH_SECONDS {
                 self.flush()?;
+            }
+            while countries.peek().is_some_and(|c| c.at < second.at) {
+                countries.next();
+            }
+            if countries.peek().is_some_and(|c| c.at == second.at) {
+                self.country_buffer.push(countries.next().unwrap());
             }
             self.rows += second.apps.len();
             self.buffer.push(second);
@@ -748,6 +811,9 @@ fn aggregate_owned(
 ) -> Result<StreamReport> {
     let mut model = Model::new(clock);
     model.manifest = manifest;
+    if service.is_some() {
+        model.classifier = Some(crate::country_classifier::CountryClassifier::default());
+    }
     let mut history = History::new(owner)?;
     let interface = if let Some(c) = service {
         Some(crate::pipe::LivePipe::start_service(
@@ -894,7 +960,8 @@ fn aggregate_owned(
                 }
                 last_health = Some(at);
                 let until = clock.second(at) - LAG;
-                history.add(model.finalize(until, None)?)?;
+                let seconds = model.finalize(until, None)?;
+                history.add_countries(seconds, std::mem::take(&mut model.country_finalized))?;
                 history.confirm(until.min(model.next))?;
                 if let Some(p) = &interface
                     && model.next > model.first
@@ -929,14 +996,16 @@ fn aggregate_owned(
                 p.publish_preview(ring.snapshot(as_of_ms))?;
             }
             let until = clock.second(last_clock.anchor) - LAG;
-            history.add(model.finalize(until, None)?)?;
+            let seconds = model.finalize(until, None)?;
+            history.add_countries(seconds, std::mem::take(&mut model.country_finalized))?;
             if last_graph.elapsed() >= Duration::from_secs(5) && history.sequence > 0 {
                 last_graph = Instant::now();
                 history.graph(model.first.max(model.next - 60), model.next)?;
             }
         }
     };
-    history.add(model.finalize(end + 1, Some(complete_before))?)?;
+    let seconds = model.finalize(end + 1, Some(complete_before))?;
+    history.add_countries(seconds, std::mem::take(&mut model.country_finalized))?;
     if !model.pending.is_empty() {
         return Err(io::Error::other("Event later than end marker").into());
     }
@@ -1584,6 +1653,35 @@ mod tests {
                 address: "192.0.2.1:443".parse().unwrap(),
             },
         }
+    }
+    #[test]
+    fn country_classification_conserves_unknown_local_loopback() {
+        let mut m = Model::new(clock());
+        m.classifier = Some(crate::country_classifier::CountryClassifier::default());
+        for (ip, bytes) in [
+            ("192.0.2.1:443", 11),
+            ("192.168.1.10:443", 22),
+            ("127.0.0.1:443", 33),
+        ] {
+            let mut n = event(42, 1500, bytes);
+            n.peer.address = ip.parse().unwrap();
+            m.net(n).unwrap();
+        }
+        let sec = m.finalize(3601, None).unwrap();
+        let countries = std::mem::take(&mut m.country_finalized);
+        assert_eq!(countries.len(), 1);
+        let rows = &countries[0].rows;
+        for (k, bytes) in [
+            (CountryKey::Unknown, 11),
+            (CountryKey::Local, 22),
+            (CountryKey::Loopback, 33),
+        ] {
+            assert_eq!(rows.iter().find(|r| r.country == k).unwrap().sent, bytes);
+        }
+        let batch = TimelineBatch::new([1; 16], 1, [2; 16], 3601, sec)
+            .unwrap()
+            .with_countries(countries);
+        assert_eq!(batch.country_rejected(), 0);
     }
     #[test]
     fn mixed_normal_and_loopback_events_finalize_independent_scope_totals() {

@@ -20,7 +20,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("fixture peer unavailable")?;
     let good = match (&r.name, args[1].as_str()) {
         (PeerName::Observed(n), expected) if expected.ends_with(".test") => n == expected,
-        (PeerName::Ambiguous, "ambiguous") | (PeerName::Unknown, "unknown") => true,
+        (PeerName::Ambiguous { names, .. }, "ambiguous") => {
+            names.iter().any(|n| n == "fluorite-dns-fixture.test")
+                && names.iter().any(|n| n == "fluorite-dns-other.test")
+        }
+        (PeerName::Unknown, "unknown") => true,
         _ => false,
     };
     let graph = model::graph(peers.start, peers.end, 1, &AppSelector::All)?;

@@ -1001,12 +1001,17 @@ dependencies = [
 name = "fluorite-collector"
 version = "0.1.0"
 dependencies = [
+ "fluorite-geo",
  "fluorite-history",
  "fluorite-ipc",
  "sha2",
  "windows",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "fluorite-geo"
+version = "0.1.0"
 
 [[package]]
 name = "fluorite-history"
@@ -1044,6 +1049,7 @@ name = "fluorite-ui"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "fluorite-geo",
  "fluorite-ipc",
  "wgpu",
  "windows",

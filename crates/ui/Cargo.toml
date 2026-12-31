@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 fluorite-ipc = { path = "../ipc" }
+fluorite-geo = { path = "../geo" }
 eframe = { version = "=0.38.1", default-features = false, features = ["glow", "wgpu_no_default_features", "default_fonts", "accesskit"] }
 wgpu = { version = "30.0", default-features = false, features = ["dx12", "wgsl", "std"] }
 

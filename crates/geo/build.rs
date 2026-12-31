@@ -1,5 +1,5 @@
 //! No implicit downloads. Explicitly prepared, pinned local data is
-//! validated once at build time and linked only into the foreground UI.
+//! validated once at build time and linked into the collector and UI.
 #[allow(dead_code)]
 #[path = "src/geo_format.rs"]
 mod format;

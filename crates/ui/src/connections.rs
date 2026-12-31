@@ -67,16 +67,52 @@ pub(super) fn location_cell(ui: &mut egui::Ui, location: Option<&geo::Location>)
         }
         _ => "No reliable country estimate is available.".into(),
     };
-    ui.add(egui::Label::new(text(label)).wrap_mode(egui::TextWrapMode::Truncate))
-        .on_hover_text(note);
+    ui.horizontal(|ui| {
+        if let Some(code) = location.and_then(geo::Location::code) {
+            let _ = geo_map::flag(ui, code);
+        }
+        ui.add(egui::Label::new(text(label)).wrap_mode(egui::TextWrapMode::Truncate))
+    })
+    .inner
+    .on_hover_text(note);
 }
 pub(super) fn hostname_cell(ui: &mut egui::Ui, name: &PeerName) {
     match name {
         PeerName::Observed(n) => {
             ui.add(egui::Label::new(text(n)).wrap_mode(egui::TextWrapMode::Truncate)).on_hover_text(format!("{n} — Recent DNS answer observed in the same process lifetime before traffic. TTL unavailable; not verified endpoint identity."));
         }
-        PeerName::Ambiguous => {
-            ui.label(RichText::new("Multiple names").color(AMBER)).on_hover_text("Recent observed DNS names conflict for this endpoint; no single name inferred.");
+        PeerName::Ambiguous { names, more } => {
+            let hint = if names.is_empty() {
+                "Recent observed DNS names conflict; individual names unavailable.".into()
+            } else {
+                format!(
+                    "Observed DNS names (not endpoint identity):\n{}{}",
+                    names.join("\n"),
+                    if *more {
+                        "\nAdditional names omitted"
+                    } else {
+                        ""
+                    }
+                )
+            };
+            ui.menu_button(RichText::new("Multiple names").color(AMBER), |ui| {
+                ui.label(muted("Observed DNS names"));
+                if names.is_empty() {
+                    ui.label(muted("Individual names unavailable."));
+                }
+                for n in names {
+                    ui.label(text(n));
+                }
+                if *more {
+                    ui.label(muted("Additional names omitted."));
+                }
+                if !names.is_empty() && ui.button("Copy names").clicked() {
+                    ui.ctx().copy_text(names.join("\n"));
+                    ui.close();
+                }
+            })
+            .response
+            .on_hover_text(hint);
         }
         PeerName::Unknown => {
             ui.label(muted("—")).on_hover_text(
@@ -105,7 +141,7 @@ fn rank_rows(
                         .to_string()
                         .to_ascii_lowercase()
                         .contains(&filter)
-                    || matches!(&row.name, PeerName::Observed(name) if name.contains(&filter))
+                    || matches!(&row.name, PeerName::Observed(name) if name.contains(&filter)) || matches!(&row.name,PeerName::Ambiguous{names,..} if names.iter().any(|n|n.contains(&filter)))
                     || row.transport.label().to_ascii_lowercase().contains(&filter)
                     || locations.get(*i).is_some_and(|g| {
                         g.label().to_lowercase().contains(&filter)
@@ -269,18 +305,24 @@ pub struct ConnectionsView {
     snapshot: Option<Snapshot>,
     error: Option<String>,
     filter: String,
+    country_filter: Option<String>,
     protocol: Option<Transport>,
     sort: Sort,
     indices: Vec<usize>,
     dirty: bool,
     demo: bool,
+    country: country_view::CountryView,
+    map_mode: bool,
+    range: Range,
+    window_end: Option<i64>,
+    catalog_end: Option<i64>,
 }
 impl ConnectionsView {
     pub fn new(ctx: egui::Context, demo: bool) -> Self {
         let (requests, replies) = if demo {
             (None, None)
         } else {
-            let (tx, rx) = start_worker(ctx);
+            let (tx, rx) = start_worker(ctx.clone());
             (Some(tx), Some(rx))
         };
         let snapshot = demo.then(|| demo_snapshot(&AppSelector::All));
@@ -298,12 +340,26 @@ impl ConnectionsView {
             snapshot,
             error: None,
             filter: String::new(),
+            country_filter: None,
             protocol: None,
             sort: Sort::Total,
             indices: Vec::new(),
             dirty: true,
             demo,
+            country: country_view::CountryView::new(ctx, demo),
+            map_mode: false,
+            range: Range::Live,
+            window_end: None,
+            catalog_end: None,
         }
+    }
+    pub fn set_window(&mut self, range: Range, end: Option<i64>, catalog: Option<&Apps>) {
+        if self.range != range || self.catalog_end != end {
+            self.catalog = catalog.cloned();
+            self.catalog_end = end;
+        }
+        self.range = range;
+        self.window_end = end;
     }
     pub fn scope(&self) -> TrafficScope {
         self.scope
@@ -313,6 +369,7 @@ impl ConnectionsView {
             return;
         }
         self.scope = scope;
+        self.catalog_end = None;
         self.generation = self.generation.wrapping_add(1);
         self.snapshot = self.demo.then(|| demo_snapshot(&self.app));
         self.catalog = self.snapshot.as_ref().and_then(|s| s.apps.clone());
@@ -341,7 +398,9 @@ impl ConnectionsView {
                 if reply.generation == self.generation {
                     match reply.result {
                         Ok(s) => {
-                            self.catalog = s.apps.clone();
+                            if self.window_end.is_none() {
+                                self.catalog = s.apps.clone();
+                            }
                             self.snapshot = Some(s);
                             self.error = None;
                             self.dirty = true;
@@ -366,12 +425,19 @@ impl ConnectionsView {
         }
     }
     pub fn ui(&mut self, ui: &mut egui::Ui) {
-        self.poll();
+        if !self.map_mode {
+            self.poll();
+        }
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.label(text("Recent destinations").size(27.0).strong());
+                ui.label(text("Destinations").size(25.0).strong());
                 ui.label(
-                    muted("Observed TCP and UDP peers from the current capture session").size(13.0),
+                    muted(if self.map_mode {
+                        "Country history for the shared time window"
+                    } else {
+                        "Individual endpoints from the most recent five minutes"
+                    })
+                    .size(12.0),
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -388,14 +454,23 @@ impl ConnectionsView {
                 } else {
                     ("WAITING", MUTED)
                 };
-                ui.label(RichText::new(badge).color(color).size(12.0).strong());
+                if !self.map_mode || self.demo {
+                    ui.label(RichText::new(badge).color(color).size(12.0).strong());
+                }
             });
         });
         ui.add_space(4.0);
         let mut chosen = None;
-        let mut scope = self.scope;
+
         ui.horizontal_wrapped(|ui| {
-            scope_picker(ui, &mut scope, "destination-traffic-scope");
+            if ui.selectable_label(!self.map_mode, "Endpoints").clicked() {
+                self.map_mode = false;
+                self.next = Instant::now();
+            }
+            if ui.selectable_label(self.map_mode, "Country map").clicked() {
+                self.map_mode = true;
+            }
+            ui.separator();
             ui.label(muted("APPLICATION").size(11.0).strong());
             egui::ComboBox::from_id_salt("peer-app")
                 .selected_text(&self.label)
@@ -424,13 +499,17 @@ impl ConnectionsView {
             if self.catalog.is_none() {
                 ui.label(muted("Application list unavailable").size(11.0));
             } else {
-                ui.label(muted("Top apps in the retained window").size(11.0));
+                ui.label(muted("Apps in the selected window").size(11.0));
             }
             if ui.button("Refresh").clicked() {
-                self.next = Instant::now();
+                if self.map_mode {
+                    self.country.refresh();
+                } else {
+                    self.next = Instant::now();
+                }
             }
         });
-        self.set_scope(scope);
+
         if let Some((app, label)) = chosen {
             self.select(app, label);
         }
@@ -441,6 +520,18 @@ impl ConnectionsView {
             .on_hover_text(path);
         }
         ui.add_space(4.0);
+        if self.map_mode {
+            if let Some(code) =
+                self.country
+                    .ui(ui, self.range, self.scope, &self.app, self.window_end)
+            {
+                self.country_filter = Some(code);
+                self.dirty = true;
+                self.map_mode = false;
+                self.next = Instant::now();
+            }
+            return;
+        }
         let Some(s) = &self.snapshot else {
             panel().show(ui, |ui| {
                 if self.waiting {
@@ -456,32 +547,20 @@ impl ConnectionsView {
         let seconds = peers.end - peers.start;
         let age = unix_now().saturating_sub(peers.end).max(0);
         let groups = listed_protocols(peers);
-        panel().inner_margin(8.).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for (label, value, color) in [
-                    ("Download", size(peers.total[1]), MINT),
-                    ("Upload", size(peers.total[0]), LILAC),
-                    ("Total", total_size(peers.total), TEXT),
+        ui.horizontal_wrapped(|ui| {
+            ui.label(muted("Recent endpoints").size(11.));
+            ui.label(RichText::new(format!("↓ {}", size(peers.total[1]))).color(MINT));
+            ui.label(RichText::new(format!("↑ {}", size(peers.total[0]))).color(LILAC));
+            ui.label(text(format!("Total {}", total_size(peers.total))));
+            ui.menu_button("Breakdown", |ui| {
+                for (label, traffic) in [
+                    ("TCP", groups[0]),
+                    ("UDP", groups[1]),
+                    ("Other / unlisted", peers.other),
                 ] {
-                    ui.label(muted(label).size(11.));
-                    ui.label(RichText::new(value).color(color).strong().size(16.));
-                    ui.add_space(8.);
+                    ui.label(text(label));
+                    usage_bar(ui, traffic, peers.total);
                 }
-                ui.menu_button("Traffic breakdown", |ui| {
-                    ui.set_min_width(280.);
-                    for (label, traffic) in [
-                        ("TCP", groups[0]),
-                        ("UDP", groups[1]),
-                        ("Other / unlisted", peers.other),
-                    ] {
-                        ui.horizontal(|ui| {
-                            ui.label(text(label));
-                            ui.label(RichText::new(size(traffic[1])).color(MINT));
-                            ui.label(RichText::new(size(traffic[0])).color(LILAC));
-                        });
-                        usage_bar(ui, traffic, peers.total);
-                    }
-                });
             });
         });
         ui.add_space(5.);
@@ -495,6 +574,15 @@ impl ConnectionsView {
                         .desired_width(200.0),
                 );
                 self.dirty |= search.changed();
+                if let Some(code) = self.country_filter.clone()
+                    && ui
+                        .button(format!("Country: {code} ×"))
+                        .on_hover_text("Clear exact map-country filter")
+                        .clicked()
+                {
+                    self.country_filter = None;
+                    self.dirty = true;
+                }
                 for (proto, label) in [
                     (None, "All"),
                     (Some(Transport::Tcp), "TCP"),
@@ -523,6 +611,11 @@ impl ConnectionsView {
             if self.dirty {
                 self.indices =
                     rank_rows(peers, &s.locations, &self.filter, self.protocol, self.sort);
+                if let Some(code) = self.country_filter.as_deref() {
+                    self.indices.retain(|i| {
+                        s.locations.get(*i).and_then(geo::Location::code) == Some(code)
+                    });
+                }
                 self.dirty = false;
             }
             ui.label(
@@ -563,7 +656,7 @@ impl ConnectionsView {
             } else {
                 egui::ScrollArea::vertical()
                     .id_salt("peer-table")
-                    .max_height((ui.clip_rect().bottom() - ui.cursor().top() - 86.).max(60.))
+                    .max_height((ui.clip_rect().bottom() - ui.cursor().top() - 122.).max(60.))
                     .show_rows(ui, 24.0, self.indices.len(), |ui, range| {
                         for index in range {
                             let row_index = self.indices[index];
@@ -646,6 +739,36 @@ impl ConnectionsView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_country_map_fits_and_preserves_selected_window() {
+        let ctx = egui::Context::default();
+        let mut view = ConnectionsView::new(ctx.clone(), true);
+        view.map_mode = true;
+        for range in [Range::Live, Range::Month, Range::Year] {
+            view.set_window(range, Some(1_800_000_000), None);
+            for dimensions in [[850., 640.], [1320., 900.]] {
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            Vec2::new(dimensions[0], dimensions[1]),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        view.ui(ui);
+                        assert!(
+                            ui.min_rect().bottom() <= dimensions[1] + 1.,
+                            "map view bottom {}",
+                            ui.min_rect().bottom()
+                        );
+                    },
+                );
+                output.drop_without_applying_deltas();
+            }
+            assert_eq!(view.range, range);
+        }
+    }
     #[test]
     fn protocol_totals_and_filters_remain_measured() {
         let snap = demo_snapshot(&AppSelector::All);
