@@ -129,9 +129,16 @@ fn recovery_handle(expected: &GUID, p: &EVENT_TRACE_PROPERTIES) -> io::Result<CO
         || p.EnableFlags != (EVENT_TRACE_FLAG_NETWORK_TCPIP | EVENT_TRACE_FLAG_PROCESS)
         || p.LogFileNameOffset != 0
     {
-        return Err(io::Error::other(
-            "Trace ownership mismatch; refusing to stop session",
-        ));
+        return Err(io::Error::other(format!(
+            "Trace ownership mismatch; refusing to stop session (GUID exact {}, handle nonzero {}, mode 0x{:X} expected 0x{:X}, flags 0x{:X} expected 0x{:X}, logfile offset {})",
+            same_guid(expected, &p.Wnode.Guid),
+            handle != 0,
+            p.LogFileMode,
+            EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE,
+            p.EnableFlags,
+            EVENT_TRACE_FLAG_NETWORK_TCPIP | EVENT_TRACE_FLAG_PROCESS,
+            p.LogFileNameOffset
+        )));
     }
     Ok(CONTROLTRACE_HANDLE { Value: handle })
 }
@@ -609,6 +616,36 @@ pub fn test_service_trace_lease() -> io::Result<()> {
     if !same_guid(&parse_lease(&bytes)?, &session.guid) {
         return Err(io::Error::other("Diagnostic trace lease mismatch"));
     }
+    let direct = session.control(EVENT_TRACE_CONTROL_QUERY)?;
+    println!(
+        "Owned-handle query: GUID exact {}, handle exact {}, mode 0x{:X}, flags 0x{:X}, logfile offset {}",
+        same_guid(&session.guid, &direct.Wnode.Guid),
+        unsafe { direct.Wnode.Anonymous1.HistoricalContext } == session.handle.Value,
+        direct.LogFileMode,
+        direct.EnableFlags,
+        direct.LogFileNameOffset
+    );
+    let mut by_name = Properties::new(&session.name, GUID::from_u128(0), false);
+    let status = unsafe {
+        ControlTraceW(
+            CONTROLTRACE_HANDLE { Value: 0 },
+            session.name.as_ptr(),
+            &mut by_name.header,
+            EVENT_TRACE_CONTROL_QUERY,
+        )
+    };
+    if status != 0 {
+        return Err(win_error("Compare owned logger query", status));
+    }
+    println!(
+        "Zero-input-GUID name query: GUID exact {}, GUID zero {}, handle exact {}, mode 0x{:X}, flags 0x{:X}, logfile offset {}",
+        same_guid(&session.guid, &by_name.header.Wnode.Guid),
+        same_guid(&GUID::from_u128(0), &by_name.header.Wnode.Guid),
+        unsafe { by_name.header.Wnode.Anonymous1.HistoricalContext } == session.handle.Value,
+        by_name.header.LogFileMode,
+        by_name.header.EnableFlags,
+        by_name.header.LogFileNameOffset
+    );
     recover_service_trace(&dir.0)?;
     session.stopped = true;
     session.lease.take();
