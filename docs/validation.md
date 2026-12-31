@@ -217,3 +217,24 @@ The continuous diagnostic preserves one owned pipe instance for the entire captu
 The publisher clones a bounded recent endpoint snapshot only after a completed health confirmation and committed-second drain, currently at approximately five-second checkpoints; this is a confirmed snapshot cadence, not the proposed final one-second live presentation. The window request reports exact retained start/end seconds and is explicitly unavailable before the first publish. The endpoint response is cross-checked against the matching graph interval, including observed/complete seconds, exact byte/event totals and Other. Invalidation or failure ends the finite diagnostic; production still needs an explicit unavailable/stale state and restart ownership policy.
 
 A separate unprivileged client process against an incrementally written synthetic history observed 32 exact matching endpoint/graph pairs across 16 advancing committed windows spanning 19 seconds. The client held a partial request open beyond the deadline; the server recovered the same pipe name, completed 65 requests, rejected one timed-out request, and shut down cleanly. Worst combined query-pair latency was 102.8 ms, including reconnection and the deliberate 50 ms per-transaction pacing. The native regression also committed a writer batch while the client was stalled; an idle shutdown completed in under one second. All 63 workspace tests, Clippy, and the previous four separate-process protocol checks passed. No service was installed or firewall modified. Real capture under concurrent IPC and a separate elevated-service/unprivileged-operator security matrix remain required.
+
+### Concurrent live IPC release regression
+
+Both finite elevated diagnostics used the actual ETW session, history worker, bounded endpoint publisher and separate reconnecting client process. Each deliberately stalled a partial request beyond the deadline; one timeout was rejected in each run, then traffic/history queries continued against the same pipe instance. All endpoint totals and exact app bytes matched, including 4,026,531,840 bytes each direction for the paced two-child loopback workload in 60.10 seconds (536.0 Mbit/s each direction). No lost/late events, identity conflicts, unknown bytes, endpoint overflow, metadata errors or capacity errors were reported.
+
+| Metric | Sustained loopback + IPC | Ordinary traffic + IPC |
+|---|---:|---:|
+| Elapsed | 62.841 s | 120.763 s |
+| Decoded/stored events | 17,311 | 6,475 |
+| Matched live peer/graph query pairs | 85 | 212 |
+| Advancing committed windows / span | 8 / 40 s | 20 / 100 s |
+| Completed pipe requests / timed out | 188 / 1 | 442 / 1 |
+| Worst graph + peer query pair | 115.7 ms | 112.6 ms |
+| Observed / confirmed complete seconds | 63 / 61 | 122 / 120 |
+| Health checkpoints | 13 | 24 |
+| Collector, writer and pipe final working set | 20.62 MiB | 20.52 MiB |
+| Peak working set | 26.86 MiB | 26.46 MiB |
+| Private bytes | 4.38 MiB | 4.70 MiB |
+| Average collector CPU (fraction of 16-logical-processor host) | 0.036% | 0.038% |
+
+CPU and memory numbers exclude the independent diagnostic reader and traffic children; the actual UI/tray does not exist yet. The previous ordinary collector-only run ended at 19.78 MiB and peaked at 26.04 MiB, but ordinary traffic differs between runs; these are comparisons, not exact incremental cost. Both test processes and the scratch databases/executable copies exited or were removed. The tests did not install a service, persist personal capture, or modify any firewall settings. The next lifecycle qualification must cover shutdown under traffic and stalled reads, synthetic short/long suspend/resume gaps without fabricated idle or unbounded catch-up, restart ownership and explicit stale/unavailable status. Installed SCM and distinct unprivileged operator security still require isolated VM validation.
