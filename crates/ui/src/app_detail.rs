@@ -175,18 +175,24 @@ impl AppDetail {
                             .then_with(|| a.address.cmp(&b.address))
                     });
                     egui::Grid::new("selected-app-peer-preview")
-                        .num_columns(5)
+                        .num_columns(6)
                         .striped(true)
-                        .min_col_width((ui.available_width() - 50.).max(200.) / 5.)
+                        .min_col_width((ui.available_width() - 50.).max(200.) / 6.)
                         .show(ui, |ui| {
-                            for title in
-                                ["IP / PORT", "LOCATION", "TRANSPORT", "DOWNLOAD", "UPLOAD"]
-                            {
+                            for title in [
+                                "IP / PORT",
+                                "OBSERVED DNS",
+                                "LOCATION",
+                                "TRANSPORT",
+                                "DOWNLOAD",
+                                "UPLOAD",
+                            ] {
                                 ui.label(muted(title).size(11.));
                             }
                             ui.end_row();
                             for (i, r) in rows.iter().take(5) {
                                 ui.label(text(r.address.to_string()));
+                                connections::hostname_cell(ui, &r.name);
                                 connections::location_cell(ui, locations.get(*i));
                                 ui.label(muted(r.transport.label()));
                                 ui.label(RichText::new(size(r.traffic[1])).color(MINT));

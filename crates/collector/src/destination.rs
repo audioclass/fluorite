@@ -1,6 +1,6 @@
 //! Bounded recent endpoint detail, independent of durable app totals.
 //! Endpoint keys are packet peer IP/port and transport, not inferred host
-//! names, local ephemeral ports, DNS lookups or payload inspection.
+//! names, local ephemeral ports or payload inspection. Optional passive DNS evidence only annotates exact retained peer rows.
 use crate::{
     attribution::{Network, Totals},
     net::{Direction, Flow, Protocol},
@@ -48,6 +48,7 @@ pub struct Net {
 struct Minute {
     start: i64,
     apps: HashMap<String, HashMap<Peer, Totals>>,
+    names: HashMap<String, HashMap<Peer, crate::dns::Evidence>>,
     rows: usize,
     total: Totals,
     network_total: Totals,
@@ -77,6 +78,7 @@ pub struct Detail {
     pub start: i64,
     pub end: i64,
     pub peers: HashMap<Peer, Totals>,
+    pub names: HashMap<Peer, crate::dns::Evidence>,
     pub listed: Totals,
     pub all: Totals,
     pub overflow: Totals,
@@ -128,6 +130,27 @@ impl Recent {
             }
         }
     }
+    pub(crate) fn observe_dns(&mut self, app: &str, peer: Peer, proof: crate::dns::Evidence) {
+        if let Some(m) = self.minutes.back_mut()
+            && m.apps.get(app).is_some_and(|p| p.contains_key(&peer))
+        {
+            if let Some(names) = m.names.get_mut(app) {
+                names.entry(peer).or_default().merge(proof);
+            } else {
+                m.names
+                    .entry(app.to_owned())
+                    .or_default()
+                    .entry(peer)
+                    .or_default()
+                    .merge(proof);
+            }
+        }
+    }
+    pub(crate) fn clear_dns(&mut self) {
+        for m in &mut self.minutes {
+            m.names.clear();
+        }
+    }
     /// No unlisted destination is presumed absent. For a selected app,
     /// derive its exact Other total by subtracting listed values from the
     /// independently committed app timeline over this very same interval.
@@ -152,6 +175,7 @@ impl Recent {
             start,
             end: self.end,
             peers: HashMap::new(),
+            names: HashMap::new(),
             listed: Totals::default(),
             all: Totals::default(),
             overflow: Totals::default(),
@@ -175,6 +199,9 @@ impl Recent {
                     }
                     d.listed.merge(*totals);
                     d.peers.entry(*peer).or_default().merge(*totals);
+                    if let Some(proof) = m.names.get(key).and_then(|names| names.get(peer)) {
+                        d.names.entry(*peer).or_default().merge(proof.clone());
+                    }
                 }
             }
         }

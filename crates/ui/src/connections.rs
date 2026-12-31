@@ -1,7 +1,7 @@
 //! Bounded, foreground-only view of retained packet peers. Offline country estimates;
-//! no DNS or network lookups. These are observed endpoint keys, not a socket inventory.
+//! passive DNS evidence, no active DNS/network lookups. Endpoint keys are measured peers, not socket inventory.
 use super::*;
-use fluorite_ipc::model::{PeerRow, Peers, Transport};
+use fluorite_ipc::model::{PeerName, PeerRow, Peers, Transport};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Sort {
@@ -70,6 +70,21 @@ pub(super) fn location_cell(ui: &mut egui::Ui, location: Option<&geo::Location>)
     ui.add(egui::Label::new(text(label)).wrap_mode(egui::TextWrapMode::Truncate))
         .on_hover_text(note);
 }
+pub(super) fn hostname_cell(ui: &mut egui::Ui, name: &PeerName) {
+    match name {
+        PeerName::Observed(n) => {
+            ui.add(egui::Label::new(text(n)).wrap_mode(egui::TextWrapMode::Truncate)).on_hover_text(format!("{n} — Recent DNS answer observed in the same process lifetime before traffic. TTL unavailable; not verified endpoint identity."));
+        }
+        PeerName::Ambiguous => {
+            ui.label(RichText::new("Multiple names").color(AMBER)).on_hover_text("Recent observed DNS names conflict for this endpoint; no single name inferred.");
+        }
+        PeerName::Unknown => {
+            ui.label(muted("—")).on_hover_text(
+                "No recent attributable DNS answer; IP shown without a guessed name.",
+            );
+        }
+    }
+}
 fn rank_rows(
     peers: &Peers,
     locations: &[geo::Location],
@@ -90,6 +105,7 @@ fn rank_rows(
                         .to_string()
                         .to_ascii_lowercase()
                         .contains(&filter)
+                    || matches!(&row.name, PeerName::Observed(name) if name.contains(&filter))
                     || row.transport.label().to_ascii_lowercase().contains(&filter)
                     || locations.get(*i).is_some_and(|g| {
                         g.label().to_lowercase().contains(&filter)
@@ -161,6 +177,7 @@ fn demo_snapshot(app: &AppSelector) -> Snapshot {
         ("@unknown", [30, 150, 3]),
     ];
     let mk = |proto: Transport, address: &str, traffic| PeerRow {
+        name: PeerName::Unknown,
         transport: proto,
         address: address.parse().unwrap(),
         traffic,
@@ -474,7 +491,7 @@ impl ConnectionsView {
                 ui.add_space(14.0);
                 let search = ui.add(
                     egui::TextEdit::singleline(&mut self.filter)
-                        .hint_text("Filter IP, port, country or protocol")
+                        .hint_text("Filter DNS, IP, country or protocol")
                         .desired_width(200.0),
                 );
                 self.dirty |= search.changed();
@@ -516,9 +533,10 @@ impl ConnectionsView {
                 ))
                 .size(11.0),
             );
-            ui.columns(7, |cols| {
+            ui.columns(8, |cols| {
                 for (col, label) in cols.iter_mut().zip([
                     "IP / PORT",
+                    "OBSERVED DNS",
                     "LOCATION",
                     "TRANSPORT",
                     "DOWNLOAD",
@@ -550,7 +568,7 @@ impl ConnectionsView {
                         for index in range {
                             let row_index = self.indices[index];
                             let r = &peers.rows[row_index];
-                            ui.columns(7, |cols| {
+                            ui.columns(8, |cols| {
                                 let address = r.address.to_string();
                                 cols[0]
                                     .add(
@@ -558,12 +576,13 @@ impl ConnectionsView {
                                             .wrap_mode(egui::TextWrapMode::Truncate),
                                     )
                                     .on_hover_text(&address);
-                                location_cell(&mut cols[1], s.locations.get(row_index));
-                                cols[2].label(muted(r.transport.label()));
-                                cols[3].label(RichText::new(size(r.traffic[1])).color(MINT));
-                                cols[4].label(RichText::new(size(r.traffic[0])).color(LILAC));
-                                cols[5].label(text(total_size(r.traffic)));
-                                cols[6].label(muted(r.traffic[2].to_string()));
+                                hostname_cell(&mut cols[1], &r.name);
+                                location_cell(&mut cols[2], s.locations.get(row_index));
+                                cols[3].label(muted(r.transport.label()));
+                                cols[4].label(RichText::new(size(r.traffic[1])).color(MINT));
+                                cols[5].label(RichText::new(size(r.traffic[0])).color(LILAC));
+                                cols[6].label(text(total_size(r.traffic)));
+                                cols[7].label(muted(r.traffic[2].to_string()));
                             });
                             ui.add_space(2.0);
                         }
@@ -571,14 +590,15 @@ impl ConnectionsView {
             }
             ui.separator();
             if peers.other != [0; 3] {
-                ui.columns(7, |cols| {
+                ui.columns(8, |cols| {
                     cols[0].label(RichText::new("Other / unlisted").color(AMBER).strong());
-                    cols[1].label(muted("Unknown"));
+                    cols[1].label(muted("—"));
                     cols[2].label(muted("Unknown"));
-                    cols[3].label(text(size(peers.other[1])));
-                    cols[4].label(text(size(peers.other[0])));
-                    cols[5].label(text(total_size(peers.other)));
-                    cols[6].label(muted(peers.other[2].to_string()));
+                    cols[3].label(muted("Unknown"));
+                    cols[4].label(text(size(peers.other[1])));
+                    cols[5].label(text(size(peers.other[0])));
+                    cols[6].label(text(total_size(peers.other)));
+                    cols[7].label(muted(peers.other[2].to_string()));
                 });
             }
         });
@@ -681,6 +701,18 @@ mod tests {
 
     #[test]
     fn destinations_view_renders_with_filter_and_app_selection() {
+        let mut sample = demo_snapshot(&AppSelector::All);
+        sample.peers.rows[0].name = PeerName::Observed("sample.test".into());
+        assert_eq!(
+            rank_rows(
+                &sample.peers,
+                &sample.locations,
+                "SAMPLE.TEST",
+                None,
+                Sort::Total
+            ),
+            [0]
+        );
         let ctx = egui::Context::default();
         let mut view = ConnectionsView::new(ctx.clone(), true);
         for app in [AppSelector::All, AppSelector::Unknown] {

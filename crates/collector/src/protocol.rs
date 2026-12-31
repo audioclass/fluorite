@@ -30,6 +30,10 @@ pub enum Request {
         app: Option<AppId>,
         network: bool,
     },
+    PeersDns {
+        app: Option<AppId>,
+        network: bool,
+    },
     Graph {
         start: i64,
         end: i64,
@@ -90,6 +94,13 @@ pub fn parse(kind: u8, body: &[u8]) -> io::Result<Request> {
                 _ => Err(invalid()),
             }
         }
+        (
+            fluorite_ipc::model::PEERS_DNS_OP | fluorite_ipc::model::PEERS_NETWORK_DNS_OP,
+            [selector_kind, bytes @ ..],
+        ) if body.len() <= REQUEST_MAX => Ok(Request::PeersDns {
+            app: selector(*selector_kind, bytes)?,
+            network: kind == fluorite_ipc::model::PEERS_NETWORK_DNS_OP,
+        }),
         (3 | fluorite_ipc::model::PEERS_NETWORK_OP, [selector_kind, bytes @ ..])
             if body.len() <= REQUEST_MAX =>
         {
@@ -180,6 +191,7 @@ fn peer_body(
     recent: &crate::destination::Recent,
     app: Option<AppId>,
     network: bool,
+    dns: bool,
 ) -> io::Result<Vec<u8>> {
     use crate::attribution::Totals;
     let selected = app
@@ -251,7 +263,26 @@ fn peer_body(
         out.extend(n.to_le_bytes());
     }
     out.extend((rows.len() as u32).to_le_bytes());
-    for (p, t) in rows {
+    let mut names = Vec::new();
+    let mut name_count = 0u16;
+    for (i, (p, t)) in rows.into_iter().enumerate() {
+        if dns
+            && name_count < 512
+            && let Some(evidence) = d.names.get(&p)
+        {
+            let (kind, name) = match evidence {
+                crate::dns::Evidence::Name(n) => (1u8, n.as_bytes()),
+                crate::dns::Evidence::Ambiguous => (2u8, &[][..]),
+                crate::dns::Evidence::Unknown => (0u8, &[][..]),
+            };
+            if kind != 0 && name.len() <= 253 {
+                names.extend((i as u16).to_le_bytes());
+                names.push(kind);
+                names.extend((name.len() as u16).to_le_bytes());
+                names.extend(name);
+                name_count += 1;
+            }
+        }
         out.push(match p.transport {
             crate::net::Protocol::Tcp => 6,
             crate::net::Protocol::Udp => 17,
@@ -271,6 +302,13 @@ fn peer_body(
         for n in [t.sent, t.received, t.events] {
             out.extend(n.to_le_bytes());
         }
+    }
+    if dns {
+        out.extend(name_count.to_le_bytes());
+        out.extend(names);
+    }
+    if out.len() > RESPONSE_MAX {
+        return Err(invalid());
     }
     Ok(out)
 }
@@ -317,7 +355,10 @@ pub fn dispatch(
             .ok_or_else(|| invalid().into()),
         Request::Peers { app, network } => recent
             .ok_or_else(|| invalid().into())
-            .and_then(|r| peer_body(worker, r, app, network).map_err(Into::into)),
+            .and_then(|r| peer_body(worker, r, app, network, false).map_err(Into::into)),
+        Request::PeersDns { app, network } => recent
+            .ok_or_else(|| invalid().into())
+            .and_then(|r| peer_body(worker, r, app, network, true).map_err(Into::into)),
         Request::Graph {
             start,
             end,

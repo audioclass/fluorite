@@ -365,6 +365,40 @@ impl Session {
                 ));
             }
         }
+        if manifest && service_dir.is_some() {
+            let id = EVENT_FILTER_EVENT_ID {
+                FilterIn: true,
+                Reserved: 0,
+                Count: 1,
+                Events: [crate::dns::EVENT_ID],
+            };
+            let mut desc = EVENT_FILTER_DESCRIPTOR {
+                Ptr: (&raw const id) as u64,
+                Size: std::mem::size_of::<EVENT_FILTER_EVENT_ID>() as u32,
+                Type: EVENT_FILTER_TYPE_EVENT_ID,
+            };
+            let params = ENABLE_TRACE_PARAMETERS {
+                Version: ENABLE_TRACE_PARAMETERS_VERSION_2,
+                SourceId: session.guid,
+                EnableFilterDesc: &mut desc,
+                FilterDescCount: 1,
+                ..Default::default()
+            };
+            // DNS is not a requirement for service startup; unsupported
+            // providers leave endpoints IP-only with no new privileges.
+            let _ = unsafe {
+                EnableTraceEx2(
+                    session.handle,
+                    &crate::dns::PROVIDER,
+                    EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                    TRACE_LEVEL_INFORMATION as u8,
+                    0,
+                    0,
+                    1000,
+                    &params,
+                )
+            };
+        }
         Ok(session)
     }
 
@@ -446,6 +480,12 @@ unsafe extern "system" fn callback(record: *mut EVENT_RECORD) {
     let Some(consumer) = (unsafe { record.UserContext.cast::<Consumer>().as_mut() }) else {
         return;
     };
+    if same_guid(&record.EventHeader.ProviderId, &crate::dns::PROVIDER) {
+        if let Some(ingress) = consumer.stream.as_mut() {
+            ingress.dns(record);
+        }
+        return;
+    }
     if same_guid(&record.EventHeader.ProviderId, &identity::PROVIDER) {
         if let Some(ingress) = consumer.stream.as_mut() {
             if consumer.manifest {

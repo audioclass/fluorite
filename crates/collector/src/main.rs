@@ -5,6 +5,8 @@ mod bench;
 #[cfg(windows)]
 mod destination;
 #[cfg(windows)]
+mod dns;
+#[cfg(windows)]
 mod etw;
 #[cfg(windows)]
 mod firewall;

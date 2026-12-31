@@ -149,6 +149,8 @@ pub enum TrafficScope {
 pub const GRAPH_NETWORK_OP: u8 = 10;
 pub const APPS_NETWORK_OP: u8 = 11;
 pub const PEERS_NETWORK_OP: u8 = 12;
+pub const PEERS_DNS_OP: u8 = 14;
+pub const PEERS_NETWORK_DNS_OP: u8 = 15;
 pub fn graph(start: i64, end: i64, step: i64, app: &AppSelector) -> io::Result<Graph> {
     graph_scoped(start, end, step, app, TrafficScope::All)
 }
@@ -283,8 +285,17 @@ impl Transport {
         }
     }
 }
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum PeerName {
+    #[default]
+    Unknown,
+    Observed(String),
+    Ambiguous,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerRow {
+    /// Passive, short-window DNS evidence, not verified endpoint identity.
+    pub name: PeerName,
     pub transport: Transport,
     pub address: std::net::SocketAddr,
     /// Sent bytes, received bytes, ETW event count (not connection count).
@@ -354,6 +365,7 @@ pub fn decode_peers(b: &[u8]) -> io::Result<Peers> {
             *sum = sum.checked_add(n).ok_or_else(fail)?;
         }
         rows.push(PeerRow {
+            name: PeerName::Unknown,
             transport,
             address,
             traffic,
@@ -372,6 +384,54 @@ pub fn decode_peers(b: &[u8]) -> io::Result<Peers> {
         rows,
     })
 }
+pub fn decode_peers_dns(b: &[u8]) -> io::Result<Peers> {
+    let count = u32at(b, 80)? as usize;
+    if count > 2560 {
+        return Err(fail());
+    }
+    let base = 84 + 44 * count;
+    let mut peers = decode_peers(b.get(..base).ok_or_else(fail)?)?;
+    let ext = b.get(base..).ok_or_else(fail)?;
+    let n = u16::from_le_bytes(ext.get(..2).ok_or_else(fail)?.try_into().unwrap()) as usize;
+    if n > 512 || n > count {
+        return Err(fail());
+    }
+    let mut at = 2;
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..n {
+        let header = ext.get(at..at + 5).ok_or_else(fail)?;
+        let i = u16::from_le_bytes(header[..2].try_into().unwrap()) as usize;
+        let kind = header[2];
+        let len = u16::from_le_bytes(header[3..5].try_into().unwrap()) as usize;
+        at += 5;
+        if i >= count || len > 253 || !seen.insert(i) {
+            return Err(fail());
+        }
+        let name =
+            std::str::from_utf8(ext.get(at..at + len).ok_or_else(fail)?).map_err(|_| fail())?;
+        at += len;
+        peers.rows[i].name = match kind {
+            2 if len == 0 => PeerName::Ambiguous,
+            1 if !name.is_empty()
+                && name.parse::<std::net::IpAddr>().is_err()
+                && name.split('.').all(|s| {
+                    !s.is_empty()
+                        && s.len() <= 63
+                        && s.as_bytes()[0].is_ascii_alphanumeric()
+                        && s.as_bytes()[s.len() - 1].is_ascii_alphanumeric()
+                        && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                }) =>
+            {
+                PeerName::Observed(name.to_owned())
+            }
+            _ => return Err(fail()),
+        };
+    }
+    if at != ext.len() {
+        return Err(fail());
+    }
+    Ok(peers)
+}
 pub fn peers(app: &AppSelector) -> io::Result<Peers> {
     peers_scoped(app, TrafficScope::All)
 }
@@ -383,6 +443,17 @@ pub fn peers_scoped(app: &AppSelector, scope: TrafficScope) -> io::Result<Peers>
     } else {
         3
     };
+    let dns_op = if scope == TrafficScope::Network {
+        PEERS_NETWORK_DNS_OP
+    } else {
+        PEERS_DNS_OP
+    };
+    if let Ok(body) = request(Endpoint::Collector, dns_op, &req)
+        && let Ok(peers) = decode_peers_dns(&body)
+    {
+        return Ok(peers);
+    }
+    // Older services or optional enrichment failure retain the original IP rows.
     decode_peers(&request(Endpoint::Collector, op, &req)?)
 }
 
@@ -440,6 +511,32 @@ mod tests {
         assert!(decode_peers(&overflow).is_err());
     }
 
+    #[test]
+    fn dns_extension_keeps_exact_peer_totals_and_rejects_bad_names_or_indices() {
+        let mut b = sample_peer_reply();
+        let base = b.len();
+        b.extend(2u16.to_le_bytes());
+        b.extend([0, 0, 1, 9, 0]);
+        b.extend(b"host.test");
+        b.extend([1, 0, 2, 0, 0]);
+        let p = decode_peers_dns(&b).unwrap();
+        assert_eq!(p.total, [100, 200, 10]);
+        assert_eq!(p.rows[0].name, PeerName::Observed("host.test".into()));
+        assert_eq!(p.rows[1].name, PeerName::Ambiguous);
+        for offset in [base, base + 2, base + 4, base + 5, base + 7, base + 16] {
+            let mut bad = b.clone();
+            bad[offset] = 255;
+            assert!(decode_peers_dns(&bad).is_err(), "offset {offset}");
+        }
+        let mut duplicate = b.clone();
+        duplicate[base + 16] = 0;
+        assert!(decode_peers_dns(&duplicate).is_err());
+        assert!(decode_peers_dns(&b[..b.len() - 1]).is_err());
+        assert_eq!(
+            decode_peers(&b[..base]).unwrap().rows[0].name,
+            PeerName::Unknown
+        );
+    }
     #[test]
     fn graph_rejects_bad_counts_and_coverage() {
         let mut b = Vec::new();

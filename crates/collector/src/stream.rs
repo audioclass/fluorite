@@ -102,6 +102,7 @@ impl Clock {
 }
 pub(crate) enum Event {
     Net(Net),
+    Dns(Box<crate::dns::Answer>),
     Classic(Transition),
     Modern(Transition),
     Begin {
@@ -111,6 +112,7 @@ pub(crate) enum Event {
     Health {
         at: i64,
         healthy: bool,
+        dns_loss: bool,
     },
     End {
         at: i64,
@@ -130,6 +132,7 @@ pub(crate) struct Ingress {
     map: DeviceMap,
     summary: IngressSummary,
     unhealthy: Arc<AtomicBool>,
+    dns_loss: Arc<AtomicBool>,
 }
 impl Ingress {
     pub(crate) fn new(tx: SyncSender<Event>) -> Self {
@@ -138,6 +141,7 @@ impl Ingress {
             map: DeviceMap::load(),
             summary: IngressSummary::default(),
             unhealthy: Arc::new(AtomicBool::new(false)),
+            dns_loss: Arc::new(AtomicBool::new(false)),
         }
     }
     pub(crate) fn network(&mut self, n: Net) {
@@ -146,6 +150,13 @@ impl Ingress {
         {
             self.summary.dropped.add(n.network);
             self.unhealthy.store(true, Ordering::Release);
+        }
+    }
+    pub(crate) fn dns(&mut self, record: &EVENT_RECORD) {
+        if let Some(answer) = crate::dns::decode(record)
+            && self.tx.try_send(Event::Dns(Box::new(answer))).is_err()
+        {
+            self.dns_loss.store(true, Ordering::Release);
         }
     }
     fn send_meta(&mut self, e: Event) {
@@ -192,6 +203,7 @@ impl Ingress {
         HealthSignal {
             tx: self.tx.clone(),
             unhealthy: Arc::clone(&self.unhealthy),
+            dns_loss: Arc::clone(&self.dns_loss),
         }
     }
     pub(crate) fn finish(
@@ -218,6 +230,7 @@ impl Ingress {
 pub(crate) struct HealthSignal {
     tx: SyncSender<Event>,
     unhealthy: Arc<AtomicBool>,
+    dns_loss: Arc<AtomicBool>,
 }
 impl HealthSignal {
     pub(crate) fn begin(&self, before: i64, after: i64) -> io::Result<()> {
@@ -230,7 +243,15 @@ impl HealthSignal {
             self.unhealthy.store(true, Ordering::Release);
         }
         let healthy = !self.unhealthy.load(Ordering::Acquire);
-        if self.tx.try_send(Event::Health { at, healthy }).is_err() {
+        if self
+            .tx
+            .try_send(Event::Health {
+                at,
+                healthy,
+                dns_loss: self.dns_loss.swap(false, Ordering::AcqRel),
+            })
+            .is_err()
+        {
             self.unhealthy.store(true, Ordering::Release);
         }
     }
@@ -264,6 +285,7 @@ struct Model {
     observations: Vec<Observation>,
     counts: Counts,
     recent: Recent,
+    dns: crate::dns::RecentDns,
 }
 impl Model {
     fn new(clock: Clock) -> Self {
@@ -282,6 +304,7 @@ impl Model {
             observations: vec![],
             counts: Counts::default(),
             recent: Recent::default(),
+            dns: crate::dns::RecentDns::default(),
         }
     }
     fn net(&mut self, n: Net) -> io::Result<()> {
@@ -405,6 +428,22 @@ impl Model {
                     }
 
                     self.recent.observe(key, event);
+                    if self.dns.has_answers()
+                        && let Some(app) = key
+                        && let Some(intervals) = &manifest
+                        && let Some(life) = lookup_interval(intervals, n.pid, n.time)
+                    {
+                        let proof = self.dns.evidence(
+                            life,
+                            event.peer.address.ip(),
+                            n.time,
+                            self.clock.freq,
+                            intervals,
+                        );
+                        if proof != crate::dns::Evidence::Unknown {
+                            self.recent.observe_dns(app, event.peer, proof);
+                        }
+                    }
                 }
             }
             if apps.len() > 2048 {
@@ -445,6 +484,12 @@ impl Model {
             }
         }
         self.next = until;
+        self.dns.prune(
+            self.clock.anchor.saturating_add(
+                (until - self.clock.second(self.clock.anchor)).saturating_mul(self.clock.freq),
+            ),
+            self.clock.freq,
+        );
         self.compact();
         Ok(result)
     }
@@ -810,7 +855,31 @@ fn aggregate_owned(
                     return Err(error.into());
                 }
             }
-            Ok(Event::Health { at, healthy }) => {
+            Ok(Event::Dns(answer)) => {
+                if clock.second(answer.at) < model.next {
+                    model.dns.clear_on_loss(last_clock.anchor, clock.freq);
+                    model.recent.clear_dns();
+                } else {
+                    if !model.dns.insert(
+                        *answer,
+                        last_clock
+                            .anchor
+                            .max(identity::qpc().unwrap_or(last_clock.anchor)),
+                        clock.freq,
+                    ) {
+                        model.recent.clear_dns();
+                    }
+                }
+            }
+            Ok(Event::Health {
+                at,
+                healthy,
+                dns_loss,
+            }) => {
+                if dns_loss {
+                    model.dns.clear_on_loss(at, clock.freq);
+                    model.recent.clear_dns();
+                }
                 if !healthy {
                     if let Some(p) = &interface {
                         p.invalidate()?;
