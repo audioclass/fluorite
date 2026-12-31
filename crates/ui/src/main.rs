@@ -104,6 +104,7 @@ enum Page {
 }
 struct Fluorite {
     firewall: Option<FirewallView>,
+    app_block: Option<AppBlockView>,
     settings: Option<SettingsView>,
     page: Page,
     range: Range,
@@ -287,6 +288,7 @@ impl Fluorite {
         Self {
             page: Page::Traffic,
             firewall: None,
+            app_block: None,
             settings: None,
             range: Range::Live,
             selection: AppSelector::All,
@@ -432,6 +434,21 @@ impl Fluorite {
             }
         });
         ui.add_space(10.0);
+        if let AppSelector::Path(path) = self.selection.clone() {
+            if self.app_block.as_ref().is_none_or(|a| a.path != path) {
+                self.app_block = Some(AppBlockView::new(path.clone(), self.demo));
+            }
+            if self.app_block.as_mut().is_some_and(|a| a.ui(ui)) {
+                let demo = self.demo;
+                let fw = self.firewall.get_or_insert_with(|| FirewallView::new(demo));
+                fw.filter = path;
+                self.page = Page::Firewall;
+                return;
+            }
+            ui.add_space(10.0);
+        } else {
+            self.app_block = None;
+        }
         let snapshot = self.snapshot.clone();
         if let Some(s) = snapshot {
             let total = s.graph.points.iter().fold([0u64; 2], |mut acc, p| {
@@ -530,10 +547,7 @@ impl Fluorite {
                                         continue;
                                     }
                                     if ui
-                                        .selectable_label(
-                                            self.selected_name.as_ref() == Some(&label),
-                                            &label,
-                                        )
+                                        .selectable_label(self.selection == row.selector(), &label)
                                         .on_hover_text(&row.key)
                                         .clicked()
                                     {
@@ -1284,5 +1298,108 @@ impl SettingsView {
             ui.add_space(10.);
             ui.label(muted("1-second samples for 1 hour; 5-second samples for 24 hours; minute samples for 30 days; hourly samples for up to 1 year. Disk and row limits also apply."));
         });
+    }
+}
+
+struct AppBlockView {
+    path: String,
+    busy: bool,
+    status: Option<model::ManagedBlock>,
+    error: Option<String>,
+    confirm: bool,
+    tx: Option<SyncSender<model::AppBlockOperation>>,
+    rx: Option<Receiver<Result<model::ManagedBlock, String>>>,
+    demo: bool,
+}
+impl AppBlockView {
+    fn new(path: String, demo: bool) -> Self {
+        let (tx, rx) = if demo {
+            (None, None)
+        } else {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let (out, result) = mpsc::sync_channel(1);
+            let p = path.clone();
+            std::thread::spawn(move || {
+                while let Ok(op) = rx.recv() {
+                    let reply = model::app_block(&p, op).map_err(|e| e.to_string());
+                    if out.send(reply).is_err() {
+                        break;
+                    }
+                }
+            });
+            (Some(tx), Some(result))
+        };
+        let mut s = Self {
+            path,
+            busy: false,
+            status: None,
+            error: None,
+            confirm: false,
+            tx,
+            rx,
+            demo,
+        };
+        s.submit(model::AppBlockOperation::Status);
+        s
+    }
+    fn submit(&mut self, op: model::AppBlockOperation) {
+        if !self.busy
+            && !self.demo
+            && let Some(tx) = &self.tx
+            && tx.try_send(op).is_ok()
+        {
+            self.busy = true;
+            self.error = None;
+            self.confirm = false;
+        }
+    }
+    fn ui(&mut self, ui: &mut egui::Ui) -> bool {
+        if let Some(reply) = self.rx.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.busy = false;
+            match reply {
+                Ok(v) => {
+                    self.status = Some(v);
+                    self.error = None;
+                }
+                Err(e) => {
+                    self.status = None;
+                    self.error = Some(e);
+                }
+            }
+        }
+        let mut rules = false;
+        panel().show(ui,|ui|{
+            ui.horizontal(|ui|{
+                ui.label(text("Application firewall").strong().size(16.));
+                if ui.button("View existing rules").clicked(){rules=true;}
+            });
+            ui.label(muted(&self.path));
+            let (label,color)=match self.status{
+                Some(model::ManagedBlock::Blocked)=>("fluorite block present",AMBER),
+                Some(model::ManagedBlock::Partial)=>("Partial fluorite block",AMBER),
+                Some(model::ManagedBlock::None)=>("No fluorite block",MUTED),
+                None if self.busy=>("Checking...",MUTED),
+                None=>("Block status unknown",MUTED),
+            };
+            ui.label(RichText::new(label).color(color).strong());
+            ui.label(muted("Other Windows Firewall rules still apply, including existing blocks. View existing rules to review or edit them."));
+            if self.demo{ui.label(muted("Demo only."));}
+            ui.horizontal(|ui|{
+                if matches!(self.status,Some(model::ManagedBlock::None|model::ManagedBlock::Partial)){
+                    if self.confirm {
+                        ui.label(RichText::new("Block this executable on all networks, both directions?").color(AMBER));
+                        if ui.add_enabled(!self.busy,egui::Button::new("Confirm block")).clicked(){self.submit(model::AppBlockOperation::Block);}
+                        if ui.button("Cancel").clicked(){self.confirm=false;}
+                    }else if ui.add_enabled(!self.busy&&!self.demo,egui::Button::new("Block app")).clicked(){self.confirm=true;}
+                }
+                if matches!(self.status,Some(model::ManagedBlock::Blocked|model::ManagedBlock::Partial))
+                    &&ui.add_enabled(!self.busy&&!self.demo,egui::Button::new("Remove fluorite block")).clicked(){
+                    self.submit(model::AppBlockOperation::Remove);
+                }
+                if ui.add_enabled(!self.busy&&!self.demo,egui::Button::new("Refresh status")).clicked(){self.submit(model::AppBlockOperation::Status);}
+            });
+            if let Some(e)=&self.error{ui.label(RichText::new(format!("{e}. Refresh status to verify actual policy.")).color(AMBER));}
+        });
+        rules
     }
 }

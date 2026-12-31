@@ -59,7 +59,7 @@ pub struct Graph {
     pub resolution: i64,
     pub points: Vec<Point>,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppSelector {
     All,
     Unknown,
@@ -514,4 +514,31 @@ pub fn set_retention(expected: i64, desired: i64) -> io::Result<i64> {
         return Err(fail());
     }
     Ok(value)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManagedBlock {
+    None,
+    Blocked,
+    Partial,
+}
+#[derive(Clone, Copy, Debug)]
+pub enum AppBlockOperation {
+    Status,
+    Block,
+    Remove,
+}
+pub fn app_block(path: &str, op: AppBlockOperation) -> io::Result<ManagedBlock> {
+    let kind = match op {
+        AppBlockOperation::Status => 1,
+        AppBlockOperation::Block => 2,
+        AppBlockOperation::Remove => 3,
+    };
+    let reply = request(Endpoint::Firewall, kind, path.as_bytes())?;
+    match reply.as_slice() {
+        [0] => Ok(ManagedBlock::None),
+        [1] => Ok(ManagedBlock::Blocked),
+        [2] => Ok(ManagedBlock::Partial),
+        _ => Err(fail()),
+    }
 }

@@ -360,3 +360,8 @@ The real native firewall rule browser now enumerates bounded and paged Windows P
 - Actual existing v3 lab history migrated during service startup. The operator read 31,622,400 seconds, changed to 604,800 (7 days), stale expected-year mutation was refused, and the unrelated standard user was denied both read and mutation. A real service restart returned 604,800; the lab default was restored to 31,622,400 and live capture returned state Available. All tests used the disposable VM or scratch databases, not ANVIL history.
 - The settings page uses fixed resolution tiers and selectable total horizons, explicit confirmation before reducing history, and actual readback. Visual interaction and sustained capture during a large prune remain to be qualified.
 
+
+### Application action entry point
+- Traffic app selection uses the exact executable identity (not a duplicate basename). The selected-app card shows separately what fluorite owns, not a claim that other rules allow the app. A reviewed block adds the already-qualified inbound/outbound pair; removing it removes only that pair. Existing local rules, including rules from another firewall front end, remain independently reviewable in the native Firewall page, accessible via the selected application's path filter.
+- In Windows11-Lab the new typed UI client blocked, read status, and removed the owned pair for the disposable fw-B executable, returning to its original unmanaged state. The diagnostic refused any other machine or path; its two staged copies were removed. Visual button interaction remains to be qualified.
+
