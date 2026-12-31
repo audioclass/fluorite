@@ -186,8 +186,19 @@ fn status(ui: &mut egui::Ui, rect: egui::Rect, label: &str, color: Color32) {
 /// Keep the main heading, compact traffic card, and collection state on a
 /// single row when space permits. At a narrow window wrap the card rather
 /// than allowing any of the metrics to push the status off the screen.
+#[cfg(test)]
 pub fn header(
     ui: &mut egui::Ui,
+    summary: Option<Summary>,
+    range: Range,
+    rates: Option<(&str, &str, &str)>,
+    badge: (&str, Color32),
+) {
+    header_for(ui, "Traffic overview", summary, range, rates, badge);
+}
+pub fn header_for(
+    ui: &mut egui::Ui,
+    title: &str,
     summary: Option<Summary>,
     range: Range,
     rates: Option<(&str, &str, &str)>,
@@ -199,11 +210,7 @@ pub fn header(
             ui.allocate_exact_size(Vec2::new(width, SUMMARY_HEIGHT), egui::Sense::hover());
         let title_rect = row.with_max_x(row.left() + 198.0);
         let status_rect = row.with_min_x(row.right() - 112.0);
-        label_in(
-            ui,
-            title_rect,
-            RichText::new("Traffic overview").size(27.0).strong(),
-        );
+        label_in(ui, title_rect, RichText::new(title).size(27.0).strong());
         status(ui, status_rect, badge.0, badge.1);
         let open_width = status_rect.left() - title_rect.right();
         let card_width = (open_width - 24.0).min(510.0);
@@ -217,7 +224,7 @@ pub fn header(
         label_in(
             ui,
             title_row.with_max_x(title_row.left() + 198.0),
-            RichText::new("Traffic overview").size(24.0).strong(),
+            RichText::new(title).size(24.0).strong(),
         );
         status(
             ui,
@@ -335,6 +342,105 @@ mod tests {
             output.drop_without_applying_deltas();
         }
     }
+
+    #[test]
+    fn selected_app_has_one_reusable_detail_page_and_returns_to_origin() {
+        fn collect(shape: &egui::Shape, strings: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => strings.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(v) => {
+                    for child in v {
+                        collect(child, strings);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut app = Fluorite::new(&eframe::CreationContext::_new_kittest(ctx.clone()), true);
+        let mut frame = eframe::Frame::_new_kittest();
+        let path = r"C:\Demo\chosen.exe";
+        for origin in [Page::Traffic, Page::Firewall] {
+            app.page = origin;
+            app.app_navigation(
+                &ctx,
+                protect::Navigation::Details(path.into(), "Chosen application".into()),
+            );
+            assert!(app.page == Page::Traffic);
+            assert_eq!(app.selection, AppSelector::Path(path.into()));
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(1320., 900.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| eframe::App::ui(&mut app, ui, &mut frame),
+            );
+            let mut strings = Vec::new();
+            for shape in &output.shapes {
+                collect(&shape.shape, &mut strings);
+            }
+            for expected in [
+                "Chosen application",
+                "Inbound",
+                "Outbound",
+                "Application activity",
+                "Recent destinations",
+            ] {
+                assert!(
+                    strings.iter().any(|s| s.contains(expected)),
+                    "missing {expected}: {strings:?}"
+                );
+            }
+            assert!(!strings.iter().any(|s| s == "Top applications"));
+            output.drop_without_applying_deltas();
+            app.leave_detail(origin);
+            assert!(app.page == origin);
+            assert_eq!(app.selection, AppSelector::All);
+            assert!(app.detail.is_none());
+        }
+    }
+
+    #[test]
+    fn list_pages_fit_the_compact_window_without_page_scrolling() {
+        for page in [Page::Traffic, Page::Firewall, Page::Destinations] {
+            let ctx = egui::Context::default();
+            let mut app = Fluorite::new(&eframe::CreationContext::_new_kittest(ctx.clone()), true);
+            app.page = page;
+            let mut frame = eframe::Frame::_new_kittest();
+            let input = || egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(850., 640.),
+                )),
+                ..Default::default()
+            };
+            ctx.run_ui(input(), |ui| eframe::App::ui(&mut app, ui, &mut frame))
+                .drop_without_applying_deltas();
+            let output = ctx.run_ui(input(), |ui| {
+                eframe::App::ui(&mut app, ui, &mut frame);
+                println!(
+                    "page: {}, bottom={}",
+                    if page == Page::Traffic {
+                        "Overview"
+                    } else if page == Page::Firewall {
+                        "Firewall"
+                    } else {
+                        "Destinations"
+                    },
+                    ui.min_rect().bottom()
+                );
+                assert!(
+                    ui.min_rect().bottom() <= 641.0,
+                    "list page must fit without an outer scrollbar"
+                );
+            });
+            output.drop_without_applying_deltas();
+        }
+    }
+
     /// Exercise the actual eframe entry point with synthetic, bounded rows.
     /// No native window, IPC connection or installed service is involved.
     #[test]

@@ -213,8 +213,15 @@ fn icon(path: &[u16]) -> Option<egui::ColorImage> {
         result
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestMode {
+    Catalog,
+    Quick,
+}
 struct Request {
+    mode: RequestMode,
     visible: Option<Vec<String>>,
+    sort: AppSort,
     action: Option<(String, model::DirectionalOperation)>,
     force_policy: bool,
 }
@@ -446,8 +453,20 @@ struct Response {
     profile: Option<ProfilePolicy>,
     end: i64,
 }
+struct QuickResponse {
+    // Exact requested paths, not just apps with recent traffic or rules.
+    rules: HashMap<String, [DirectionRules; 2]>,
+    policy_ok: bool,
+    profile: Option<ProfilePolicy>,
+    fetched: Instant,
+}
+enum ReplyData {
+    Catalog(Response),
+    Quick(QuickResponse),
+}
 struct WorkerReply {
-    data: Result<Response, String>,
+    mode: RequestMode,
+    data: Result<ReplyData, String>,
     action_completed: bool,
     action_error: Option<String>,
 }
@@ -510,18 +529,136 @@ fn add_rule_only_apps(
         });
     }
 }
-fn sort_apps(apps: &mut [App]) {
-    // Recent entries first; exact-path ordering within each continuous section.
-    apps.sort_unstable_by(|a, b| {
-        b.traffic_listed
-            .cmp(&a.traffic_listed)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AppSort {
+    #[default]
+    Name,
+    NameDesc,
+    Download,
+    Upload,
+    Total,
+    Events,
+    RuleStatus,
+}
+impl AppSort {
+    const ALL: [Self; 7] = [
+        Self::Name,
+        Self::NameDesc,
+        Self::Download,
+        Self::Upload,
+        Self::Total,
+        Self::Events,
+        Self::RuleStatus,
+    ];
+    fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Name (A–Z)",
+            Self::NameDesc => "Name (Z–A)",
+            Self::Download => "Download",
+            Self::Upload => "Upload",
+            Self::Total => "Total traffic",
+            Self::Events => "Events",
+            Self::RuleStatus => "Rule status",
+        }
+    }
+    fn compare(
+        self,
+        a: &App,
+        b: &App,
+        valid: bool,
+        profile: Option<ProfilePolicy>,
+    ) -> std::cmp::Ordering {
+        let names = || {
+            a.meta
+                .title
+                .to_lowercase()
+                .cmp(&b.meta.title.to_lowercase())
+        };
+        let order = match self {
+            Self::Name => names(),
+            Self::NameDesc => names().reverse(),
+            Self::RuleStatus => {
+                let rank = |app: &App| {
+                    aggregate_status(
+                        app.rules[0].label(valid, profile, 0),
+                        app.rules[1].label(valid, profile, 1),
+                    )
+                    .2
+                };
+                rank(a).cmp(&rank(b))
+            }
+            Self::Download | Self::Upload | Self::Total | Self::Events => {
+                let by = match self {
+                    Self::Download => connections::Sort::Download,
+                    Self::Upload => connections::Sort::Upload,
+                    Self::Events => connections::Sort::Events,
+                    _ => connections::Sort::Total,
+                };
+                // Missing recent traffic is not a measured zero.
+                b.traffic_listed
+                    .cmp(&a.traffic_listed)
+                    .then_with(|| by.amount(b.row.traffic).cmp(&by.amount(a.row.traffic)))
+            }
+        };
+        // Deterministic ties even for paths differing only in ASCII case.
+        order
             .then_with(|| {
                 a.path
                     .to_ascii_lowercase()
                     .cmp(&b.path.to_ascii_lowercase())
             })
             .then_with(|| a.path.cmp(&b.path))
-    });
+    }
+}
+fn sort_apps(apps: &mut [App], sort: AppSort, valid: bool, profile: Option<ProfilePolicy>) {
+    apps.sort_unstable_by(|a, b| sort.compare(a, b, valid, profile));
+}
+fn quick_paths(paths: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(VISIBLE_LIMIT);
+    for path in paths {
+        let b = path.as_bytes();
+        if !(7..=1020).contains(&b.len())
+            || !b[0].is_ascii_alphabetic()
+            || &b[1..3] != b":\\"
+            || !path.to_ascii_lowercase().ends_with(".exe")
+            || path[3..].contains(':')
+            || path.chars().any(char::is_control)
+            || Path::new(path)
+                .components()
+                .any(|p| matches!(p, Component::CurDir | Component::ParentDir))
+            || out.contains(path)
+        {
+            continue;
+        }
+        out.push(path.clone());
+        if out.len() == VISIBLE_LIMIT {
+            break;
+        }
+    }
+    out.sort_unstable();
+    out
+}
+fn quick_rules(
+    paths: &[String],
+    policy: Option<&HashMap<String, [DirectionRules; 2]>>,
+    mut verify: impl FnMut(&str) -> Option<model::DirectionalBlock>,
+) -> HashMap<String, [DirectionRules; 2]> {
+    quick_paths(paths)
+        .into_iter()
+        .map(|path| {
+            let mut rules = policy
+                .and_then(|p| p.get(&path.to_ascii_lowercase()))
+                .copied()
+                .unwrap_or_default();
+            if rules.iter().any(|r| r.owned_candidate)
+                && let Some(owned) = verify(&path)
+            {
+                rules[0].owned = owned.inbound;
+                rules[1].owned = owned.outbound;
+            }
+            (path, rules)
+        })
+        .collect()
 }
 fn worker(ctx: egui::Context) -> (SyncSender<Request>, Receiver<WorkerReply>) {
     let (tx, rx) = mpsc::sync_channel::<Request>(1);
@@ -541,7 +678,37 @@ fn worker(ctx: egui::Context) -> (SyncSender<Request>, Receiver<WorkerReply>) {
             if req.force_policy || req.action.is_some() {
                 policy_at = None;
             }
-            let mut fetch = || -> Result<Response, String> {
+            // Share the existing policy cache across modes. Quick status is
+            // independent of traffic and performs no history/graph queries.
+            if policy_at.is_none_or(|t| t.elapsed() > Duration::from_secs(15)) {
+                policy_at = Some(Instant::now());
+                policy = model::firewall_rules(model::PolicyStore::Effective)
+                    .ok()
+                    .map(|rules| {
+                        rule_paths = exact_rule_paths(&rules);
+                        summary_rules(&rules)
+                    });
+                if policy.is_none() {
+                    rule_paths.clear();
+                }
+                profile = profile_policy();
+            }
+            let mut fetch = || -> Result<ReplyData, String> {
+                if req.mode == RequestMode::Quick {
+                    let rules = quick_rules(
+                        req.visible.as_deref().unwrap_or_default(),
+                        policy.as_ref(),
+                        |path| {
+                            model::directional_block(path, model::DirectionalOperation::Status).ok()
+                        },
+                    );
+                    return Ok(ReplyData::Quick(QuickResponse {
+                        rules,
+                        policy_ok: policy.is_some(),
+                        profile,
+                        fetched: Instant::now(),
+                    }));
+                }
                 let (state, end) = model::live_state().map_err(|e| e.to_string())?;
                 if state != LiveState::Available {
                     return Err("Traffic collector is not available".into());
@@ -550,19 +717,6 @@ fn worker(ctx: egui::Context) -> (SyncSender<Request>, Receiver<WorkerReply>) {
                 let list =
                     model::apps(end.saturating_sub(300), end, 1).map_err(|e| e.to_string())?;
                 let recent = model::apps(end.saturating_sub(40), end, 1).ok();
-                if policy_at.is_none_or(|t| t.elapsed() > Duration::from_secs(15)) {
-                    policy_at = Some(Instant::now());
-                    policy = model::firewall_rules(model::PolicyStore::Effective)
-                        .ok()
-                        .map(|rules| {
-                            rule_paths = exact_rule_paths(&rules);
-                            summary_rules(&rules)
-                        });
-                    if policy.is_none() {
-                        rule_paths.clear();
-                    }
-                    profile = profile_policy();
-                }
                 let unknown = list
                     .rows
                     .iter()
@@ -598,7 +752,12 @@ fn worker(ctx: egui::Context) -> (SyncSender<Request>, Receiver<WorkerReply>) {
                 if let Some(rules) = &policy {
                     add_rule_only_apps(&mut apps, &rule_paths, rules, recent.as_ref());
                 }
-                sort_apps(&mut apps);
+                for app in &mut apps {
+                    if let Some(meta) = cache.get(&app.row.key) {
+                        app.meta = meta.clone();
+                    }
+                }
+                sort_apps(&mut apps, req.sort, policy.is_some(), profile);
                 // Never request more than the visible rows (or an initial viewport).
                 // A slow/disconnected collector terminates the detail pass immediately.
                 let mut graph_ok = true;
@@ -642,7 +801,7 @@ fn worker(ctx: egui::Context) -> (SyncSender<Request>, Receiver<WorkerReply>) {
                         }
                     }
                 }
-                Ok(Response {
+                Ok(ReplyData::Catalog(Response {
                     apps,
                     unlisted: list.other,
                     unknown,
@@ -651,10 +810,11 @@ fn worker(ctx: egui::Context) -> (SyncSender<Request>, Receiver<WorkerReply>) {
                     policy_ok: policy.is_some(),
                     profile,
                     end,
-                })
+                }))
             };
             if out
                 .send(WorkerReply {
+                    mode: req.mode,
                     data: fetch(),
                     action_completed: req.action.is_some(),
                     action_error,
@@ -710,7 +870,7 @@ fn app_title_color(activity: RecentActivity) -> Color32 {
 pub enum Navigation {
     None,
     Rules(Option<String>),
-    Destinations(String, String),
+    Details(String, String),
 }
 pub struct ProtectView {
     tx: Option<SyncSender<Request>>,
@@ -719,10 +879,14 @@ pub struct ProtectView {
     next: Instant,
     data: Option<Response>,
     error: Option<String>,
+    quick: Option<QuickResponse>,
+    quick_visible: Vec<String>,
+    quick_next: Instant,
+    quick_error: Option<String>,
+    sort: AppSort,
     search: String,
     activity_filter: Option<RecentActivity>,
     visible: Vec<String>,
-    selected: Option<String>,
     action_waiting: bool,
     action_error: Option<String>,
     force_policy: bool,
@@ -786,10 +950,14 @@ impl ProtectView {
             next: Instant::now(),
             data,
             error: None,
+            quick: None,
+            quick_visible: Vec::new(),
+            quick_next: Instant::now(),
+            quick_error: None,
+            sort: AppSort::default(),
             search: String::new(),
             activity_filter: None,
             visible: Vec::new(),
-            selected: None,
             action_waiting: false,
             action_error: None,
             force_policy: false,
@@ -800,14 +968,21 @@ impl ProtectView {
     pub fn refresh_policy(&mut self) {
         self.force_policy = true;
         self.next = Instant::now();
+        self.quick_next = Instant::now();
+        self.invalidate_policy();
+    }
+
+    fn invalidate_policy(&mut self) {
         if let Some(d) = &mut self.data {
             d.policy_ok = false;
         }
+        if let Some(d) = &mut self.quick {
+            d.policy_ok = false;
+        }
     }
-    pub fn ui(&mut self, ui: &mut egui::Ui) -> Navigation {
-        if let Some(rx) = &self.rx
-            && let Ok(v) = rx.try_recv()
-        {
+
+    fn poll_replies(&mut self) {
+        while let Some(v) = self.rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             if v.action_completed {
                 self.action_waiting = false;
                 self.action_error = v.action_error;
@@ -815,29 +990,59 @@ impl ProtectView {
                 self.waiting = false;
             }
             match v.data {
-                Ok(mut d) => {
-                    if self.force_policy {
+                Ok(ReplyData::Catalog(mut d)) => {
+                    if self.force_policy || self.action_waiting {
                         d.policy_ok = false;
                     }
                     self.data = Some(d);
-                    self.error = None
+                    self.error = None;
                 }
-                Err(e) => {
-                    self.error = Some(e);
-                    if let Some(d) = &mut self.data {
+                Ok(ReplyData::Quick(mut d)) => {
+                    if self.force_policy || self.action_waiting {
                         d.policy_ok = false;
                     }
+                    self.quick = Some(d);
+                    self.quick_error = None;
                 }
+                Err(e) => match v.mode {
+                    RequestMode::Catalog => {
+                        self.error = Some(e);
+                        if let Some(d) = &mut self.data {
+                            d.policy_ok = false;
+                        }
+                    }
+                    RequestMode::Quick => {
+                        self.quick_error = Some(e);
+                        if let Some(d) = &mut self.quick {
+                            d.policy_ok = false;
+                        }
+                    }
+                },
             }
         }
+    }
+
+    fn poll_mode(&mut self, mode: RequestMode) {
+        self.poll_replies();
+        let next = match mode {
+            RequestMode::Catalog => self.next,
+            RequestMode::Quick => self.quick_next,
+        };
         if !self.waiting
             && !self.action_waiting
-            && Instant::now() >= self.next
+            && Instant::now() >= next
+            && (mode == RequestMode::Catalog || !self.quick_visible.is_empty())
             && let Some(tx) = &self.tx
         {
+            let visible = match mode {
+                RequestMode::Catalog => self.data.as_ref().map(|_| self.visible.clone()),
+                RequestMode::Quick => Some(self.quick_visible.clone()),
+            };
             self.waiting = tx
                 .try_send(Request {
-                    visible: self.data.as_ref().map(|_| self.visible.clone()),
+                    mode,
+                    visible,
+                    sort: self.sort,
                     action: None,
                     force_policy: self.force_policy,
                 })
@@ -845,15 +1050,247 @@ impl ProtectView {
             if self.waiting {
                 self.force_policy = false;
             }
-            self.next = Instant::now() + Duration::from_secs(3);
+            let next = Instant::now() + Duration::from_secs(3);
+            match mode {
+                RequestMode::Catalog => self.next = next,
+                RequestMode::Quick => self.quick_next = next,
+            }
         }
-        let mut nav = Navigation::None;
+    }
+
+    fn show_action_notice(&self, ui: &mut egui::Ui) {
         if self.action_waiting {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(muted("Updating firewall…"));
+                ui.label(muted("Updating firewall."));
             });
         }
+        if let Some(e) = &self.action_error {
+            ui.label(RichText::new(format!("Could not change firewall rule: {e}")).color(AMBER));
+        }
+    }
+
+    fn submit_action(
+        &mut self,
+        ui: &mut egui::Ui,
+        mode: RequestMode,
+        action: (String, model::DirectionalOperation),
+    ) {
+        if self.demo || self.action_waiting {
+            return;
+        }
+        // Submit at selection time, never defer a write until a later view.
+        // Both modes use the same bounded authenticated broker.
+        let visible = match mode {
+            RequestMode::Catalog => self.visible.clone(),
+            RequestMode::Quick => {
+                let mut paths = vec![action.0.clone()];
+                paths.extend(self.quick_visible.iter().cloned());
+                quick_paths(&paths)
+            }
+        };
+        if self.tx.as_ref().is_some_and(|tx| {
+            tx.try_send(Request {
+                mode,
+                visible: Some(visible),
+                sort: self.sort,
+                action: Some(action),
+                force_policy: true,
+            })
+            .is_ok()
+        }) {
+            self.action_waiting = true;
+            self.action_error = None;
+            self.force_policy = false;
+            self.invalidate_policy();
+            self.next = Instant::now();
+            self.quick_next = Instant::now();
+        } else {
+            self.action_error = Some("Busy; choose the action again.".into());
+        }
+        ui.ctx().request_repaint();
+    }
+
+    /// Read only current profile/rule status for a bounded exact-path set.
+    /// No history, graph, or metadata requests, even for paths with no traffic.
+    pub fn quick_poll(&mut self, ui: &mut egui::Ui, paths: &[String]) {
+        let paths = quick_paths(paths);
+        if self.quick_visible != paths {
+            self.quick_visible = paths;
+            self.quick_next = Instant::now();
+            if self.demo {
+                let rules = self
+                    .quick_visible
+                    .iter()
+                    .map(|path| {
+                        let rules = self
+                            .data
+                            .as_ref()
+                            .and_then(|d| d.apps.iter().find(|a| &a.path == path))
+                            .map_or([DirectionRules::default(); 2], |a| a.rules);
+                        (path.clone(), rules)
+                    })
+                    .collect();
+                self.quick = Some(QuickResponse {
+                    rules,
+                    policy_ok: true,
+                    profile: self.data.as_ref().and_then(|d| d.profile),
+                    fetched: Instant::now(),
+                });
+            }
+        }
+        self.poll_mode(RequestMode::Quick);
+        self.show_action_notice(ui);
+    }
+
+    fn quick_status(&self, path: &str) -> ([DirectionRules; 2], bool, Option<ProfilePolicy>) {
+        if self.quick_visible.iter().any(|p| p == path)
+            && let Some(d) = &self.quick
+            && let Some(rules) = d.rules.get(path)
+        {
+            let available =
+                d.policy_ok && (self.demo || d.fetched.elapsed() < Duration::from_secs(8));
+            return (*rules, available, d.profile);
+        }
+        ([DirectionRules::default(); 2], false, None)
+    }
+
+    fn render_direction_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        path: &str,
+        stacked: bool,
+    ) -> Navigation {
+        let (rules, valid, profile) = self.quick_status(path);
+        let enabled = valid && !self.action_waiting && !self.demo;
+        let mut requested = None;
+        let mut advanced = false;
+        ui.push_id(("quick-directions", path), |ui| {
+            let mut row = |ui: &mut egui::Ui, index: usize| {
+                ui.label(muted(if index == 0 { "Inbound" } else { "Outbound" }).size(12.0));
+                let label = rules[index].label(valid, profile, index);
+                if let Some(choice) = direction_menu(ui, index, label, rules[index].owned, enabled)
+                {
+                    match choice {
+                        DirectionChoice::Operation(op) => requested = Some((path.to_owned(), op)),
+                        DirectionChoice::Advanced => advanced = true,
+                    }
+                }
+            };
+            if stacked {
+                for i in 0..2 {
+                    ui.horizontal(|ui| row(ui, i));
+                }
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    row(ui, 0);
+                    ui.add_space(8.0);
+                    row(ui, 1);
+                });
+            }
+            if ui.small_button("Review existing rules").clicked() {
+                advanced = true;
+            }
+        });
+        if let Some(action) = requested {
+            self.submit_action(ui, RequestMode::Quick, action);
+            if stacked {
+                ui.close();
+            }
+        }
+        if advanced {
+            if stacked {
+                ui.close();
+            }
+            Navigation::Rules(Some(path.to_owned()))
+        } else {
+            Navigation::None
+        }
+    }
+
+    /// Dedicated app details use the same directional controls and action path.
+    pub fn direction_controls(&mut self, ui: &mut egui::Ui, path: &str) -> Navigation {
+        self.render_direction_controls(ui, path, false)
+    }
+
+    /// Compact aggregate status menu for each visible app. The popup contains
+    /// the same directional controls as the dedicated app view.
+    pub fn quick_control(&mut self, ui: &mut egui::Ui, path: &str) -> Navigation {
+        let (rules, valid, profile) = self.quick_status(path);
+        let inward = rules[0].label(valid, profile, 0);
+        let outward = rules[1].label(valid, profile, 1);
+        let (caption, color, _) = aggregate_status(inward, outward);
+        let why = self.quick_error.clone();
+        let enabled = valid && !self.action_waiting && !self.demo;
+        let mut requested = None;
+        let mut advanced = false;
+        ui.push_id(("quick-control", path), |ui| {
+            let response = egui::ComboBox::from_id_salt("aggregate")
+                .selected_text(RichText::new(caption).color(color).strong().size(12.0))
+                .width(ui.available_width().clamp(1.0, 110.0))
+                .wrap_mode(egui::TextWrapMode::Truncate)
+                .icon(move |ui, rect, _, open| {
+                    let c = rect.center();
+                    let dy = if open { -1.0 } else { 1.0 };
+                    ui.painter().add(egui::Shape::line(vec![
+                        c + Vec2::new(-3.5, -2.0 * dy),
+                        c + Vec2::new(0.0, 1.5 * dy),
+                        c + Vec2::new(3.5, -2.0 * dy),
+                    ], Stroke::new(1.4, color)));
+                })
+                .show_ui(ui, |ui| {
+                    use model::DirectionalOperation as Op;
+                    ui.set_min_width(220.0);
+                    for (i, (direction, label, rule)) in [
+                        ("Inbound", inward, rules[0]),
+                        ("Outbound", outward, rules[1]),
+                    ].into_iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(muted(direction).strong());
+                            ui.label(RichText::new(label.caption()).color(label.color()));
+                        });
+                        let (action, op, help) = if rule.owned {
+                            (format!("Allow {direction} (restore permissions)"),
+                             if i == 0 {Op::UnblockInbound} else {Op::UnblockOutbound},
+                             "Remove only fluorite's directional block. Existing Windows rules are unchanged.")
+                        } else {
+                            (format!("Block {direction}"),
+                             if i == 0 {Op::BlockInbound} else {Op::BlockOutbound},
+                             "Block this application's selected direction on all profiles.")
+                        };
+                        if ui.add_enabled(enabled, egui::Button::new(action)).on_hover_text(help).clicked() {
+                            requested = Some(op);
+                            ui.close();
+                        }
+                        ui.separator();
+                    }
+                    if ui.button("Review existing rules").clicked() {
+                        advanced = true;
+                        ui.close();
+                    }
+                });
+            response.response.on_hover_text(format!(
+                "Inbound: {} | Outbound: {}. {}",
+                inward.caption(), outward.caption(),
+                if valid { "Review this application's rules." } else {
+                    why.as_deref().unwrap_or("Effective rules unavailable or awaiting refresh.")
+                },
+            ));
+        });
+        if let Some(op) = requested {
+            self.submit_action(ui, RequestMode::Quick, (path.to_owned(), op));
+        }
+        if advanced {
+            Navigation::Rules(Some(path.to_owned()))
+        } else {
+            Navigation::None
+        }
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui) -> Navigation {
+        self.poll_mode(RequestMode::Catalog);
+        let mut nav = Navigation::None;
+        self.show_action_notice(ui);
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(text("Firewall").size(27.0).strong());
@@ -870,16 +1307,22 @@ impl ProtectView {
             ui.label(RichText::new(format!("Last available data · {e}")).color(AMBER));
         }
         let mut chosen = None;
-        if let Some(e) = &self.action_error {
-            ui.label(RichText::new(format!("Could not change firewall rule: {e}")).color(AMBER));
-        }
         let mut requested = None;
         let mut advanced = None;
         let busy = self.action_waiting;
         panel().show(ui,|ui|{
-            ui.horizontal(|ui|{
+            ui.horizontal_wrapped(|ui|{
                 ui.label(text("Applications").size(19.0).strong());
                 ui.label(muted("Traffic in last 5 minutes").size(12.0));
+                let before = self.sort;
+                egui::ComboBox::from_id_salt("firewall-sort")
+                    .selected_text(format!("Sort: {}", self.sort.label()))
+                    .show_ui(ui, |ui| {
+                        for sort in AppSort::ALL {
+                            ui.selectable_value(&mut self.sort, sort, sort.label());
+                        }
+                    });
+                if self.sort != before { self.next = Instant::now(); }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                     if ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search applications").desired_width(220.0)).changed(){self.next=Instant::now();}
                 });
@@ -895,7 +1338,8 @@ impl ProtectView {
                 if !d.policy_ok{ui.label(RichText::new("Effective rules unavailable").color(AMBER));}
                 if self.textures.len()>META_LIMIT{self.textures.clear();}
                 let needle = self.search.trim().to_lowercase();
-                let rows: Vec<_> = d.apps.iter().filter(|a| matches_search(a,&needle) && self.activity_filter.is_none_or(|state| a.activity==state)).collect();
+                let mut rows: Vec<_> = d.apps.iter().filter(|a| matches_search(a,&needle) && self.activity_filter.is_none_or(|state| a.activity==state)).collect();
+                rows.sort_unstable_by(|a, b| self.sort.compare(a, b, d.policy_ok, d.profile));
                 // Reserve the same width for the header and scroller, including
                 // the scroll bar gutter. Each row is one horizontally aligned line.
                 let table_width = (ui.available_width() - 12.0).max(1.0);
@@ -911,16 +1355,19 @@ impl ProtectView {
                 if rows.is_empty() {
                     ui.label(muted(if d.apps.is_empty() {"No known applications."} else {"No retained applications match this search."}));
                 } else {
-                    let available = (ui.clip_rect().bottom() - ui.cursor().top() - 52.0).max(120.0);
-                    egui::ScrollArea::vertical().id_salt("protect-scroll").auto_shrink([false,false]).max_height(available)
+                    let footer = 14.0
+                        + if d.observed < 300 || d.complete < d.observed { 23.0 } else { 0.0 }
+                        + if d.unlisted != [0;3] || d.unknown != [0;3] { 23.0 } else { 0.0 }
+                        + if !self.demo && std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs().saturating_sub(d.end as u64) > 10 { 23.0 } else { 0.0 };
+                    let available = (ui.clip_rect().bottom() - ui.cursor().top() - footer).max(1.0);
+                    egui::ScrollArea::vertical().id_salt("protect-scroll").auto_shrink([false,true]).max_height(available).min_scrolled_height(0.0)
                     .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
                         for i in range {
                             let a = rows[i];
                             if visible.len() < VISIBLE_LIMIT {visible.push(a.path.clone());}
-                            let selected=self.selected.as_deref()==Some(&a.path);
                             ui.push_id(&a.path, |ui| {
                                 let (row,_) = ui.allocate_exact_size(Vec2::new(table_width.min(ui.available_width()), ROW_HEIGHT),egui::Sense::hover());
-                                let bg = if selected {ELEVATED} else if i % 2 == 1 { ELEVATED.gamma_multiply(0.40) } else { Color32::TRANSPARENT };
+                                let bg = if i % 2 == 1 { ELEVATED.gamma_multiply(0.40) } else { Color32::TRANSPARENT };
                                 ui.painter().rect_filled(row,4.0,bg);
                                 let rects=table_cells(row);
                                 let mut name_ui=cell_ui(ui,0,rects[0]);
@@ -934,8 +1381,8 @@ impl ProtectView {
                                     name_ui.painter().text(r.center(),egui::Align2::CENTER_CENTER,a.meta.title.chars().next().unwrap_or('?').to_uppercase().to_string(),FontId::proportional(13.0),tint);
                                 }
                                 let title=RichText::new(&a.meta.title).color(app_title_color(a.activity)).size(12.5);
-                                if name_ui.add(egui::Button::selectable(selected,title).wrap_mode(egui::TextWrapMode::Truncate))
-                                    .on_hover_text(format!("{}\n{}\n{} - click for details",a.meta.title,a.path,a.activity.label())).clicked(){chosen=Some(a.path.clone())}
+                                if name_ui.add(egui::Button::selectable(false,title).wrap_mode(egui::TextWrapMode::Truncate))
+                                    .on_hover_text(format!("{}\n{}\n{} - click for details",a.meta.title,a.path,a.activity.label())).clicked(){chosen=Some((a.path.clone(), a.meta.title.clone()))}
                                 let mut version=cell_ui(ui,1,rects[1]);
                                 let version_text=if a.meta.version.is_empty() {"-"}else{&a.meta.version};
                                 cell_label(&mut version,muted(version_text).size(11.5)).on_hover_text(version_text);
@@ -974,70 +1421,29 @@ impl ProtectView {
             }else{ui.spinner();ui.label(muted("Reading applications and effective policy…"));}
         });
         if let Some(action) = requested {
-            // Submit at selection time; never defer a firewall mutation until
-            // the user returns to this tab. A full queue is visible, not retried.
-            if self.tx.as_ref().is_some_and(|tx| {
-                tx.try_send(Request {
-                    visible: Some(self.visible.clone()),
-                    action: Some(action),
-                    force_policy: true,
-                })
-                .is_ok()
-            }) {
-                self.action_waiting = true;
-                self.action_error = None;
-            } else {
-                self.action_error = Some("Busy; choose the action again.".into());
-            }
-            ui.ctx().request_repaint();
+            self.submit_action(ui, RequestMode::Catalog, action);
         }
         if let Some(path) = advanced {
             nav = Navigation::Rules(Some(path));
         }
-        if let Some(path) = chosen {
-            self.selected = Some(path);
-        }
-        if let Some(path) = self.selected.clone() {
-            let mut open = true;
-            egui::Window::new("Application controls")
-                .open(&mut open)
-                .collapsible(false)
-                .default_width(560.0)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ui.ctx(), |ui| {
-                    if let Some(a) = self
-                        .data
-                        .as_ref()
-                        .and_then(|d| d.apps.iter().find(|a| a.path == path))
-                    {
-                        ui.label(text(&a.meta.title).size(21.0).strong());
-                        if !a.meta.company.is_empty() {
-                            ui.label(muted(format!("{} · {}", a.meta.company, a.meta.version)));
-                        }
-                    }
-                    if ui
-                        .button("Recent destinations for this application")
-                        .clicked()
-                    {
-                        let title = self
-                            .data
-                            .as_ref()
-                            .and_then(|d| d.apps.iter().find(|a| a.path == path))
-                            .map_or_else(|| name(&path), |a| a.meta.title.clone());
-                        nav = Navigation::Destinations(path.clone(), title);
-                    }
-                    if ui
-                        .button("Review existing rules for this application")
-                        .clicked()
-                    {
-                        nav = Navigation::Rules(Some(path.clone()));
-                    }
-                });
-            if !open || !matches!(nav, Navigation::None) {
-                self.selected = None;
-            }
+        if let Some((path, title)) = chosen {
+            nav = Navigation::Details(path, title);
         }
         nav
+    }
+}
+fn aggregate_status(
+    inward: DirectionLabel,
+    outward: DirectionLabel,
+) -> (&'static str, Color32, u8) {
+    use DirectionLabel::*;
+    match (inward, outward) {
+        (Unknown, _) | (_, Unknown) => ("Unknown", MUTED, 5),
+        (Blocked, Blocked) => ("Blocked", Blocked.color(), 0),
+        (Blocked, _) | (_, Blocked) => ("Restricted", Blocked.color(), 1),
+        (Custom, _) | (_, Custom) => ("Custom", AMBER, 2),
+        (Allowed, Allowed) => ("Allowed", MINT, 4),
+        _ => ("Default", MUTED, 3),
     }
 }
 enum DirectionChoice {
@@ -1101,7 +1507,7 @@ fn direction_menu(
     });
     choice
 }
-fn spark(ui: &mut egui::Ui, r: egui::Rect, g: Option<&Graph>) {
+pub(super) fn spark(ui: &mut egui::Ui, r: egui::Rect, g: Option<&Graph>) {
     // The chart is drawn inside its row, not a stacked widget.
     let _response = ui.interact(
         r,
@@ -1189,7 +1595,7 @@ fn protect_continuous_scroll_and_search_keep_exact_identity() {
             }
         })
         .collect();
-    sort_apps(&mut apps);
+    sort_apps(&mut apps, AppSort::Name, false, None);
     assert!(apps[0].path.ends_with("app000.exe"));
     assert!(apps[99].path.ends_with("app099.exe"));
     view.data.as_mut().unwrap().apps = apps;
@@ -1210,6 +1616,32 @@ fn protect_continuous_scroll_and_search_keep_exact_identity() {
     assert!(view.visible.len() <= VISIBLE_LIMIT);
     assert_eq!(view.data.as_ref().unwrap().apps.len(), 100);
     output.drop_without_applying_deltas();
+    let before = view.visible[0].clone();
+    for _ in 0..8 {
+        let output = ctx.run_ui(
+            egui::RawInput {
+                events: vec![
+                    egui::Event::PointerMoved(egui::pos2(400.0, 420.0)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        delta: egui::vec2(0.0, -160.0),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                view.ui(ui);
+            },
+        );
+        output.drop_without_applying_deltas();
+    }
+    assert_ne!(
+        view.visible[0], before,
+        "scrolling must advance the continuous list"
+    );
     view.search = "app099".into();
     let output = ctx.run_ui(egui::RawInput::default(), |ui| {
         view.ui(ui);
@@ -1587,5 +2019,162 @@ mod direction_tests {
             assert_eq!(d[0].label(true, Some(p), 0), DirectionLabel::Allowed);
             assert_eq!(d[1].label(true, Some(p), 1), DirectionLabel::Allowed);
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn quick_mode_requests_exact_old_app_without_history_and_demo_renders_status() {
+    let ctx = egui::Context::default();
+    let mut view = ProtectView::new(ctx.clone(), true);
+    let old = String::from(r"C:\Old\app.exe");
+    let same = String::from(r"C:\Other\app.exe");
+    let paths = vec![old.clone(), same.clone(), old.clone(), "bad".into()];
+    let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        view.quick_poll(ui, &paths);
+        assert!(view.quick_status(&old).1);
+        assert!(matches!(view.quick_control(ui, &old), Navigation::None));
+        assert!(matches!(
+            view.direction_controls(ui, &same),
+            Navigation::None
+        ));
+    });
+    assert_eq!(view.quick_visible.len(), 2);
+    assert!(output.shapes.iter().any(|shape| match &shape.shape {
+        egui::Shape::Text(t) => t.galley.text().contains("Inbound"),
+        _ => false,
+    }));
+    output.drop_without_applying_deltas();
+
+    // Fake channel: test actual UI request without invoking the OS broker.
+    let (tx, rx) = mpsc::sync_channel(1);
+    let (_reply_tx, reply_rx) = mpsc::sync_channel(1);
+    view.demo = false;
+    view.tx = Some(tx);
+    view.rx = Some(reply_rx);
+    view.quick_next = Instant::now();
+    let output = ctx.run_ui(egui::RawInput::default(), |ui| view.quick_poll(ui, &paths));
+    output.drop_without_applying_deltas();
+    let req = rx.try_recv().unwrap();
+    assert_eq!(req.mode, RequestMode::Quick);
+    assert!(req.action.is_none());
+    assert_eq!(req.visible.unwrap(), [old.clone(), same.clone()]);
+    let mut called = false;
+    let rules = quick_rules(&paths, None, |_| {
+        called = true;
+        None
+    });
+    assert!(!called);
+    assert_eq!(rules.len(), 2);
+    assert!(rules.contains_key(&old) && rules.contains_key(&same));
+}
+
+#[cfg(test)]
+#[test]
+fn overview_quick_popup_submits_exact_direction() {
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+    use model::DirectionalOperation as Op;
+    fn find(shape: &egui::Shape, text: &str) -> Option<Pos2> {
+        match shape {
+            egui::Shape::Text(t) if t.galley.text() == text => {
+                Some(t.pos + t.galley.rect.center().to_vec2())
+            }
+            egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, text)),
+            _ => None,
+        }
+    }
+    let path = String::from(r"C:\Test\same.exe");
+    let other = String::from(r"C:\Other\same.exe");
+    for (index, owned, action, expected) in [
+        (0, false, "Block Inbound", Op::BlockInbound),
+        (1, false, "Block Outbound", Op::BlockOutbound),
+        (
+            0,
+            true,
+            "Allow Inbound (restore permissions)",
+            Op::UnblockInbound,
+        ),
+        (
+            1,
+            true,
+            "Allow Outbound (restore permissions)",
+            Op::UnblockOutbound,
+        ),
+    ] {
+        let ctx = egui::Context::default();
+        let mut view = ProtectView::new(ctx.clone(), true);
+        let (tx, rx) = mpsc::sync_channel(1);
+        view.demo = false;
+        view.tx = Some(tx);
+        view.quick_visible = vec![path.clone(), other.clone()];
+        let mut rules = [DirectionRules::default(); 2];
+        rules[index].owned = owned;
+        rules[index].owned_candidate = owned;
+        view.quick = Some(QuickResponse {
+            rules: [
+                (path.clone(), rules),
+                (other.clone(), [DirectionRules::default(); 2]),
+            ]
+            .into_iter()
+            .collect(),
+            policy_ok: true,
+            profile: Some(ProfilePolicy {
+                active: 2,
+                all_enabled: true,
+                block_all_inbound: false,
+                default_allow: [2, 2],
+            }),
+            fetched: Instant::now(),
+        });
+        let click = |pos| {
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ]
+        };
+        let mut frame = |events| {
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600., 400.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    assert!(matches!(view.quick_control(ui, &path), Navigation::None));
+                },
+            )
+        };
+        let out = frame(vec![]);
+        let caption = if owned { "Restricted" } else { "Allowed" };
+        let trigger = out
+            .shapes
+            .iter()
+            .find_map(|s| find(&s.shape, caption))
+            .expect("aggregate status trigger");
+        out.drop_without_applying_deltas();
+        frame(click(trigger)).drop_without_applying_deltas();
+        let out = frame(vec![]);
+        let item = out
+            .shapes
+            .iter()
+            .find_map(|s| find(&s.shape, action))
+            .expect("explicit direction action");
+        out.drop_without_applying_deltas();
+        frame(click(item)).drop_without_applying_deltas();
+        let req = rx.try_recv().expect("explicit click submits one action");
+        assert_eq!(req.mode, RequestMode::Quick);
+        assert_eq!(req.action, Some((path.clone(), expected)));
+        assert!(rx.try_recv().is_err());
     }
 }

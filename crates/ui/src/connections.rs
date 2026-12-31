@@ -332,7 +332,7 @@ impl ConnectionsView {
                 ui.label(RichText::new(badge).color(color).size(12.0).strong());
             });
         });
-        ui.add_space(8.0);
+        ui.add_space(4.0);
         let mut chosen = None;
         let mut scope = self.scope;
         ui.horizontal_wrapped(|ui| {
@@ -376,9 +376,12 @@ impl ConnectionsView {
             self.select(app, label);
         }
         if let AppSelector::Path(path) = &self.app {
-            ui.label(muted(path).size(11.0));
+            ui.add(
+                egui::Label::new(muted(path).size(11.0)).wrap_mode(egui::TextWrapMode::Truncate),
+            )
+            .on_hover_text(path);
         }
-        ui.add_space(8.0);
+        ui.add_space(4.0);
         let Some(s) = &self.snapshot else {
             panel().show(ui, |ui| {
                 if self.waiting {
@@ -393,58 +396,54 @@ impl ConnectionsView {
         let peers = &s.peers;
         let seconds = peers.end - peers.start;
         let age = unix_now().saturating_sub(peers.end).max(0);
-        ui.columns(3, |cols| {
-            card(
-                &mut cols[0],
-                "DOWNLOAD",
-                size(peers.total[1]),
-                "Measured bytes received",
-                MINT,
-            );
-            card(
-                &mut cols[1],
-                "UPLOAD",
-                size(peers.total[0]),
-                "Measured bytes sent",
-                LILAC,
-            );
-            card(
-                &mut cols[2],
-                "TOTAL TRANSFERRED",
-                total_size(peers.total),
-                &format!("{}s retained · {}s verified", seconds, peers.complete),
-                if peers.complete == seconds as u64 {
-                    TEXT
-                } else {
-                    AMBER
-                },
-            );
-        });
-        ui.add_space(10.0);
         let groups = listed_protocols(peers);
-        panel().show(ui, |ui| {
-            ui.label(text("Traffic breakdown").strong().size(19.0));
-            ui.label(muted("Listed destinations by transport; Other includes measured traffic with unretained destination detail.").size(12.0));
-            ui.add_space(8.0);
-            for (label, traffic) in [("TCP", groups[0]), ("UDP", groups[1]), ("Other / unlisted", peers.other)] {
-                ui.columns(4, |cols| {
-                    cols[0].label(text(label).strong());
-                    cols[1].label(RichText::new(size(traffic[1])).color(MINT));
-                    cols[2].label(RichText::new(size(traffic[0])).color(LILAC));
-                    usage_bar(&mut cols[3], traffic, peers.total);
+        panel().inner_margin(8.).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (label, value, color) in [
+                    ("Download", size(peers.total[1]), MINT),
+                    ("Upload", size(peers.total[0]), LILAC),
+                    ("Total", total_size(peers.total), TEXT),
+                ] {
+                    ui.label(muted(label).size(11.));
+                    ui.label(RichText::new(value).color(color).strong().size(16.));
+                    ui.add_space(8.);
+                }
+                ui.menu_button("Traffic breakdown", |ui| {
+                    ui.set_min_width(280.);
+                    for (label, traffic) in [
+                        ("TCP", groups[0]),
+                        ("UDP", groups[1]),
+                        ("Other / unlisted", peers.other),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.label(text(label));
+                            ui.label(RichText::new(size(traffic[1])).color(MINT));
+                            ui.label(RichText::new(size(traffic[0])).color(LILAC));
+                        });
+                        usage_bar(ui, traffic, peers.total);
+                    }
                 });
-            }
+            });
         });
-        ui.add_space(10.0);
+        ui.add_space(5.);
         panel().show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(text("Destinations").strong().size(19.0));
                 ui.add_space(14.0);
-                let search = ui.add(egui::TextEdit::singleline(&mut self.filter)
-                    .hint_text("Filter IP, port or protocol").desired_width(200.0));
+                let search = ui.add(
+                    egui::TextEdit::singleline(&mut self.filter)
+                        .hint_text("Filter IP, port or protocol")
+                        .desired_width(200.0),
+                );
                 self.dirty |= search.changed();
-                for (proto, label) in [(None, "All"), (Some(Transport::Tcp), "TCP"), (Some(Transport::Udp), "UDP")] {
-                    if ui.selectable_label(self.protocol == proto, label).clicked() && self.protocol != proto {
+                for (proto, label) in [
+                    (None, "All"),
+                    (Some(Transport::Tcp), "TCP"),
+                    (Some(Transport::Udp), "UDP"),
+                ] {
+                    if ui.selectable_label(self.protocol == proto, label).clicked()
+                        && self.protocol != proto
+                    {
                         self.protocol = proto;
                         self.dirty = true;
                     }
@@ -453,7 +452,10 @@ impl ConnectionsView {
                     .selected_text(format!("Sort: {}", self.sort.label()))
                     .show_ui(ui, |ui| {
                         for order in Sort::ALL {
-                            if ui.selectable_value(&mut self.sort, order, order.label()).changed() {
+                            if ui
+                                .selectable_value(&mut self.sort, order, order.label())
+                                .changed()
+                            {
                                 self.dirty = true;
                             }
                         }
@@ -463,25 +465,53 @@ impl ConnectionsView {
                 self.indices = rank_rows(peers, &self.filter, self.protocol, self.sort);
                 self.dirty = false;
             }
-            ui.label(muted(format!("{} of {} retained peer keys · largest first", self.indices.len(), peers.rows.len())).size(11.0));
-            ui.add_space(7.0);
+            ui.label(
+                muted(format!(
+                    "{} of {} endpoints",
+                    self.indices.len(),
+                    peers.rows.len()
+                ))
+                .size(11.0),
+            );
             ui.columns(6, |cols| {
-                for (col, label) in cols.iter_mut().zip(["IP / PORT", "TRANSPORT", "DOWNLOAD", "UPLOAD", "TOTAL", "EVENTS"]) {
-                    col.label(muted(label).size(11.0).strong());
+                for (col, label) in cols.iter_mut().zip([
+                    "IP / PORT",
+                    "TRANSPORT",
+                    "DOWNLOAD",
+                    "UPLOAD",
+                    "TOTAL",
+                    "EVENTS",
+                ]) {
+                    col.label(muted(label).size(11.0).strong()).on_hover_text(
+                        if label == "EVENTS" {
+                            "Measured ETW events, not numbers of connections."
+                        } else {
+                            label
+                        },
+                    );
                 }
             });
             ui.separator();
             if self.indices.is_empty() {
-                ui.label(muted(if peers.rows.is_empty() { "No listed peers in the selected window." } else { "No retained peers match this filter." }));
+                ui.label(muted(if peers.rows.is_empty() {
+                    "No listed peers in the selected window."
+                } else {
+                    "No retained peers match this filter."
+                }));
             } else {
-                egui::ScrollArea::vertical().id_salt("peer-table").max_height(338.0)
+                egui::ScrollArea::vertical()
+                    .id_salt("peer-table")
+                    .max_height((ui.clip_rect().bottom() - ui.cursor().top() - 86.).max(60.))
                     .show_rows(ui, 24.0, self.indices.len(), |ui, range| {
                         for index in range {
                             let r = &peers.rows[self.indices[index]];
                             ui.columns(6, |cols| {
                                 let address = r.address.to_string();
-                                cols[0].add(egui::Label::new(text(&address))
-                                    .wrap_mode(egui::TextWrapMode::Truncate))
+                                cols[0]
+                                    .add(
+                                        egui::Label::new(text(&address))
+                                            .wrap_mode(egui::TextWrapMode::Truncate),
+                                    )
                                     .on_hover_text(&address);
                                 cols[1].label(muted(r.transport.label()));
                                 cols[2].label(RichText::new(size(r.traffic[1])).color(MINT));
@@ -489,7 +519,7 @@ impl ConnectionsView {
                                 cols[4].label(text(total_size(r.traffic)));
                                 cols[5].label(muted(r.traffic[2].to_string()));
                             });
-                            ui.add_space(6.0);
+                            ui.add_space(2.0);
                         }
                     });
             }
@@ -504,7 +534,6 @@ impl ConnectionsView {
                     cols[5].label(muted(peers.other[2].to_string()));
                 });
             }
-            ui.label(muted("Other is always shown and is not part of filtering. Events are ETW observations, not numbers of connections. No hostname lookups or network scans.").size(11.0));
         });
         ui.add_space(6.0);
         if let Some(error) = &self.error {
@@ -515,21 +544,22 @@ impl ConnectionsView {
             );
         }
         ui.label(
-            muted(format!(
-                "{} · {}s retained (up to 5 minutes) · {}% verified · {}s observed",
-                if self.demo {
-                    "Illustrative data".into()
-                } else {
-                    format!("Latest finalized data: {age}s ago")
-                },
-                seconds,
-                100 * peers.complete / seconds as u64,
-                peers.observed,
-            ))
-            .size(12.0),
+            muted(if self.demo {
+                format!("Illustrative data / {seconds}s recorded")
+            } else {
+                format!("{seconds}s retained / updated {age}s ago")
+            })
+            .size(11.0),
         );
         if peers.complete < seconds as u64 {
-            ui.label(RichText::new("Coverage is incomplete; measured totals are not a claim about missing traffic.").color(AMBER).size(12.0));
+            ui.label(
+                RichText::new(format!(
+                    "Partial coverage: {}% verified",
+                    100 * peers.complete / seconds as u64
+                ))
+                .color(AMBER)
+                .size(11.0),
+            );
         }
     }
 }

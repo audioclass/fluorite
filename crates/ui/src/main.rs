@@ -1,4 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod app_detail;
+mod app_identity;
+mod app_overview;
 mod connections;
 mod gl_probe;
 mod live_tail;
@@ -173,16 +176,14 @@ struct Fluorite {
     protect: Option<protect::ProtectView>,
     connections: Option<connections::ConnectionsView>,
     advanced_rules: bool,
-    app_block: Option<AppBlockView>,
+    detail: Option<app_detail::AppDetail>,
+    app_table: Option<app_overview::AppTable>,
     settings: Option<SettingsView>,
     page: Page,
     range: Range,
     scope: TrafficScope,
     selection: AppSelector,
     selected_name: Option<String>,
-    search: String,
-    app_sort: connections::Sort,
-    app_textures: HashMap<String, egui::TextureHandle>,
     generation: u64,
     waiting: bool,
     next: Instant,
@@ -384,15 +385,13 @@ impl Fluorite {
             protect: None,
             connections: None,
             advanced_rules: false,
-            app_block: None,
+            detail: None,
+            app_table: None,
             settings: None,
             range: Range::Live,
             scope: TrafficScope::Network,
             selection: AppSelector::All,
             selected_name: None,
-            search: String::new(),
-            app_sort: connections::Sort::Total,
-            app_textures: HashMap::new(),
             generation: 0,
             waiting: false,
             next: Instant::now(),
@@ -551,8 +550,17 @@ impl Fluorite {
                                 });
                                 view.select(self.selection.clone(), self.selected_name.clone());
                             }
+                            if page == Page::Traffic && self.detail.is_some() {
+                                self.detail = None;
+                                self.selection = AppSelector::All;
+                                self.selected_name = None;
+                                self.change();
+                            }
                             if page == Page::Firewall {
                                 self.advanced_rules = false;
+                                if let Some(view) = &mut self.protect {
+                                    view.refresh_policy();
+                                }
                             }
                             self.next = Instant::now();
                         }
@@ -575,8 +583,76 @@ impl Fluorite {
                 });
             });
     }
+    fn open_detail(&mut self, ctx: &egui::Context, path: String, title: String) {
+        let origin = self.page;
+        self.selection = AppSelector::Path(path.clone());
+        self.selected_name = Some(title.clone());
+        self.detail = Some(app_detail::AppDetail::new(
+            path,
+            title,
+            origin,
+            ctx.clone(),
+            self.demo,
+        ));
+        self.page = Page::Traffic;
+        self.change();
+    }
+    fn leave_detail(&mut self, origin: Page) {
+        self.detail = None;
+        self.selection = AppSelector::All;
+        self.selected_name = None;
+        self.page = origin;
+        self.advanced_rules = false;
+        self.change();
+    }
+    fn app_navigation(&mut self, ctx: &egui::Context, nav: protect::Navigation) {
+        match nav {
+            protect::Navigation::None => {}
+            protect::Navigation::Details(path, title) => self.open_detail(ctx, path, title),
+            protect::Navigation::Rules(path) => {
+                let fw = self
+                    .firewall
+                    .get_or_insert_with(|| FirewallView::new(self.demo));
+                fw.filter = path.unwrap_or_default();
+                fw.selected = None;
+                fw.review = None;
+                fw.status = None;
+                fw.refresh();
+                self.advanced_rules = true;
+                self.page = Page::Firewall;
+            }
+        }
+    }
+    fn open_selected_destinations(&mut self, ctx: &egui::Context) {
+        let view = self
+            .connections
+            .get_or_insert_with(|| connections::ConnectionsView::new(ctx.clone(), self.demo));
+        view.select(self.selection.clone(), self.selected_name.clone());
+        self.page = Page::Destinations;
+    }
     fn traffic(&mut self, ui: &mut egui::Ui, body_height: f32) {
         let content_top = ui.cursor().top();
+        if let Some(detail) = &mut self.detail {
+            let origin = detail.origin;
+            let back = if origin == Page::Firewall {
+                "Back to Firewall"
+            } else {
+                "Back to Overview"
+            };
+            if ui.button(back).clicked() {
+                self.leave_detail(origin);
+                return;
+            }
+            let protect = self
+                .protect
+                .get_or_insert_with(|| protect::ProtectView::new(ui.ctx().clone(), self.demo));
+            let nav = detail.header(ui, protect);
+            if !matches!(nav, protect::Navigation::None) {
+                self.app_navigation(ui.ctx(), nav);
+                return;
+            }
+            ui.add_space(6.);
+        }
         let (badge, color) = if self.demo {
             ("DEMO DATA", AMBER)
         } else if self.error.is_some() {
@@ -619,8 +695,13 @@ impl Fluorite {
         } else {
             None
         };
-        overview::header(
+        overview::header_for(
             ui,
+            if self.detail.is_some() {
+                "Application traffic"
+            } else {
+                "Traffic overview"
+            },
             summary,
             self.range,
             live.as_ref()
@@ -648,50 +729,21 @@ impl Fluorite {
                 self.scope = scope;
                 self.change();
             }
-            if ui.button("Recent destinations").clicked() {
-                let view = self.connections.get_or_insert_with(|| {
-                    connections::ConnectionsView::new(ui.ctx().clone(), self.demo)
-                });
-                view.select(self.selection.clone(), self.selected_name.clone());
-                self.page = Page::Destinations;
-            }
-            if let Some(label) = &self.selected_name {
-                ui.separator();
-                ui.label(text(label));
-                if ui.small_button("Clear").clicked() {
-                    self.selection = AppSelector::All;
-                    self.selected_name = None;
-                    self.change();
-                }
+            if self.detail.is_none() && ui.button("Recent destinations").clicked() {
+                self.open_selected_destinations(ui.ctx());
             }
         });
         if self.page == Page::Destinations {
             return;
         }
         ui.add_space(3.0);
-        if let AppSelector::Path(path) = self.selection.clone() {
-            if self.app_block.as_ref().is_none_or(|a| a.path != path) {
-                self.app_block = Some(AppBlockView::new(path.clone(), self.demo));
-            }
-            if self.app_block.as_mut().is_some_and(|a| a.ui(ui)) {
-                let demo = self.demo;
-                let fw = self.firewall.get_or_insert_with(|| FirewallView::new(demo));
-                fw.filter = path;
-                self.advanced_rules = true;
-                self.page = Page::Firewall;
-                return;
-            }
-            ui.add_space(10.0);
-        } else {
-            self.app_block = None;
-        }
         let snapshot = self.snapshot.clone();
         if let Some(s) = snapshot {
             let summary = overview::Summary::from_graph(&s.graph);
             let fast_live = self.range == Range::Live && self.selection == AppSelector::All;
             panel().inner_margin(10.0).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(text("Network activity").strong().size(19.0))
+                    ui.label(text(if self.detail.is_some() {"Application activity"}else{"Network activity"}).strong().size(19.0))
                         .on_hover_text(format!("Verified {}-second samples. Missing data is not zero traffic.", s.graph.step));
                     ui.checkbox(&mut self.smooth, "Smooth");
                     if fast_live {
@@ -721,7 +773,6 @@ impl Fluorite {
                 draw_graph(ui, &s.graph, self.smooth, shift);
             });
             if fast_live && self.show_live_details {
-                ui.add_space(8.0);
                 let observed = if self.demo {
                     s.provisional.as_ref()
                 } else if s.live && self.error.is_none() {
@@ -729,7 +780,13 @@ impl Fluorite {
                 } else {
                     None
                 };
-                live_tail::ui(ui, observed, s.end, self.demo);
+                egui::Window::new("Live details")
+                    .open(&mut self.show_live_details)
+                    .collapsible(false)
+                    .default_width(600.)
+                    .show(ui.ctx(), |ui| {
+                        live_tail::ui(ui, observed, s.end, self.demo);
+                    });
             }
             if let Some(err) = &self.error {
                 ui.label(
@@ -747,165 +804,31 @@ impl Fluorite {
                 );
             }
             ui.add_space(4.0);
-            let mut chosen = None;
-            if self.app_textures.len() > 192 {
-                self.app_textures
-                    .retain(|key, _| s.app_meta.contains_key(key));
-            }
-            panel().inner_margin(10.0).show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(text("Top applications").size(19.0).strong());
-                    egui::ComboBox::from_id_salt("usage-sort")
-                        .selected_text(format!("Sort: {}", self.app_sort.label()))
-                        .show_ui(ui, |ui| {
-                            for order in connections::Sort::ALL {
-                                ui.selectable_value(&mut self.app_sort, order, order.label());
-                            }
-                        });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.search)
-                                .hint_text("Search apps")
-                                .desired_width(195.0),
-                        );
-                    });
+            if let Some(detail) = &mut self.detail {
+                let open = detail.destinations(ui, self.scope);
+                if open {
+                    self.open_selected_destinations(ui.ctx());
+                }
+            } else {
+                let mut nav = protect::Navigation::None;
+                let table = self.app_table.get_or_insert_with(|| {
+                    app_overview::AppTable::new(ui.ctx().clone(), self.demo)
                 });
-                egui::ScrollArea::vertical()
-                    .max_height(overview::apps_height(body_height, ui.cursor().top() - content_top))
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        // Compact desktop rows, while retaining comfortably clickable names.
-                        ui.spacing_mut().interact_size.y = 20.0;
-                        ui.spacing_mut().button_padding.y = 2.0;
-                        egui::Grid::new("apps")
-                            .num_columns(5)
-                            .min_col_width((ui.available_width() - 100.0).max(300.0) / 5.0)
-                            .striped(true)
-                            .spacing([16.0, if body_height < 600.0 { 1.0 } else { 3.0 }])
-                            .show(ui, |ui| {
-                                ui.label(muted("APPLICATION").size(11.0));
-                                ui.label(RichText::new("DOWNLOAD").size(11.0).color(MINT));
-                                ui.label(RichText::new("UPLOAD").size(11.0).color(LILAC));
-                                ui.label(muted("TOTAL").size(11.0));
-                                ui.label(muted("SHARE").size(11.0));
-                                ui.end_row();
-                                let mut rows: Vec<_> = s.apps.rows.iter().collect();
-                                rows.sort_unstable_by(|a, b| {
-                                    self.app_sort
-                                        .amount(b.traffic)
-                                        .cmp(&self.app_sort.amount(a.traffic))
-                                        .then_with(|| a.key.cmp(&b.key))
-                                });
-                                let needle = self.search.to_lowercase();
-                                for row in rows {
-                                    let meta = s.app_meta.get(&row.key);
-                                    let label =
-                                        meta.map_or_else(|| name(&row.key), |m| m.title.clone());
-                                    if !needle.is_empty()
-                                        && !row.key.to_lowercase().contains(&needle)
-                                        && !label.to_lowercase().contains(&needle)
-                                    {
-                                        continue;
-                                    }
-                                    let mut clicked = false;
-                                    ui.horizontal(|ui| {
-                                        if let Some(image) = meta.and_then(|m| m.icon.as_ref()) {
-                                            let key = row.key.clone();
-                                            let texture = self
-                                                .app_textures
-                                                .entry(key.clone())
-                                                .or_insert_with(|| {
-                                                    ui.ctx().load_texture(
-                                                        key,
-                                                        image.clone(),
-                                                        egui::TextureOptions::LINEAR,
-                                                    )
-                                                });
-                                            ui.image((texture.id(), Vec2::splat(20.0)));
-                                        } else {
-                                            let (r, _) = ui.allocate_exact_size(
-                                                Vec2::splat(20.0),
-                                                egui::Sense::hover(),
-                                            );
-                                            let tint = app_color(&row.key);
-                                            ui.painter().rect_filled(
-                                                r,
-                                                6.0,
-                                                tint.gamma_multiply(0.19),
-                                            );
-                                            let initial = label
-                                                .chars()
-                                                .next()
-                                                .unwrap_or('?')
-                                                .to_uppercase()
-                                                .collect::<String>();
-                                            ui.painter().text(
-                                                r.center(),
-                                                egui::Align2::CENTER_CENTER,
-                                                initial,
-                                                FontId::proportional(13.0),
-                                                tint,
-                                            );
-                                        }
-                                        clicked = ui
-                                            .add(
-                                                egui::Button::selectable(
-                                                    self.selection == row.selector(),
-                                                    &label,
-                                                )
-                                                .wrap_mode(egui::TextWrapMode::Truncate),
-                                            )
-                                            .on_hover_text(meta.map_or_else(
-                                                || row.key.clone(),
-                                                |m| {
-                                                    format!(
-                                                        "{}\n{}\n{}",
-                                                        row.key, m.company, m.version
-                                                    )
-                                                },
-                                            ))
-                                            .clicked();
-                                    });
-                                    if clicked {
-                                        chosen = Some((row.selector(), label));
-                                    }
-                                    ui.label(text(size(row.traffic[1])));
-                                    ui.label(text(size(row.traffic[0])));
-                                    ui.label(text(connections::total_size(row.traffic)))
-                                        .on_hover_text(format!(
-                                            "{} ETW events (not connections)",
-                                            row.traffic[2]
-                                        ));
-                                    usage_bar(ui, row.traffic, s.apps.total);
-                                    ui.end_row();
-                                }
-                                if s.apps.other != [0; 3] {
-                                    ui.label(muted("Other applications"))
-                                        .on_hover_text("Measured traffic outside the listed applications. The total includes these bytes.");
-                                    ui.label(text(size(s.apps.other[1])));
-                                    ui.label(text(size(s.apps.other[0])));
-                                    ui.label(text(connections::total_size(s.apps.other)))
-                                        .on_hover_text(format!(
-                                            "{} ETW events (not connections)",
-                                            s.apps.other[2]
-                                        ));
-                                    usage_bar(ui, s.apps.other, s.apps.total);
-                                    ui.end_row();
-                                }
-                            });
-                    });
-            });
-            if s.apps.complete < summary.complete {
-                ui.label(
-                    RichText::new("Some application history is incomplete.")
-                        .color(AMBER)
-                        .size(11.0),
-                );
-            }
-            if let Some((sel, label)) = chosen {
-                self.selection = sel;
-                self.selected_name = Some(label);
-                self.change();
+                let protection = self
+                    .protect
+                    .get_or_insert_with(|| protect::ProtectView::new(ui.ctx().clone(), self.demo));
+                panel().inner_margin(10.).show(ui, |ui| {
+                    let max = overview::apps_height(body_height, ui.cursor().top() - content_top);
+                    nav = table.ui(ui, &s, self.scope, max, protection);
+                });
+                if s.apps.complete < summary.complete {
+                    ui.label(
+                        RichText::new("Some application history is incomplete.")
+                            .color(AMBER)
+                            .size(11.0),
+                    );
+                }
+                self.app_navigation(ui.ctx(), nav);
             }
         } else {
             panel().show(ui, |ui| {
@@ -918,6 +841,11 @@ impl Fluorite {
                 ));
                 ui.add_space(30.0);
             });
+            if let Some(detail) = &mut self.detail
+                && detail.destinations(ui, self.scope)
+            {
+                self.open_selected_destinations(ui.ctx());
+            }
         }
     }
     fn other_page(&mut self, ui: &mut egui::Ui) {
@@ -950,25 +878,8 @@ impl Fluorite {
                     let view = self
                         .protect
                         .get_or_insert_with(|| protect::ProtectView::new(ui.ctx().clone(), demo));
-                    match view.ui(ui) {
-                        protect::Navigation::None => {}
-                        protect::Navigation::Destinations(path, title) => {
-                            let view = self.connections.get_or_insert_with(|| {
-                                connections::ConnectionsView::new(ui.ctx().clone(), self.demo)
-                            });
-                            view.select(AppSelector::Path(path), Some(title));
-                            self.page = Page::Destinations;
-                        }
-                        protect::Navigation::Rules(path) => {
-                            let fw = self.firewall.get_or_insert_with(|| FirewallView::new(demo));
-                            fw.filter = path.unwrap_or_default();
-                            fw.selected = None;
-                            fw.review = None;
-                            fw.status = None;
-                            fw.refresh();
-                            self.advanced_rules = true;
-                        }
-                    }
+                    let nav = view.ui(ui);
+                    self.app_navigation(ui.ctx(), nav);
                 }
             }
             Page::Settings => {
@@ -996,15 +907,6 @@ fn panel() -> egui::Frame {
         .stroke(Stroke::new(1.0, BORDER))
         .corner_radius(10.0)
         .inner_margin(14.0)
-}
-fn card(ui: &mut egui::Ui, title: &str, value: String, note: &str, color: Color32) {
-    panel().show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        ui.label(muted(title).size(11.0).strong());
-        ui.add_space(2.0);
-        ui.label(RichText::new(value).size(27.0).strong().color(color));
-        ui.label(muted(note).size(11.0));
-    });
 }
 fn latest_rate(graph: &Graph, rx: bool) -> String {
     graph
@@ -1212,7 +1114,12 @@ fn axis_rate(v: f64) -> String {
     rate(v.round() as u64)
 }
 fn draw_graph(ui: &mut egui::Ui, graph: &Graph, smooth: bool, shift: f32) {
-    let height = (ui.ctx().content_rect().height() * 0.32 - 76.0).clamp(128.0, 300.0);
+    let viewport = ui.ctx().content_rect().height();
+    let height = if viewport < 720.0 {
+        (viewport * 0.25 - 64.0).clamp(94.0, 140.0)
+    } else {
+        (viewport * 0.32 - 76.0).clamp(128.0, 300.0)
+    };
     let (rect, response) = ui.allocate_exact_size(
         Vec2::new(ui.available_width(), height),
         egui::Sense::hover(),
@@ -1463,19 +1370,22 @@ impl eframe::App for Fluorite {
                     14.0
                 });
                 let body_height = ui.available_height();
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if self.page == Page::Traffic {
-                            self.traffic(ui, body_height);
-                        } else {
-                            self.other_page(ui);
-                        }
-                        if self.page != Page::Traffic {
-                            ui.add_space(12.0);
-                            ui.label(muted("fluorite · v0.1 development preview").size(11.0));
-                        }
-                    });
+                if self.page == Page::Traffic && self.detail.is_none() {
+                    self.traffic(ui, body_height);
+                } else if matches!(self.page, Page::Firewall | Page::Destinations) {
+                    self.other_page(ui);
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("page-content")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if self.page == Page::Traffic {
+                                self.traffic(ui, body_height);
+                            } else {
+                                self.other_page(ui);
+                            }
+                        });
+                }
             });
     }
 }
@@ -1831,7 +1741,8 @@ impl FirewallView {
             ui.add_space(8.0);
             let needle = self.filter.to_lowercase();
             egui::ScrollArea::vertical()
-                .max_height(335.0)
+                .id_salt("advanced-rule-list")
+                .max_height((ui.clip_rect().bottom() - ui.cursor().top() - 25.).max(85.))
                 .show(ui, |ui| {
                     egui::Grid::new("rules")
                         .num_columns(4)
@@ -1906,8 +1817,8 @@ impl FirewallView {
             self.choose(row);
         }
         if let Some(row) = self.selected.clone() {
-            ui.add_space(14.0);
-            panel().show(ui,|ui|{
+            let mut open = true;
+            egui::Window::new("Rule details").open(&mut open).collapsible(false).default_width(640.).vscroll(true).show(ui.ctx(),|ui|{
                 ui.label(text(&row.name).size(18.0).strong());
                 ui.label(muted(format!("Rule ID: {}",row.id)));ui.label(muted(format!("Origin: {}",row.source)));
                 if !row.app.is_empty(){ui.label(text(&row.app));}
@@ -1940,6 +1851,11 @@ impl FirewallView {
                     }else{ui.label(muted("Waiting for exact rule review."));}
                 }else{ui.label(muted("Read-only: effective, protected or unsupported rule scope."));}
             });
+            if !open {
+                self.selected = None;
+                self.review = None;
+                self.status = None;
+            }
         }
     }
 }
@@ -2084,108 +2000,5 @@ impl SettingsView {
             ui.add_space(10.);
             ui.label(muted("1-second samples for 1 hour; 5-second samples for 24 hours; minute samples for 30 days; hourly samples for up to 1 year. Disk and row limits also apply."));
         });
-    }
-}
-
-struct AppBlockView {
-    path: String,
-    busy: bool,
-    status: Option<model::ManagedBlock>,
-    error: Option<String>,
-    confirm: bool,
-    tx: Option<SyncSender<model::AppBlockOperation>>,
-    rx: Option<Receiver<Result<model::ManagedBlock, String>>>,
-    demo: bool,
-}
-impl AppBlockView {
-    fn new(path: String, demo: bool) -> Self {
-        let (tx, rx) = if demo {
-            (None, None)
-        } else {
-            let (tx, rx) = mpsc::sync_channel(1);
-            let (out, result) = mpsc::sync_channel(1);
-            let p = path.clone();
-            std::thread::spawn(move || {
-                while let Ok(op) = rx.recv() {
-                    let reply = model::app_block(&p, op).map_err(|e| e.to_string());
-                    if out.send(reply).is_err() {
-                        break;
-                    }
-                }
-            });
-            (Some(tx), Some(result))
-        };
-        let mut s = Self {
-            path,
-            busy: false,
-            status: None,
-            error: None,
-            confirm: false,
-            tx,
-            rx,
-            demo,
-        };
-        s.submit(model::AppBlockOperation::Status);
-        s
-    }
-    fn submit(&mut self, op: model::AppBlockOperation) {
-        if !self.busy
-            && !self.demo
-            && let Some(tx) = &self.tx
-            && tx.try_send(op).is_ok()
-        {
-            self.busy = true;
-            self.error = None;
-            self.confirm = false;
-        }
-    }
-    fn ui(&mut self, ui: &mut egui::Ui) -> bool {
-        if let Some(reply) = self.rx.as_ref().and_then(|r| r.try_recv().ok()) {
-            self.busy = false;
-            match reply {
-                Ok(v) => {
-                    self.status = Some(v);
-                    self.error = None;
-                }
-                Err(e) => {
-                    self.status = None;
-                    self.error = Some(e);
-                }
-            }
-        }
-        let mut rules = false;
-        panel().show(ui,|ui|{
-            ui.horizontal(|ui|{
-                ui.label(text("Application firewall").strong().size(16.));
-                if ui.button("View existing rules").clicked(){rules=true;}
-            });
-            ui.label(muted(&self.path));
-            let (label,color)=match self.status{
-                Some(model::ManagedBlock::Blocked)=>("fluorite block present",AMBER),
-                Some(model::ManagedBlock::Partial)=>("Partial fluorite block",AMBER),
-                Some(model::ManagedBlock::None)=>("No fluorite block",MUTED),
-                None if self.busy=>("Checking...",MUTED),
-                None=>("Block status unknown",MUTED),
-            };
-            ui.label(RichText::new(label).color(color).strong());
-            ui.label(muted("Other Windows Firewall rules still apply, including existing blocks. View existing rules to review or edit them."));
-            if self.demo{ui.label(muted("Demo only."));}
-            ui.horizontal(|ui|{
-                if matches!(self.status,Some(model::ManagedBlock::None|model::ManagedBlock::Partial)){
-                    if self.confirm {
-                        ui.label(RichText::new("Block this executable on all networks, both directions?").color(AMBER));
-                        if ui.add_enabled(!self.busy,egui::Button::new("Confirm block")).clicked(){self.submit(model::AppBlockOperation::Block);}
-                        if ui.button("Cancel").clicked(){self.confirm=false;}
-                    }else if ui.add_enabled(!self.busy&&!self.demo,egui::Button::new("Block app")).clicked(){self.confirm=true;}
-                }
-                if matches!(self.status,Some(model::ManagedBlock::Blocked|model::ManagedBlock::Partial))
-                    &&ui.add_enabled(!self.busy&&!self.demo,egui::Button::new("Remove fluorite block")).clicked(){
-                    self.submit(model::AppBlockOperation::Remove);
-                }
-                if ui.add_enabled(!self.busy&&!self.demo,egui::Button::new("Refresh status")).clicked(){self.submit(model::AppBlockOperation::Status);}
-            });
-            if let Some(e)=&self.error{ui.label(RichText::new(format!("{e}. Refresh status to verify actual policy.")).color(AMBER));}
-        });
-        rules
     }
 }
