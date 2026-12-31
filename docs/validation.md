@@ -189,3 +189,23 @@ Destination attribution preserves the remote endpoint from the already validated
 Platform references: [Named pipe security and access rights](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights), [CreateNamedPipeW](https://learn.microsoft.com/en-us/windows/win32/api/namedpipeapi/nf-namedpipeapi-createnamedpipew), [ImpersonateNamedPipeClient](https://learn.microsoft.com/en-us/windows/win32/api/namedpipeapi/nf-namedpipeapi-impersonatenamedpipeclient), [CancelIoEx](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-cancelioex).
 
 61 workspace tests and Clippy passed before the final expanded separate-process synthetic fixture; the release diagnostic also passed. No service, firewall change, permanent capture or external connection was made.
+
+### Live endpoint regression (release, elevated finite diagnostics)
+
+The authorized controlled fixture passed all eight exact remote IP/port/transport comparisons (client and server for TCP/UDP over IPv4/IPv6), including independent totals for two same-basename executables. The paced loopback test exchanged 4,026,531,840 bytes (3.75 GiB) each direction in 60.08 seconds, 536.2 Mbit/s each direction. All three runs conserved every observed byte and event between endpoint summaries, per-app history and decoded totals, with no overflow, unknown app, lost/late event, metadata error or capacity failure.
+
+| Metric | Controlled fixture | Sustained loopback | Ordinary traffic |
+|---|---:|---:|---:|
+| Elapsed | 15.936 s | 62.827 s | 120.730 s |
+| Decoded and stored events | 1,466 | 41,930 | 52,361 |
+| App/peer minute rows | 48 | 177 | 223 |
+| Distinct remote peers | 43 | 100 | 98 |
+| Observed / confirmed complete seconds | 17 / 15 | 64 / 62 | 122 / 119 |
+| Health checkpoints | 4 | 13 | 24 |
+| Collector + writer final working set | 20.55 MiB | 20.46 MiB | 19.78 MiB |
+| Peak working set | 26.84 MiB | 26.68 MiB | 26.04 MiB |
+| Private bytes (final) | 4.20 MiB | 4.39 MiB | 4.23 MiB |
+| Average CPU (fraction of 16-logical-processor host) | 0.110% | 0.039% | 0.021% |
+| Queries during capture / worst latency | 3 / 0.2 ms | 12 / 0.4 ms | 23 / 0.5 ms |
+
+The added recent endpoint model remains lightweight in these limited workloads: the previous ordinary run without it ended at 19.61 MiB and peaked at 25.39 MiB, but the workloads differ, so this is not an isolated attributable memory delta. No retained endpoint overflow occurred in these live workloads; explicit overflow conservation was separately tested using synthetic high-cardinality fixtures. Scratch directories were removed and the collector exited. No installed service, UI/tray measurements or persistent endpoint history are claimed; the authenticated transport and continuous collector were tested separately. Next integrate continuous publication with authenticated queries and qualify the service boundary before a permanent installation.
