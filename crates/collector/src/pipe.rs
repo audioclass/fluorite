@@ -485,7 +485,7 @@ pub(crate) fn firewall_serve(
                 return Err(io::Error::other("Firewall broker stopping"));
             }
             // Operation errors are scoped and bounded. No client command or
-            // caller-supplied rule identifiers are accepted.
+            // arbitrary query or method is accepted. Exact reviewed local rule IDs are validated by the provider.
             let reply = match dispatch(kind, &body) {
                 Ok(b) => protocol::frame(0, &b, protocol::RESPONSE_MAX)?,
                 Err(e) => {

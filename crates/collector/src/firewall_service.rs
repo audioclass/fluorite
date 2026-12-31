@@ -83,6 +83,18 @@ fn run(h: SERVICE_STATUS_HANDLE, c: &Config) -> io::Result<()> {
         &STOP,
         || report(h, SERVICE_RUNNING, 0),
         |kind, body| {
+            if kind == 4 {
+                if !body.is_empty() {
+                    return Err(io::Error::other("Invalid policy probe request"));
+                }
+                return crate::firewall_policy::probe();
+            }
+            if kind == 5 {
+                return crate::firewall_policy::parse_review(body);
+            }
+            if kind == 6 || kind == 7 {
+                return crate::firewall_policy::parse_toggle(body, kind == 6);
+            }
             let (op, path) = firewall::parse(kind, body)?;
             let result = firewall::apply(&c.install, op, &path)?;
             Ok(vec![result as u8])
@@ -151,5 +163,27 @@ pub fn request(op: &str, p: &str) -> io::Result<u8> {
             return Err(io::Error::other("Invalid broker reply"));
         }
         Ok(response[0])
+    })
+}
+
+pub fn policy_test() -> io::Result<()> {
+    service::pinned_server(NAME, |pid, verify| {
+        let reply = pipe::query_named(PIPE, pid, verify, 4, &[])?;
+        crate::firewall_policy::report(&reply)
+    })
+}
+
+pub fn rule_test(kind: u8, id: &str, token: Option<&str>) -> io::Result<()> {
+    let body = if let Some(t) = token {
+        format!("{id}\n{t}")
+    } else {
+        id.to_owned()
+    };
+    service::pinned_server(NAME, |pid, verify| {
+        let reply = pipe::query_named(PIPE, pid, verify, kind, body.as_bytes())?;
+        let text =
+            String::from_utf8(reply).map_err(|_| io::Error::other("Invalid rule review reply"))?;
+        print!("{text}");
+        Ok(())
     })
 }

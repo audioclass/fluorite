@@ -9,6 +9,8 @@ mod etw;
 #[cfg(windows)]
 mod firewall;
 #[cfg(windows)]
+mod firewall_policy;
+#[cfg(windows)]
 mod firewall_service;
 #[cfg(windows)]
 mod identity;
@@ -216,6 +218,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .into());
         }
         return Ok(firewall_service::dispatch(&args[2], &args[3])?);
+    }
+    if command == Some("firewall-rule-test") {
+        if args.len() == 4 && args[2] == "review" {
+            return Ok(firewall_service::rule_test(5, &args[3], None)?);
+        }
+        if args.len() == 5 && matches!(args[2].as_str(), "enable" | "disable") {
+            return Ok(firewall_service::rule_test(
+                if args[2] == "enable" { 6 } else { 7 },
+                &args[3],
+                Some(&args[4]),
+            )?);
+        }
+        return Err(io::Error::other(
+            "Expected firewall-rule-test review ID or enable|disable ID VERSION",
+        )
+        .into());
+    }
+    if command == Some("firewall-policy-test") {
+        if args.len() != 2 {
+            return Err(io::Error::other("Unexpected policy test arguments").into());
+        }
+        return Ok(firewall_service::policy_test()?);
+    }
+    if command == Some("firewall-policy-probe") {
+        if args.len() != 2 {
+            return Err(io::Error::other("Unexpected policy probe arguments").into());
+        }
+        return Ok(firewall_policy::report(&firewall_policy::probe()?)?);
     }
     if command == Some("firewall-request") {
         if args.len() != 4 {
