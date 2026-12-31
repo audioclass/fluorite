@@ -227,6 +227,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("Managed firewall state: {state} (0 unmanaged, 1 block pair present, 2 partial)");
         return Ok(());
     }
+    if command == Some("service-path-test") {
+        if args.len() != 4 {
+            return Err(io::Error::other("Expected service-path-test path expected-bytes").into());
+        }
+        return Ok(service::path_test(&args[2], args[3].parse()?)?);
+    }
     if command == Some("service-read-test") {
         if args.len() != 2 {
             return Err(io::Error::other("Invalid service read arguments").into());

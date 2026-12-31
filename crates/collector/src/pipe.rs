@@ -729,9 +729,25 @@ fn verify_live_peers(pid: u32) -> io::Result<i64> {
     verify_peer_queries(|kind, body| live_query(pid, kind, body))
 }
 pub(crate) fn verify_peer_queries(
-    mut query: impl FnMut(u8, &[u8]) -> io::Result<Vec<u8>>,
+    query: impl FnMut(u8, &[u8]) -> io::Result<Vec<u8>>,
 ) -> io::Result<i64> {
-    let b = query(3, &[0])?;
+    verify_peer_queries_for(query, None).map(|(end, _)| end)
+}
+pub(crate) fn verify_peer_queries_for(
+    mut query: impl FnMut(u8, &[u8]) -> io::Result<Vec<u8>>,
+    app: Option<&str>,
+) -> io::Result<(i64, [u64; 3])> {
+    let selector = match app {
+        None => vec![0],
+        Some(p) => {
+            fluorite_history::AppId::verified(p)
+                .map_err(|_| io::Error::other("Invalid app path"))?;
+            let mut b = vec![2];
+            b.extend_from_slice(p.as_bytes());
+            b
+        }
+    };
+    let b = query(3, &selector)?;
     if b.len() < 84 {
         return Err(io::Error::other("Short peer reply"));
     }
@@ -759,7 +775,7 @@ pub(crate) fn verify_peer_queries(
     for n in [start, end, 1] {
         req.extend(n.to_le_bytes());
     }
-    req.push(0);
+    req.extend_from_slice(&selector);
     let g = query(2, &req)?;
     let points = (end - start) as usize;
     if g.len() != 20 + 64 * points
@@ -794,7 +810,7 @@ pub(crate) fn verify_peer_queries(
             "Concurrent published peer/graph totals disagree",
         ));
     }
-    Ok(end)
+    Ok((end, totals))
 }
 pub fn live_client(pid: u32, seconds: u64) -> io::Result<()> {
     if pid == 0 || !(15..=110).contains(&seconds) {

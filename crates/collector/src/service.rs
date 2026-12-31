@@ -447,6 +447,24 @@ pub fn read_test() -> io::Result<()> {
         Ok(())
     })
 }
+pub fn path_test(path: &str, expected: u64) -> io::Result<()> {
+    let path = crate::identity::normalize_dos(path)
+        .ok_or_else(|| io::Error::other("Invalid diagnostic app path"))?;
+    pinned_server(SERVICE_NAME, |pid, verify| {
+        let (_, totals) = crate::pipe::verify_peer_queries_for(
+            |kind, body| crate::pipe::service_query(pid, verify, kind, body),
+            Some(&path),
+        )?;
+        println!(
+            "Verified app peer/history TX/RX {}/{}; expected each way {expected}; events {}",
+            totals[0], totals[1], totals[2]
+        );
+        if totals[0] != expected || totals[1] != expected || totals[2] == 0 {
+            return Err(io::Error::other("App fixture totals differ"));
+        }
+        Ok(())
+    })
+}
 #[cfg(test)]
 mod tests {
     use super::*;
