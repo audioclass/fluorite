@@ -1,0 +1,408 @@
+//! Disposable Windows11-Lab only. One scoped persistent WFP block fixture;
+//! no policy-default changes, no arbitrary application/port inputs.
+#[cfg(windows)]
+mod win {
+    use std::{io, ptr, slice};
+    use windows_sys::{
+        Win32::{
+            Foundation::{FWP_E_FILTER_NOT_FOUND, FWP_E_SUBLAYER_NOT_FOUND, HANDLE},
+            NetworkManagement::WindowsFilteringPlatform::*,
+        },
+        core::GUID,
+    };
+    const SUB: GUID = GUID::from_u128(0x33fc736a_7d8e_442c_8888_c384d1e858f3);
+    const FILTER: GUID = GUID::from_u128(0x0b1ae1a1_4499_49e5_aec1_67b1201f4360);
+    const PATH: &str = r"C:\ProgramData\fluorite-lab-fixtures\fw-A\traffic.exe";
+    const NAME: &str = "fluorite isolated persistent WFP qualification";
+    const PORT: u16 = 53231;
+    const IP: u32 = 0x7f000001;
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+    fn check(n: u32) -> io::Result<()> {
+        if n == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!("WFP error 0x{n:08x}")))
+        }
+    }
+    fn same(a: &GUID, b: &GUID) -> bool {
+        a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+    }
+    struct Engine(HANDLE);
+    impl Drop for Engine {
+        fn drop(&mut self) {
+            unsafe {
+                FwpmEngineClose0(self.0);
+            }
+        }
+    }
+    struct Mem<T>(*mut T);
+    impl<T> Drop for Mem<T> {
+        fn drop(&mut self) {
+            unsafe { FwpmFreeMemory0((&mut self.0 as *mut *mut T).cast()) }
+        }
+    }
+    fn engine() -> io::Result<Engine> {
+        let mut h = ptr::null_mut();
+        let s = FWPM_SESSION0 {
+            txnWaitTimeoutInMSec: 1000,
+            ..Default::default()
+        };
+        check(unsafe { FwpmEngineOpen0(ptr::null(), 10, ptr::null(), &s, &mut h) })?;
+        Ok(Engine(h))
+    }
+    fn app() -> io::Result<Mem<FWP_BYTE_BLOB>> {
+        let mut p = ptr::null_mut();
+        check(unsafe { FwpmGetAppIdFromFileName0(wide(PATH).as_ptr(), &mut p) })?;
+        if p.is_null() {
+            return Err(io::Error::other("Missing app ID"));
+        }
+        Ok(Mem(p))
+    }
+    fn sub(e: &Engine) -> io::Result<Option<Mem<FWPM_SUBLAYER0>>> {
+        let mut p = ptr::null_mut();
+        let r = unsafe { FwpmSubLayerGetByKey0(e.0, &SUB, &mut p) };
+        if r == FWP_E_SUBLAYER_NOT_FOUND as u32 {
+            return Ok(None);
+        }
+        check(r)?;
+        if p.is_null() {
+            return Err(io::Error::other("Missing sublayer"));
+        }
+        Ok(Some(Mem(p)))
+    }
+    fn filter(e: &Engine) -> io::Result<Option<Mem<FWPM_FILTER0>>> {
+        let mut p = ptr::null_mut();
+        let r = unsafe { FwpmFilterGetByKey0(e.0, &FILTER, &mut p) };
+        if r == FWP_E_FILTER_NOT_FOUND as u32 {
+            return Ok(None);
+        }
+        check(r)?;
+        if p.is_null() {
+            return Err(io::Error::other("Missing filter"));
+        }
+        Ok(Some(Mem(p)))
+    }
+    fn label(p: *mut u16) -> bool {
+        if p.is_null() {
+            return false;
+        }
+        let w = wide(NAME);
+        for (i, v) in w.iter().enumerate() {
+            if unsafe { *p.add(i) } != *v {
+                return false;
+            }
+        }
+        true
+    }
+    fn verify(e: &Engine, a: &Mem<FWP_BYTE_BLOB>) -> io::Result<bool> {
+        match (sub(e)?, filter(e)?) {
+            (None, None) => Ok(false),
+            (Some(s), Some(f)) => {
+                let (s, f) = unsafe { (&*s.0, &*f.0) };
+                println!(
+                    "Sublayer key={} label={} flags={} weight={} provider_null={}; filter key={} sub={} layer={} label={} flags={} action={} condition_count={} provider_null={}",
+                    same(&s.subLayerKey, &SUB),
+                    label(s.displayData.name),
+                    s.flags,
+                    s.weight,
+                    s.providerKey.is_null(),
+                    same(&f.filterKey, &FILTER),
+                    same(&f.subLayerKey, &SUB),
+                    same(&f.layerKey, &FWPM_LAYER_ALE_AUTH_CONNECT_V4),
+                    label(f.displayData.name),
+                    f.flags,
+                    f.action.r#type,
+                    f.numFilterConditions,
+                    f.providerKey.is_null()
+                );
+                if !same(&s.subLayerKey, &SUB)
+                    || !label(s.displayData.name)
+                    || s.flags != FWPM_SUBLAYER_FLAG_PERSISTENT
+                    || !matches!(s.weight, 0x2000 | 0x2001)
+                    || !s.providerKey.is_null()
+                    || !same(&f.filterKey, &FILTER)
+                    || !same(&f.subLayerKey, &SUB)
+                    || !same(&f.layerKey, &FWPM_LAYER_ALE_AUTH_CONNECT_V4)
+                    || !label(f.displayData.name)
+                    || !matches!(f.flags, 1 | 65)
+                    || f.action.r#type != FWP_ACTION_BLOCK
+                    || f.numFilterConditions != 4
+                    || f.filterCondition.is_null()
+                    || !f.providerKey.is_null()
+                {
+                    return Err(io::Error::other(
+                        "WFP identity/scope mismatch; no modification",
+                    ));
+                }
+                let mut seen = [false; 4];
+                let expected = unsafe { &*a.0 };
+                for c in unsafe { slice::from_raw_parts(f.filterCondition, 4) } {
+                    if c.matchType != FWP_MATCH_EQUAL {
+                        return Err(io::Error::other("Unexpected match type"));
+                    }
+                    let v = &c.conditionValue;
+                    let index = if same(&c.fieldKey, &FWPM_CONDITION_ALE_APP_ID)
+                        && v.r#type == FWP_BYTE_BLOB_TYPE
+                    {
+                        let blob = unsafe { v.Anonymous.byteBlob.as_ref() }
+                            .ok_or_else(|| io::Error::other("Missing blob"))?;
+                        if blob.size != expected.size
+                            || blob.data.is_null()
+                            || expected.data.is_null()
+                            || unsafe { slice::from_raw_parts(blob.data, blob.size as usize) }
+                                != unsafe {
+                                    slice::from_raw_parts(expected.data, expected.size as usize)
+                                }
+                        {
+                            return Err(io::Error::other("Unexpected app ID"));
+                        }
+                        0
+                    } else if same(&c.fieldKey, &FWPM_CONDITION_IP_REMOTE_PORT)
+                        && v.r#type == FWP_UINT16
+                        && unsafe { v.Anonymous.uint16 } == PORT
+                    {
+                        1
+                    } else if same(&c.fieldKey, &FWPM_CONDITION_IP_PROTOCOL)
+                        && v.r#type == FWP_UINT8
+                        && unsafe { v.Anonymous.uint8 } == 6
+                    {
+                        2
+                    } else if same(&c.fieldKey, &FWPM_CONDITION_IP_REMOTE_ADDRESS)
+                        && v.r#type == FWP_UINT32
+                        && unsafe { v.Anonymous.uint32 } == IP
+                    {
+                        3
+                    } else {
+                        return Err(io::Error::other("Unexpected filter condition"));
+                    };
+                    if seen[index] {
+                        return Err(io::Error::other("Duplicate condition"));
+                    }
+                    seen[index] = true;
+                }
+                Ok(seen.iter().all(|x| *x))
+            }
+            _ => Err(io::Error::other(
+                "Partial WFP fixture; refusing modification",
+            )),
+        }
+    }
+    fn condition(
+        field_key: GUID,
+        ty: i32,
+        value: FWP_CONDITION_VALUE0_0,
+    ) -> FWPM_FILTER_CONDITION0 {
+        FWPM_FILTER_CONDITION0 {
+            fieldKey: field_key,
+            matchType: FWP_MATCH_EQUAL,
+            conditionValue: FWP_CONDITION_VALUE0 {
+                r#type: ty,
+                Anonymous: value,
+            },
+        }
+    }
+    fn add(e: &Engine, a: &Mem<FWP_BYTE_BLOB>) -> io::Result<()> {
+        let mut name = wide(NAME);
+        let display = FWPM_DISPLAY_DATA0 {
+            name: name.as_mut_ptr(),
+            description: ptr::null_mut(),
+        };
+        let sub = FWPM_SUBLAYER0 {
+            subLayerKey: SUB,
+            displayData: display,
+            flags: FWPM_SUBLAYER_FLAG_PERSISTENT,
+            weight: 0x2000,
+            ..Default::default()
+        };
+        check(unsafe { FwpmSubLayerAdd0(e.0, &sub, ptr::null_mut()) })?;
+        let mut conditions = [
+            condition(
+                FWPM_CONDITION_ALE_APP_ID,
+                FWP_BYTE_BLOB_TYPE,
+                FWP_CONDITION_VALUE0_0 { byteBlob: a.0 },
+            ),
+            condition(
+                FWPM_CONDITION_IP_REMOTE_PORT,
+                FWP_UINT16,
+                FWP_CONDITION_VALUE0_0 { uint16: PORT },
+            ),
+            condition(
+                FWPM_CONDITION_IP_PROTOCOL,
+                FWP_UINT8,
+                FWP_CONDITION_VALUE0_0 { uint8: 6 },
+            ),
+            condition(
+                FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                FWP_UINT32,
+                FWP_CONDITION_VALUE0_0 { uint32: IP },
+            ),
+        ];
+        let f = FWPM_FILTER0 {
+            filterKey: FILTER,
+            displayData: display,
+            flags: FWPM_FILTER_FLAG_PERSISTENT,
+            layerKey: FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+            subLayerKey: SUB,
+            weight: FWP_VALUE0 {
+                r#type: FWP_UINT8,
+                Anonymous: FWP_VALUE0_0 { uint8: 1 },
+            },
+            numFilterConditions: 4,
+            filterCondition: conditions.as_mut_ptr(),
+            action: FWPM_ACTION0 {
+                r#type: FWP_ACTION_BLOCK,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        check(unsafe { FwpmFilterAdd0(e.0, &f, ptr::null_mut(), ptr::null_mut()) })
+    }
+
+    fn events(e: &Engine, a: &Mem<FWP_BYTE_BLOB>) -> io::Result<()> {
+        if !verify(e, a)? {
+            return Err(io::Error::other("No verified fixture"));
+        }
+        let f = filter(e)?.ok_or_else(|| io::Error::other("Missing filter"))?;
+        let id = unsafe { (*f.0).filterId };
+        let mut option = ptr::null_mut();
+        check(unsafe { FwpmEngineGetOption0(e.0, FWPM_ENGINE_COLLECT_NET_EVENTS, &mut option) })?;
+        if option.is_null() {
+            return Err(io::Error::other("Missing collection option"));
+        }
+        let option = Mem(option);
+        let v = unsafe { &*option.0 };
+        let enabled = if v.r#type == FWP_UINT32 {
+            (unsafe { v.Anonymous.uint32 }) != 0
+        } else if v.r#type == FWP_UINT8 {
+            (unsafe { v.Anonymous.uint8 }) != 0
+        } else {
+            return Err(io::Error::other("Unexpected event option type"));
+        };
+        println!("Existing WFP event collection enabled={enabled} (not modified)");
+        if !enabled {
+            return Ok(());
+        }
+        let mut end = windows_sys::Win32::Foundation::FILETIME::default();
+        unsafe { windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime(&mut end) };
+        let ticks = ((end.dwHighDateTime as u64) << 32) | end.dwLowDateTime as u64;
+        let start = ticks.saturating_sub(60 * 10_000_000);
+        let mut conditions = [
+            condition(
+                FWPM_CONDITION_ALE_APP_ID,
+                FWP_BYTE_BLOB_TYPE,
+                FWP_CONDITION_VALUE0_0 { byteBlob: a.0 },
+            ),
+            condition(
+                FWPM_CONDITION_IP_REMOTE_PORT,
+                FWP_UINT16,
+                FWP_CONDITION_VALUE0_0 { uint16: PORT },
+            ),
+        ];
+        let template = FWPM_NET_EVENT_ENUM_TEMPLATE0 {
+            startTime: windows_sys::Win32::Foundation::FILETIME {
+                dwLowDateTime: start as u32,
+                dwHighDateTime: (start >> 32) as u32,
+            },
+            endTime: end,
+            numFilterConditions: 2,
+            filterCondition: conditions.as_mut_ptr(),
+        };
+        let mut handle = ptr::null_mut();
+        check(unsafe { FwpmNetEventCreateEnumHandle0(e.0, &template, &mut handle) })?;
+        let result = (|| {
+            let mut events = ptr::null_mut();
+            let mut count = 0;
+            check(unsafe { FwpmNetEventEnum0(e.0, handle, 128, &mut events, &mut count) })?;
+            let events = Mem(events);
+            if count > 128 || (count > 0 && events.0.is_null()) {
+                return Err(io::Error::other("Invalid event results"));
+            }
+            let mut matches = 0;
+            if count > 0 {
+                for p in unsafe { slice::from_raw_parts(events.0, count as usize) } {
+                    let row =
+                        unsafe { p.as_ref() }.ok_or_else(|| io::Error::other("Missing event"))?;
+                    if row.r#type != FWPM_NET_EVENT_TYPE_CLASSIFY_DROP {
+                        continue;
+                    }
+                    let drop = unsafe { row.Anonymous.classifyDrop.as_ref() }
+                        .ok_or_else(|| io::Error::other("Missing drop metadata"))?;
+                    let blob = &row.header.appId;
+                    let expected = unsafe { &*a.0 };
+                    if drop.filterId == id
+                        && row.header.flags & FWPM_NET_EVENT_FLAG_APP_ID_SET != 0
+                        && row.header.remotePort == PORT
+                        && !blob.data.is_null()
+                        && !expected.data.is_null()
+                        && blob.size == expected.size
+                        && unsafe { slice::from_raw_parts(blob.data, blob.size as usize) }
+                            == unsafe {
+                                slice::from_raw_parts(expected.data, expected.size as usize)
+                            }
+                    {
+                        matches += 1;
+                    }
+                }
+            }
+            println!("Exact owned-filter/app/port block events in past minute={matches}");
+            Ok(())
+        })();
+        let _ = unsafe { FwpmNetEventDestroyEnumHandle0(e.0, handle) };
+        result
+    }
+
+    pub fn run() -> io::Result<()> {
+        if !std::env::var("COMPUTERNAME")
+            .unwrap_or_default()
+            .eq_ignore_ascii_case("windows11-lab")
+        {
+            return Err(io::Error::other("Disposable lab only"));
+        }
+        let args = std::env::args().collect::<Vec<_>>();
+        if args.len() != 2 {
+            return Err(io::Error::other("Expected status|install|remove"));
+        }
+        let e = engine()?;
+        let a = app()?;
+        if args[1] == "events" {
+            return events(&e, &a);
+        }
+        if args[1] == "status" {
+            println!("Fixture present={}", verify(&e, &a)?);
+            return Ok(());
+        }
+        if !matches!(args[1].as_str(), "install" | "remove") {
+            return Err(io::Error::other("Invalid operation"));
+        }
+        check(unsafe { FwpmTransactionBegin0(e.0, 0) })?;
+        let result = (|| {
+            let exists = verify(&e, &a)?;
+            if args[1] == "install" && !exists {
+                add(&e, &a)?;
+            }
+            if args[1] == "remove" && exists {
+                check(unsafe { FwpmFilterDeleteByKey0(e.0, &FILTER) })?;
+                check(unsafe { FwpmSubLayerDeleteByKey0(e.0, &SUB) })?;
+            }
+            check(unsafe { FwpmTransactionCommit0(e.0) })
+        })();
+        if result.is_err() {
+            unsafe { FwpmTransactionAbort0(e.0) };
+            result?;
+        }
+        let present = verify(&e, &a)?;
+        if present != (args[1] == "install") {
+            return Err(io::Error::other("WFP readback mismatch"));
+        }
+        println!("Fixture present={present}");
+        Ok(())
+    }
+}
+#[cfg(windows)]
+fn main() -> std::io::Result<()> {
+    win::run()
+}
+#[cfg(not(windows))]
+fn main() {}
