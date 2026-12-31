@@ -53,6 +53,7 @@ enum Request {
         gap: Gap,
         reply: Reply<bool>,
     },
+    LastSecond(Reply<i64>),
     Faults {
         limit: usize,
         reply: Reply<Vec<Fault>>,
@@ -189,6 +190,9 @@ fn serve(mut db: Timeline, epoch: [u8; 16], rx: Receiver<Request>, reads: Receiv
                 let result = db.record_gap(epoch, gap).map_err(|e| e.to_string());
                 failed |= result.is_err();
                 let _ = reply.send(result);
+            }
+            Request::LastSecond(reply) => {
+                let _ = reply.send(db.last_second().map_err(|e| e.to_string()));
             }
             Request::Faults { limit, reply } => {
                 let _ = reply.send(db.faults(limit).map_err(|e| e.to_string()));
@@ -341,6 +345,15 @@ impl Worker {
             .as_ref()
             .ok_or_else(|| io::Error::other("Timeline worker closed"))?
             .send(Request::Gap { gap, reply })
+            .map_err(|_| io::Error::other("Timeline worker disconnected"))?;
+        Ok(rx.recv()?.map_err(io::Error::other)?)
+    }
+    pub fn last_second(&self) -> Result<i64> {
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Timeline worker closed"))?
+            .send(Request::LastSecond(reply))
             .map_err(|_| io::Error::other("Timeline worker disconnected"))?;
         Ok(rx.recv()?.map_err(io::Error::other)?)
     }

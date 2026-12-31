@@ -272,7 +272,7 @@ fn server(
         .reader()
         .map_err(|_| io::Error::other("Reader unavailable"))?;
     serve_connected(h, allowed, deadline, |req| {
-        protocol::dispatch(&reader, recent, req)
+        protocol::dispatch(&reader, recent, recent.map(|r| r.range().1), false, req)
     })
 }
 fn serve_connected(
@@ -338,8 +338,15 @@ pub struct LiveStats {
     pub rejected: u64,
     pub timed_out: u64,
 }
+#[derive(Default)]
+struct Published {
+    snapshot: Option<Arc<Recent>>,
+    last_end: Option<i64>,
+    unavailable: bool,
+    generation: u64,
+}
 pub struct LivePipe {
-    shared: Arc<Mutex<Option<Arc<Recent>>>>,
+    shared: Arc<Mutex<Published>>,
     stop: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<io::Result<LiveStats>>>,
 }
@@ -386,7 +393,7 @@ fn accept_live(h: HANDLE, stop: &AtomicBool) -> io::Result<bool> {
 impl LivePipe {
     pub fn start(name: String, reader: Reader) -> io::Result<Self> {
         let allowed = own_sid()?;
-        let shared = Arc::new(Mutex::new(None::<Arc<Recent>>));
+        let shared = Arc::new(Mutex::new(Published::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let snapshots = Arc::clone(&shared);
         let stopping = Arc::clone(&stop);
@@ -421,14 +428,36 @@ impl LivePipe {
                         break;
                     }
                     let result = serve_connected(&h, &allowed, Instant::now() + DEADLINE, |req| {
-                        let snapshot = snapshots
-                            .lock()
-                            .map_err(|_| io::Error::other("Publisher unavailable"))?
-                            .clone();
+                        let (snapshot, last_end, unavailable, generation) = {
+                            let published = snapshots
+                                .lock()
+                                .map_err(|_| io::Error::other("Publisher unavailable"))?;
+                            (
+                                published.snapshot.clone(),
+                                published.last_end,
+                                published.unavailable,
+                                published.generation,
+                            )
+                        };
                         if stopping.load(Ordering::Acquire) {
                             return Err(io::Error::other("Publisher stopping"));
                         }
-                        protocol::dispatch(&reader, snapshot.as_deref(), req)
+                        let reply = protocol::dispatch(
+                            &reader,
+                            snapshot.as_deref(),
+                            last_end,
+                            unavailable,
+                            req,
+                        )?;
+                        if snapshots
+                            .lock()
+                            .map_err(|_| io::Error::other("Publisher unavailable"))?
+                            .generation
+                            != generation
+                        {
+                            return protocol::frame(1, &[], protocol::RESPONSE_MAX);
+                        }
+                        Ok(reply)
                     });
                     match result {
                         Ok(()) => stats.completed += 1,
@@ -463,15 +492,41 @@ impl LivePipe {
             }
         }
     }
+    pub fn invalidate(&self) -> io::Result<()> {
+        let mut p = self
+            .shared
+            .lock()
+            .map_err(|_| io::Error::other("Publisher unavailable"))?;
+        p.snapshot = None;
+        p.unavailable = true;
+        p.generation = p
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Publisher generation overflow"))?;
+        Ok(())
+    }
     pub fn publish(&self, recent: &Recent) -> io::Result<()> {
         if self.join.as_ref().is_none_or(|j| j.is_finished()) {
             return Err(io::Error::other("Local read interface stopped"));
         }
+        let (start, end) = recent.range();
+        if end <= start {
+            return Err(io::Error::other("Empty live snapshot"));
+        }
         let copy = Arc::new(recent.clone());
-        *self
+        let mut published = self
             .shared
             .lock()
-            .map_err(|_| io::Error::other("Publisher unavailable"))? = Some(copy);
+            .map_err(|_| io::Error::other("Publisher unavailable"))?;
+        if published
+            .last_end
+            .is_some_and(|prev| end < prev || (published.unavailable && end == prev))
+        {
+            return Err(io::Error::other("Live snapshot moved backwards"));
+        }
+        published.last_end = Some(end);
+        published.unavailable = false;
+        published.snapshot = Some(copy);
         Ok(())
     }
     pub fn finish(mut self) -> io::Result<LiveStats> {
@@ -506,6 +561,14 @@ fn connect_live(pid: u32) -> io::Result<Handle> {
             Err(e) => return Err(e),
         }
     }
+}
+/// Used only by the finite lifecycle diagnostic; hold an incomplete request
+/// while the owner stops, without sending commands or changing configuration.
+pub fn lifecycle_stall() -> io::Result<()> {
+    let h = connect_live(std::process::id())?;
+    write(h.0, b"F", Instant::now() + Duration::from_secs(1))?;
+    std::thread::sleep(Duration::from_millis(4750));
+    Ok(())
 }
 fn live_query(pid: u32, kind: u8, body: &[u8]) -> io::Result<Vec<u8>> {
     let h = connect_live(pid)?;
@@ -1128,6 +1191,10 @@ mod tests {
                 .unwrap()
             };
             assert_eq!(query(4, &[]).0, 1);
+            assert_eq!(
+                query(5, &[]).1,
+                [vec![0], (-1i64).to_le_bytes().to_vec()].concat()
+            );
             let stalled = connect();
             write(stalled.0, b"F", Instant::now() + DEADLINE).unwrap();
             let now = Instant::now();
@@ -1160,6 +1227,43 @@ mod tests {
             assert_eq!(code, 0);
             assert_eq!(window, [9i64.to_le_bytes(), 10i64.to_le_bytes()].concat());
             assert_eq!(query(3, &[0]).1.len(), 84);
+            assert_eq!(
+                query(5, &[]).1,
+                [vec![1], 10i64.to_le_bytes().to_vec()].concat()
+            );
+            pipe.invalidate().unwrap();
+            assert_eq!(query(4, &[]).0, 1);
+            assert_eq!(
+                query(5, &[]).1,
+                [vec![2], 10i64.to_le_bytes().to_vec()].concat()
+            );
+            assert!(pipe.publish(&recent).is_err());
+            let next = TimelineBatch::new(
+                [9; 16],
+                2,
+                [7; 16],
+                11,
+                vec![Second {
+                    at: 10,
+                    complete: true,
+                    apps: vec![],
+                }],
+            )
+            .unwrap();
+            worker
+                .try_write(next)
+                .ok()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .outcome
+                .unwrap();
+            recent.advance(10);
+            pipe.publish(&recent).unwrap();
+            assert_eq!(
+                query(5, &[]).1,
+                [vec![1], 11i64.to_le_bytes().to_vec()].concat()
+            );
             assert_eq!(query(1, &[]).1.len(), 160);
             // The pipe name has remained owned across every reconnection.
             assert!(create(&name, &own_sid().unwrap()).is_err());

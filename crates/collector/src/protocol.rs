@@ -13,6 +13,7 @@ pub const HEADER: usize = 9;
 pub enum Request {
     Status,
     LiveWindow,
+    LiveState,
     Peers {
         app: Option<AppId>,
     },
@@ -63,6 +64,7 @@ pub fn parse(kind: u8, body: &[u8]) -> io::Result<Request> {
     match (kind, body) {
         (1, []) => Ok(Request::Status),
         (4, []) => Ok(Request::LiveWindow),
+        (5, []) => Ok(Request::LiveState),
         (3, [selector_kind, bytes @ ..]) if body.len() <= REQUEST_MAX => Ok(Request::Peers {
             app: selector(*selector_kind, bytes)?,
         }),
@@ -225,10 +227,24 @@ fn peer_body(
 pub fn dispatch(
     worker: &Reader,
     recent: Option<&crate::destination::Recent>,
+    last_end: Option<i64>,
+    unavailable: bool,
     req: Request,
 ) -> io::Result<Vec<u8>> {
     let result: fluorite_history::Result<Vec<u8>> = match req {
         Request::Status => worker.read_status().map(status_body),
+        Request::LiveState => {
+            let state = if recent.is_some() {
+                1
+            } else if unavailable || last_end.is_some() {
+                2
+            } else {
+                0
+            };
+            let mut body = vec![state];
+            body.extend(last_end.unwrap_or(-1).to_le_bytes());
+            Ok(body)
+        }
         Request::LiveWindow => recent
             .map(|r| {
                 let (start, end) = r.range();

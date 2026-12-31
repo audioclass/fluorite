@@ -336,6 +336,12 @@ impl Timeline {
             previous_unclean,
         })
     }
+    /// Last committed observation, not the retention floor or wall clock.
+    pub fn last_second(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT last_second FROM timeline_state", [], |r| r.get(0))?)
+    }
     pub fn checkpoint(&self) -> Result<bool> {
         let busy: i64 = self
             .conn

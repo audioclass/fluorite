@@ -9,6 +9,8 @@ mod etw;
 #[cfg(windows)]
 mod identity;
 #[cfg(windows)]
+mod lifecycle;
+#[cfg(windows)]
 mod metrics;
 mod net;
 #[cfg(windows)]
@@ -293,6 +295,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             );
             clean && plausible
+        }
+        Some("stream-lifecycle") => {
+            let clean = stream::run_lifecycle()?;
+            metrics::print(start.elapsed())?;
+            println!(
+                "Graceful stop/restart while streaming: {}",
+                if clean { "PASS" } else { "NOT QUALIFIED" }
+            );
+            clean
         }
         Some("stream-ipc-capture") => {
             let seconds: u64 = args.get(2).map(String::as_str).unwrap_or("90").parse()?;

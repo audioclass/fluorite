@@ -12,7 +12,7 @@ use fluorite_history::{
     timeline::{
         AppSecond, Policy, Second, Timeline, TimelineBatch, TimelineCommit,
         health::{Gap, Reason},
-        worker::{QueueError, Receipt, Worker},
+        worker::{QueueError, Receipt},
     },
 };
 use std::{
@@ -29,7 +29,10 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::FILETIME,
-    System::{Diagnostics::Etw::EVENT_RECORD, SystemInformation::GetSystemTimePreciseAsFileTime},
+    System::{
+        Diagnostics::Etw::EVENT_RECORD, SystemInformation::GetSystemTimePreciseAsFileTime,
+        WindowsProgramming::QueryUnbiasedInterruptTimePrecise,
+    },
 };
 const CHANNEL: usize = 32768;
 const PENDING: usize = 131072;
@@ -43,6 +46,7 @@ pub(crate) struct Clock {
     anchor: i64,
     filetime: i128,
     freq: i64,
+    unbiased: u64,
 }
 impl Clock {
     pub(crate) fn sample() -> io::Result<Self> {
@@ -52,7 +56,11 @@ impl Clock {
             dwLowDateTime: 0,
             dwHighDateTime: 0,
         };
-        unsafe { GetSystemTimePreciseAsFileTime(&mut ft) };
+        let mut unbiased = 0;
+        unsafe {
+            GetSystemTimePreciseAsFileTime(&mut ft);
+            QueryUnbiasedInterruptTimePrecise(&mut unbiased);
+        };
         let b = identity::qpc()?;
         if b < a || b - a > freq / 100 {
             return Err(io::Error::other("Unreliable wall/QPC clock sample"));
@@ -62,6 +70,7 @@ impl Clock {
             anchor: a + (b - a) / 2,
             filetime,
             freq,
+            unbiased,
         })
     }
     fn file_at(self, at: i64) -> i128 {
@@ -71,11 +80,24 @@ impl Clock {
     fn second(self, at: i64) -> i64 {
         ((self.file_at(at) - UNIX_OFFSET).div_euclid(10_000_000)) as i64
     }
-    fn stable(self) -> io::Result<bool> {
-        let fresh = Self::sample()?;
-        // Conservative stop for material wall time corrections; do not
-        // generate repeated UTC buckets or infer traffic during a jump.
-        Ok((self.file_at(fresh.anchor) - fresh.filetime).abs() <= 2_500_000)
+    // QPC includes sleep, while unbiased interrupt time excludes sleep.
+    // A healthy post-wake ETW query cannot establish coverage for the gap.
+    // An unexplained >10-second observation stall is also conservative.
+    fn continuous(self, prior: Self, fresh: Self) -> bool {
+        if self.freq <= 0
+            || fresh.freq != self.freq
+            || prior.freq != self.freq
+            || fresh.anchor < prior.anchor
+            || fresh.unbiased < prior.unbiased
+        {
+            return false;
+        }
+        let elapsed = (i128::from(fresh.anchor) - i128::from(prior.anchor)) * 10_000_000
+            / i128::from(self.freq);
+        let awake = i128::from(fresh.unbiased - prior.unbiased);
+        (self.file_at(fresh.anchor) - fresh.filetime).abs() <= 2_500_000
+            && (elapsed - awake).abs() <= 2_500_000
+            && elapsed <= 100_000_000
     }
 }
 pub(crate) enum Event {
@@ -416,8 +438,8 @@ impl Model {
             .dedup_by(|a, b| a.pid == b.pid && a.path == b.path && a.at == b.at);
     }
 }
-struct History {
-    worker: Worker,
+struct History<'a> {
+    worker: crate::lifecycle::Epoch<'a>,
     epoch: [u8; 16],
     sequence: u64,
     pending: VecDeque<Receiver<Receipt>>,
@@ -431,10 +453,10 @@ struct History {
     max_query_ms: f64,
 }
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-impl History {
-    fn new(path: PathBuf) -> Result<Self> {
-        let epoch = [0x53; 16]; // unique disposable database, one owner
-        let (worker, _) = Worker::start(path, Policy::default(), epoch, false)?;
+impl<'a> History<'a> {
+    fn new(owner: &'a mut crate::lifecycle::Owner) -> Result<Self> {
+        let worker = owner.begin(Policy::default())?;
+        let epoch = worker.id;
         Ok(Self {
             worker,
             epoch,
@@ -458,12 +480,18 @@ impl History {
             .recv_timeout(Duration::from_secs(5))?;
         match r.outcome.map_err(io::Error::other)? {
             TimelineCommit::Applied { sequence, tiers } => {
-                if sequence != r.batch.sequence()
-                    || tiers
-                        .iter()
-                        .any(|t| t.capacity_evicted_rows != 0 || t.age_evicted_rows != 0)
-                {
-                    return Err(io::Error::other("Unexpected timeline pruning or sequence").into());
+                if sequence != r.batch.sequence() {
+                    return Err(io::Error::other("Unexpected timeline sequence").into());
+                }
+                // Retention and capacity floors are normal for a resident
+                // history. Diagnostic verification still requires exact
+                // coverage over its finite capture window.
+                let age = tiers.iter().map(|t| t.age_evicted_rows).sum::<u64>();
+                let capacity = tiers.iter().map(|t| t.capacity_evicted_rows).sum::<u64>();
+                if age != 0 || capacity != 0 {
+                    println!(
+                        "Timeline retention: {age} age-evicted, {capacity} capacity-evicted rows"
+                    );
                 }
                 self.committed += r.batch.seconds().len() as u64;
                 Ok(())
@@ -579,6 +607,8 @@ impl History {
     }
 }
 struct StreamReport {
+    epoch: [u8; 16],
+    live_stats: Option<crate::pipe::LiveStats>,
     counts: Counts,
     recent: Recent,
     first: i64,
@@ -591,7 +621,11 @@ struct StreamReport {
 }
 fn aggregate(rx: Receiver<Event>, path: PathBuf, clock: Clock, live: bool) -> Result<StreamReport> {
     let mut model = Model::new(clock);
-    let mut history = History::new(path)?;
+    let mut owner = crate::lifecycle::Owner::acquire(
+        path.parent()
+            .ok_or_else(|| io::Error::other("History parent missing"))?,
+    )?;
+    let mut history = History::new(&mut owner)?;
     let interface = if live {
         Some(crate::pipe::LivePipe::start(
             crate::pipe::live_name(std::process::id()),
@@ -601,16 +635,46 @@ fn aggregate(rx: Receiver<Event>, path: PathBuf, clock: Clock, live: bool) -> Re
         None
     };
     let mut last_poll = Instant::now();
+    let mut last_clock = clock;
     let mut last_graph = Instant::now();
     let mut begun = false;
     let (end, complete_before, healthy) = loop {
-        match rx.recv_timeout(Duration::from_millis(50)) {
+        let incoming = rx.recv_timeout(Duration::from_millis(50));
+        let poll_due = last_poll.elapsed() >= Duration::from_millis(200);
+        if begun && (poll_due || matches!(&incoming, Ok(Event::Health { .. } | Event::End { .. })))
+        {
+            let fresh = Clock::sample()?;
+            if !clock.continuous(last_clock, fresh) {
+                if let Some(p) = &interface {
+                    p.invalidate()?;
+                }
+                let mut discarded = Totals::default();
+                for event in model.pending.values().flatten() {
+                    discarded.add(event.network);
+                }
+                if let Ok(Event::Net(n)) = &incoming {
+                    discarded.add(n.network);
+                }
+                let end = model
+                    .next
+                    .max(clock.second(fresh.anchor) + 1)
+                    .max(fresh.second(fresh.anchor) + 1);
+                history.fault(Reason::ClockGap, history.last_confirmed, end, discarded)?;
+                return Err(io::Error::other(
+                    "Sleep, clock correction or monitoring gap; fresh capture epoch required",
+                )
+                .into());
+            }
+            last_clock = fresh;
+        }
+        match incoming {
             Ok(Event::Begin { before, after }) => {
                 if begun {
                     return Err(io::Error::other("Repeated capture start").into());
                 }
                 begun = true;
                 model.first = clock.second(before);
+                history.worker.check_start(model.first)?;
                 model.next = model.first;
                 model.complete_from = clock.second(after) + 1;
                 history.last_confirmed = model.first;
@@ -625,6 +689,9 @@ fn aggregate(rx: Receiver<Event>, path: PathBuf, clock: Clock, live: bool) -> Re
                     } else {
                         Reason::IngressPressure
                     };
+                    if let Some(p) = &interface {
+                        p.invalidate()?;
+                    }
                     history.fault(reason, start, model.next.max(start + 1), dropped)?;
                     return Err(e.into());
                 }
@@ -642,12 +709,18 @@ fn aggregate(rx: Receiver<Event>, path: PathBuf, clock: Clock, live: bool) -> Re
                     } else {
                         Reason::IngressPressure
                     };
+                    if let Some(p) = &interface {
+                        p.invalidate()?;
+                    }
                     history.fault(reason, start, model.next.max(start + 1), Totals::default())?;
                     return Err(error.into());
                 }
             }
             Ok(Event::Health { at, healthy }) => {
                 if !healthy {
+                    if let Some(p) = &interface {
+                        p.invalidate()?;
+                    }
                     history.fault(
                         Reason::EtwLoss,
                         history.last_confirmed,
@@ -676,24 +749,13 @@ fn aggregate(rx: Receiver<Event>, path: PathBuf, clock: Clock, live: bool) -> Re
                 return Err(io::Error::other("Capture ended without terminal marker").into());
             }
         }
-        if begun && last_poll.elapsed() >= Duration::from_millis(200) {
+        if begun && poll_due {
             last_poll = Instant::now();
-            if !clock.stable()? {
-                history.fault(
-                    Reason::ClockGap,
-                    history.last_confirmed,
-                    clock.second(identity::qpc()?) + 1,
-                    Totals::default(),
-                )?;
-                return Err(
-                    io::Error::other("UTC clock correction; capture window unqualified").into(),
-                );
-            }
-            let until = clock.second(identity::qpc()?) - LAG;
+            let until = clock.second(last_clock.anchor) - LAG;
             history.add(model.finalize(until, None)?)?;
             if last_graph.elapsed() >= Duration::from_secs(5) && history.sequence > 0 {
                 last_graph = Instant::now();
-                history.graph(model.first, model.next)?;
+                history.graph(model.first.max(model.next - 60), model.next)?;
             }
         }
     };
@@ -702,6 +764,9 @@ fn aggregate(rx: Receiver<Event>, path: PathBuf, clock: Clock, live: bool) -> Re
         return Err(io::Error::other("Event later than end marker").into());
     }
     if !healthy {
+        if let Some(p) = &interface {
+            p.invalidate()?;
+        }
         history.fault(
             Reason::EtwLoss,
             history.last_confirmed,
@@ -710,18 +775,22 @@ fn aggregate(rx: Receiver<Event>, path: PathBuf, clock: Clock, live: bool) -> Re
         )?;
         return Err(io::Error::other("Final capture health reported loss").into());
     }
-    if let Some(p) = interface {
+    let live_stats = if let Some(p) = interface {
+        p.invalidate()?;
         let stats = p.finish()?;
         println!(
             "Local interface: {} completed, {} rejected, {} timed out; stopped cleanly",
             stats.completed, stats.rejected, stats.timed_out
         );
-        if stats.completed < 10 || stats.timed_out < 1 {
-            return Err(io::Error::other("Live interface recovery unqualified").into());
-        }
-    }
+        Some(stats)
+    } else {
+        None
+    };
+    let epoch = history.epoch;
     let (committed, confirmed, health_checks, queries, max_query_ms) = history.finish(end + 1)?;
     Ok(StreamReport {
+        epoch,
+        live_stats,
         counts: model.counts,
         recent: model.recent,
         first: model.first,
@@ -754,6 +823,7 @@ impl Drop for Scratch {
             "timeline.sqlite",
             "timeline.sqlite-wal",
             "timeline.sqlite-shm",
+            "owner.lock",
         ] {
             let _ = std::fs::remove_file(self.0.join(name));
         }
@@ -1028,6 +1098,13 @@ fn run_inner(seconds: u64, controlled: bool, load_rate: Option<u64>, live: bool)
         c.finish()?;
     }
     let report = aggregated?;
+    if live
+        && report
+            .live_stats
+            .is_none_or(|s| s.completed < 10 || s.timed_out < 1)
+    {
+        return Err(io::Error::other("Live interface recovery unqualified").into());
+    }
     let (capture, ()) = captured?;
     verify_store(
         &path,
@@ -1039,6 +1116,143 @@ fn run_inner(seconds: u64, controlled: bool, load_rate: Option<u64>, live: bool)
     )
 }
 
+// Finite diagnostic: stop an owned capture while independent loopback
+// traffic and a stalled local reader are still active; wait for owned
+// children, then restart on exactly the same disposable database.
+fn lifecycle_epoch(path: &Path) -> Result<StreamReport> {
+    use std::sync::OnceLock;
+    let clock = Clock::sample()?;
+    let (tx, rx) = mpsc::sync_channel(CHANNEL);
+    let worker_path = path.to_owned();
+    let failed = Arc::new(AtomicBool::new(false));
+    let signal = Arc::clone(&failed);
+    let aggregator = thread::spawn(move || {
+        let result = aggregate(rx, worker_path, clock, true).map_err(|e| e.to_string());
+        if result.is_err() {
+            signal.store(true, Ordering::Release);
+        }
+        result
+    });
+    let requested = Arc::new(AtomicBool::new(false));
+    let stop_time = Arc::new(OnceLock::new());
+    let executable = std::env::current_exe()?;
+    let (captured, report, stop_elapsed, traffic_finished, stall_finished) =
+        thread::scope(|scope| {
+            let mut producer = None;
+            let mut stopper = None;
+            let mut stalled = None;
+            let captured = crate::etw::capture_stream(Ingress::new(tx), || {
+                let signal = Arc::clone(&failed);
+                producer = Some(scope.spawn(move || {
+                    crate::traffic::run_load(&executable, &executable, 15, 32, &signal)
+                }));
+                let stop = Arc::clone(&requested);
+                let time = Arc::clone(&stop_time);
+                stopper = Some(scope.spawn(move || {
+                    thread::sleep(Duration::from_secs(8));
+                    let _ = time.set(Instant::now());
+                    stop.store(true, Ordering::Release);
+                }));
+                stalled = Some(scope.spawn(|| {
+                    thread::sleep(Duration::from_secs(6));
+                    crate::pipe::lifecycle_stall()
+                }));
+                while !requested.load(Ordering::Acquire) {
+                    if failed.load(Ordering::Acquire) {
+                        return Err(io::Error::other("Lifecycle aggregator stopped"));
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Ok(())
+            });
+            let report = aggregator
+                .join()
+                .map_err(|_| io::Error::other("Lifecycle aggregator panicked"))
+                .and_then(|r| r.map_err(io::Error::other));
+            let stop_elapsed = stop_time.get().map(Instant::elapsed);
+            let _ = stopper.map(|j| j.join());
+            let traffic_finished = producer
+                .map(|j| j.join().is_ok_and(|r| r.is_ok()))
+                .unwrap_or(false);
+            let stall_finished = stalled
+                .map(|j| j.join().is_ok_and(|r| r.is_ok()))
+                .unwrap_or(false);
+            (
+                captured,
+                report,
+                stop_elapsed,
+                traffic_finished,
+                stall_finished,
+            )
+        });
+    let (capture, ()) = captured?;
+    let report = report?;
+    let elapsed = stop_elapsed.ok_or_else(|| io::Error::other("Stop signal not observed"))?;
+    if elapsed > Duration::from_secs(8)
+        || !traffic_finished
+        || !stall_finished
+        || report.live_stats.is_none_or(|s| s.timed_out != 1)
+        || capture.stats.sent.bytes == 0
+        || capture.stats.received.bytes == 0
+        || !verify_store(path, &report, &capture, None, None, &[])?
+    {
+        return Err(io::Error::other("Lifecycle stop during traffic unqualified").into());
+    }
+    println!(
+        "Graceful stop from signal through trace, pipe and writer shutdown: {:.3}s; independent traffic finished afterward",
+        elapsed.as_secs_f64()
+    );
+    Ok(report)
+}
+pub fn run_lifecycle() -> Result<bool> {
+    let scratch = Scratch::new()?;
+    let first = lifecycle_epoch(&scratch.db())?;
+    // Actual downtime is unobserved. Both epochs use the same locked DB,
+    // with a distinct random epoch and fresh process lifetime evidence.
+    thread::sleep(Duration::from_secs(2));
+    let second = lifecycle_epoch(&scratch.db())?;
+    if first.epoch == second.epoch || second.first <= first.end {
+        return Err(io::Error::other("Restart epoch or downtime invalid").into());
+    }
+    let db = Timeline::open(&scratch.db(), Policy::default())?;
+    let graph = db.graph(first.first, second.end, 1, None)?;
+    let mut expected = first.counts.known;
+    expected.merge(first.counts.unknown);
+    expected.merge(second.counts.known);
+    expected.merge(second.counts.unknown);
+    let mut actual = Totals::default();
+    for p in &graph.points {
+        actual.merge(Totals {
+            sent: p.sent,
+            received: p.received,
+            events: p.events,
+        });
+    }
+    let gap = graph
+        .points
+        .iter()
+        .filter(|p| p.start >= first.end && p.start < second.first)
+        .collect::<Vec<_>>();
+    let gap_ok = gap.len() == (second.first - first.end) as usize
+        && gap.iter().all(|p| {
+            p.sent == 0
+                && p.received == 0
+                && p.events == 0
+                && p.observed_seconds == 0
+                && p.complete_seconds == 0
+        });
+    let exact = actual == expected
+        && graph.points.iter().map(|p| p.observed_seconds).sum::<u64>()
+            == first.committed + second.committed
+        && graph.points.iter().map(|p| p.complete_seconds).sum::<u64>()
+            == first.confirmed + second.confirmed;
+    println!(
+        "Two distinct epochs, shared reopened history: exact totals {exact}; {} unobserved downtime seconds, gap correct {gap_ok}",
+        gap.len()
+    );
+    Ok(exact && gap_ok)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1048,6 +1262,7 @@ mod tests {
             anchor: 1000,
             filetime: UNIX_OFFSET + 3600 * 10_000_000,
             freq: 1000,
+            unbiased: 10_000_000,
         }
     }
     fn transition(
@@ -1077,6 +1292,133 @@ mod tests {
                 transport: crate::net::Protocol::Tcp,
                 address: "192.0.2.1:443".parse().unwrap(),
             },
+        }
+    }
+    fn advanced(c: Clock, elapsed: i64, awake: i64) -> Clock {
+        Clock {
+            anchor: c.anchor + elapsed * c.freq,
+            filetime: c.filetime + i128::from(elapsed) * 10_000_000,
+            unbiased: c.unbiased + (awake as u64) * 10_000_000,
+            ..c
+        }
+    }
+    #[test]
+    fn clock_guard_distinguishes_awake_ticks_sleep_and_wall_correction() {
+        let start = clock();
+        let prior = advanced(start, 3, 3);
+        assert!(start.continuous(prior, advanced(prior, 1, 1)));
+        for duration in [120, 8 * 3600] {
+            assert!(!start.continuous(prior, advanced(prior, duration + 1, 1)));
+        }
+        let mut shifted = advanced(prior, 1, 1);
+        shifted.filetime += 10_000_000;
+        assert!(!start.continuous(prior, shifted));
+        assert!(!start.continuous(prior, advanced(prior, 11, 11)));
+    }
+    #[test]
+    fn short_and_long_sleep_restart_preserve_acknowledged_bytes_without_fake_idle() {
+        for sleep in [120, 8 * 3600] {
+            let scratch = Scratch::new().unwrap();
+            let mut owner = crate::lifecycle::Owner::acquire(&scratch.0).unwrap();
+            assert!(crate::lifecycle::Owner::acquire(&scratch.0).is_err());
+            let c = clock();
+            let mut model = Model::new(c);
+            let mut history = History::new(&mut owner).unwrap();
+            let first_epoch = history.epoch;
+            history.worker.check_start(3600).unwrap();
+            history.last_confirmed = 3600;
+            for (time, bytes) in [(1500, 11), (2500, 22)] {
+                model.net(event(1, time, bytes)).unwrap();
+            }
+            history.add(model.finalize(3602, None).unwrap()).unwrap();
+            history.confirm(3602).unwrap();
+            model.net(event(1, 3500, 33)).unwrap();
+            history.add(model.finalize(3603, None).unwrap()).unwrap();
+            history.ready().unwrap();
+            assert_eq!(history.worker.last_second().unwrap(), 3602);
+            // The confirmed first two observations survive. Third second
+            // was committed provisionally and retains observed bytes only.
+            let prior = advanced(c, 3, 3);
+            let fresh = advanced(prior, sleep, 0);
+            assert!(!c.continuous(prior, fresh));
+            let resume = fresh.second(fresh.anchor);
+            let until = resume;
+            history
+                .fault(Reason::ClockGap, 3602, until, Totals::default())
+                .unwrap();
+            let shutdown = history.worker.shutdown().unwrap();
+            assert!(shutdown.clean && shutdown.checkpoint_complete);
+            // Fresh epoch and fresh event-time model, no replay/catch-up.
+            let mut history = History::new(&mut owner).unwrap();
+            assert_ne!(history.epoch, first_epoch);
+            assert_eq!(history.worker.previous_last, 3602);
+            assert!(history.worker.check_start(3602).is_err());
+            history.worker.check_start(resume).unwrap();
+            let mut model = Model::new(fresh);
+            assert_eq!(model.next, resume);
+            history.last_confirmed = resume;
+            model.net(event(1, fresh.anchor + 500, 44)).unwrap();
+            model.net(event(1, fresh.anchor + 1500, 55)).unwrap();
+            let seconds = model.finalize(resume + 2, None).unwrap();
+            assert_eq!(seconds.len(), 2);
+            assert!(!seconds[0].complete && seconds[1].complete);
+            history.add(seconds).unwrap();
+            history.confirm(resume + 2).unwrap();
+            let shutdown = history.worker.shutdown().unwrap();
+            assert!(shutdown.clean && shutdown.checkpoint_complete);
+            drop(owner);
+            let db = Timeline::open(&scratch.db(), Policy::default()).unwrap();
+            let end = (resume + 2 + 59) / 60 * 60;
+            let coarse = db.graph(3600, end, 60, None).unwrap();
+            assert_eq!(coarse.points.iter().map(|p| p.sent).sum::<u64>(), 165);
+            assert_eq!(coarse.points.iter().map(|p| p.events).sum::<u64>(), 5);
+            assert_eq!(
+                coarse
+                    .points
+                    .iter()
+                    .map(|p| p.observed_seconds)
+                    .sum::<u64>(),
+                5
+            );
+            assert_eq!(
+                coarse
+                    .points
+                    .iter()
+                    .map(|p| p.complete_seconds)
+                    .sum::<u64>(),
+                2
+            );
+            for p in &coarse.points {
+                if p.start >= 3660 && p.start + 60 <= resume {
+                    assert_eq!((p.sent, p.observed_seconds, p.complete_seconds), (0, 0, 0));
+                }
+            }
+            let recent = db.graph(resume, resume + 2, 1, None).unwrap();
+            assert_eq!(
+                (recent.points[0].sent, recent.points[0].complete_seconds),
+                (44, 0)
+            );
+            assert_eq!(
+                (recent.points[1].sent, recent.points[1].complete_seconds),
+                (55, 1)
+            );
+            if sleep == 120 {
+                let fine = db.graph(3600, resume + 2, 1, None).unwrap();
+                assert_eq!(fine.points[2].sent, 33);
+                assert_eq!(fine.points[2].complete_seconds, 0);
+                assert!(
+                    fine.points[3..(resume - 3600) as usize]
+                        .iter()
+                        .all(|p| p.observed_seconds == 0 && p.complete_seconds == 0)
+                );
+            }
+            let faults = db.faults(5).unwrap();
+            assert_eq!(faults.len(), 1);
+            assert_eq!(
+                (faults[0].reason, faults[0].start, faults[0].end),
+                (Reason::ClockGap, 3602, resume)
+            );
+            assert!(db.status().unwrap().iter().all(|t| t.rows <= 10));
         }
     }
     #[test]
