@@ -293,6 +293,48 @@ impl Session {
         }
         Ok(result)
     }
+    // Forward-only streaming for bulk snapshots. The consumer retains only
+    // candidate records and bounded identity keys, never a COM row inventory.
+    fn visit_rows(
+        &self,
+        query: &str,
+        cap: usize,
+        deadline: Instant,
+        mut visit: impl FnMut(IWbemClassObject) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let rows = unsafe {
+            self.services.ExecQuery(
+                &BSTR::from("WQL"),
+                &BSTR::from(query),
+                WBEM_GENERIC_FLAG_TYPE(WBEM_FLAG_RETURN_IMMEDIATELY.0 | WBEM_FLAG_FORWARD_ONLY.0),
+                &self.ctx,
+            )
+        }
+        .map_err(err)?;
+        let mut seen = 0usize;
+        loop {
+            time_check(deadline)?;
+            let mut batch: [Option<IWbemClassObject>; 8] = std::array::from_fn(|_| None);
+            let mut n = 0;
+            let status = unsafe { rows.Next(100, &mut batch, &mut n) };
+            status.ok().map_err(err)?;
+            if n as usize > batch.len() || seen + n as usize > cap {
+                return Err(io::Error::other("Bulk policy lookup limit"));
+            }
+            seen += n as usize;
+            for r in batch.into_iter().take(n as usize) {
+                time_check(deadline)?;
+                visit(r.ok_or_else(|| io::Error::other("Missing bulk policy row"))?)?;
+            }
+            if status.0 == WBEM_S_FALSE.0 {
+                break;
+            }
+            if n == 0 && status.0 != WBEM_S_TIMEDOUT.0 {
+                return Err(io::Error::other("Incomplete bulk policy enumerator"));
+            }
+        }
+        time_check(deadline)
+    }
     fn review(&self, id: &str, deadline: Instant) -> io::Result<Review> {
         if !valid_id(id) {
             return Err(io::Error::other("Unsupported exact rule identifier"));
@@ -762,9 +804,18 @@ fn inspect_scope(
     row: &IWbemClassObject,
     deadline: Instant,
 ) -> io::Result<crate::firewall_scope::Scope> {
+    let rel = string(row, w!("__RELPATH"))?;
+    scope_from_filters(
+        row,
+        session.rows(&format!("ASSOCIATORS OF {{{rel}}}"), 32, deadline)?,
+    )
+}
+fn scope_from_filters(
+    row: &IWbemClassObject,
+    filters: Vec<IWbemClassObject>,
+) -> io::Result<crate::firewall_scope::Scope> {
     use crate::firewall_scope as scope;
     let id = string(row, w!("InstanceID"))?;
-    let rel = string(row, w!("__RELPATH"))?;
     let mut result = scope::Scope {
         app: scope::Application::Unknown,
         direction: number(row, w!("Direction"))?,
@@ -780,7 +831,7 @@ fn inspect_scope(
         && false_or_empty(row, w!("LocalOnlyMapping"))?
         && false_or_empty(row, w!("LooseSourceMapping"))?;
     let mut seen = HashSet::new();
-    for f in session.rows(&format!("ASSOCIATORS OF {{{rel}}}"), 32, deadline)? {
+    for f in filters {
         let class = string(&f, w!("__CLASS"))?;
         if class == "MSFT_NetFirewallProfile" {
             continue;
@@ -1040,6 +1091,596 @@ pub fn full_block_results(body: &[u8]) -> io::Result<Vec<u8>> {
         .map(|p| p as u8)
         .collect())
 }
+// A strict subset of native WMI object paths. Reorder the four known
+// composite key fields, preserving each raw quoted value byte-for-byte.
+// Any unfamiliar escaping or form is unsupported, never guessed.
+fn local_reference<'a>(value: &'a str, local_server: &str) -> Option<&'a str> {
+    if value.len() > 4096 || value.contains(['\0', '\r', '\n']) {
+        return None;
+    }
+    let (prefix, rest) = value.split_once(':')?;
+    let (server, namespace) = prefix.strip_prefix(r"\\")?.split_once('\\')?;
+    if !(server == "." || server.eq_ignore_ascii_case(local_server))
+        || !namespace.eq_ignore_ascii_case(r"ROOT\StandardCimv2")
+    {
+        return None;
+    }
+    Some(rest)
+}
+fn rule_reference_key(value: &str, local_server: &str) -> Option<[String; 4]> {
+    let rest = local_reference(value, local_server)?;
+    let (class, mut rest) = rest.split_once('.')?;
+    if !class.eq_ignore_ascii_case("MSFT_NetFirewallRule") {
+        return None;
+    }
+    let mut keys: [Option<String>; 4] = Default::default();
+    for n in 0..4 {
+        let (name, tail) = rest.split_once('=')?;
+        let idx = [
+            "SystemCreationClassName",
+            "SystemName",
+            "CreationClassName",
+            "PolicyRuleName",
+        ]
+        .iter()
+        .position(|k| k.eq_ignore_ascii_case(name))?;
+        let raw = tail.strip_prefix('"')?;
+        let mut escape = false;
+        let mut close = None;
+        for (i, c) in raw.char_indices() {
+            if escape {
+                if !matches!(c, '\\' | '"') {
+                    return None;
+                }
+                escape = false;
+                continue;
+            }
+            match c {
+                '\\' => escape = true,
+                '"' => {
+                    close = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let end = close?;
+        if keys[idx].replace(raw[..end].to_owned()).is_some() {
+            return None;
+        }
+        rest = &raw[end + 1..];
+        if n < 3 {
+            rest = rest.strip_prefix(',')?;
+        } else if !rest.is_empty() {
+            return None;
+        }
+    }
+    let keys = keys.map(|k| k.unwrap());
+    if keys.iter().all(String::is_empty) {
+        return None;
+    }
+    Some(keys)
+}
+
+const BULK_RULE_CAP: usize = 4096;
+const BULK_CANDIDATE_CAP: usize = 256;
+const BULK_BYTES_CAP: usize = 96 * 1024;
+const BULK_ASSOC_CAP: usize = BULK_RULE_CAP * 7;
+type ReferenceKey = [String; 4];
+type AssociationParts = Vec<(String, String, String)>;
+
+struct BulkProofRow {
+    selector: FullBlockSelector,
+    profiles: u32,
+    proof: FullProof,
+}
+struct CandidateScope {
+    selector: FullBlockSelector,
+    row: IWbemClassObject,
+    parts: AssociationParts,
+}
+fn expected_filter_class(association: &str) -> Option<&'static str> {
+    Some(match association {
+        "MSFT_NetFirewallRuleFilterByApplication" => "MSFT_NetApplicationFilter",
+        "MSFT_NetFirewallRuleFilterByProtocolPort" => "MSFT_NetProtocolPortFilter",
+        "MSFT_NetFirewallRuleFilterByAddress" => "MSFT_NetAddressFilter",
+        "MSFT_NetFirewallRuleFilterByService" => "MSFT_NetServiceFilter",
+        "MSFT_NetFirewallRuleFilterByInterface" => "MSFT_NetInterfaceFilter",
+        "MSFT_NetFirewallRuleFilterByInterfaceType" => "MSFT_NetInterfaceTypeFilter",
+        "MSFT_NetFirewallRuleFilterBySecurity" => "MSFT_NetNetworkLayerSecurityFilter",
+        _ => return None,
+    })
+}
+fn time_check(deadline: Instant) -> io::Result<()> {
+    if Instant::now() >= deadline {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Bulk firewall proof deadline",
+        ))
+    } else {
+        Ok(())
+    }
+}
+fn native_reference(
+    session: &Session,
+    reference: &str,
+    local_server: &str,
+    expected_class: &str,
+    deadline: Instant,
+) -> io::Result<IWbemClassObject> {
+    time_check(deadline)?;
+    let rest = local_reference(reference, local_server)
+        .ok_or_else(|| io::Error::other("Unsupported local policy reference"))?;
+    if !rest
+        .split_once('.')
+        .is_some_and(|(class, _)| class.eq_ignore_ascii_case(expected_class))
+    {
+        return Err(io::Error::other("Reference class mismatch"));
+    }
+    let mut row = None;
+    unsafe {
+        session.services.GetObject(
+            &BSTR::from(reference),
+            WBEM_GENERIC_FLAG_TYPE(0),
+            &session.ctx,
+            Some(&mut row),
+            None,
+        )
+    }
+    .map_err(err)?;
+    time_check(deadline)?;
+    let row = row.ok_or_else(|| io::Error::other("Missing native reference"))?;
+    if string(&row, w!("__CLASS"))? != expected_class {
+        return Err(io::Error::other("Resolved class mismatch"));
+    }
+    Ok(row)
+}
+fn candidate_proof(
+    session: &Session,
+    candidate: &CandidateScope,
+    key: &ReferenceKey,
+    local_server: &str,
+    deadline: Instant,
+) -> io::Result<FullProof> {
+    use crate::firewall_scope::Overlap;
+    let s = &candidate.selector;
+    if candidate.parts.len() != 7 {
+        return Ok(FullProof::Indeterminate);
+    }
+    // Exactly one authoritative association for every known predicate.
+    let mut seen = HashSet::new();
+    for (group, class, part) in &candidate.parts {
+        if rule_reference_key(group, local_server).as_ref() != Some(key) {
+            return Ok(FullProof::Indeterminate);
+        }
+        let Some(expected) = expected_filter_class(class) else {
+            return Ok(FullProof::Indeterminate);
+        };
+        if !seen.insert(expected)
+            || !local_reference(part, local_server)
+                .and_then(|r| r.split_once('.'))
+                .is_some_and(|(class, _)| class.eq_ignore_ascii_case(expected))
+        {
+            return Ok(FullProof::Indeterminate);
+        }
+    }
+    let group = native_reference(
+        session,
+        &candidate.parts[0].0,
+        local_server,
+        "MSFT_NetFirewallRule",
+        deadline,
+    )?;
+    if rule_reference_key(&string(&group, w!("__PATH"))?, local_server).as_ref() != Some(key)
+        || string(&group, w!("InstanceID"))? != s.id
+        || nullable_string(&group, w!("PolicyStoreSource"))? != s.source
+        || number(&group, w!("PolicyStoreSourceType"))? != s.source_type
+        || number(&group, w!("Direction"))? != s.direction
+    {
+        return Ok(FullProof::Indeterminate);
+    }
+    // Direct GetObject lacks current effective enforcement status; use only
+    // ActiveStore SELECT's native array. Cross-check every rule field that
+    // can affect the existing scope parser against the resolved group.
+    for field in [
+        w!("Enabled"),
+        w!("Action"),
+        w!("Direction"),
+        w!("Profiles"),
+        w!("EdgeTraversalPolicy"),
+    ] {
+        if number(&group, field)? != number(&candidate.row, field)? {
+            return Ok(FullProof::Indeterminate);
+        }
+    }
+    for field in [w!("LocalOnlyMapping"), w!("LooseSourceMapping")] {
+        if false_or_empty(&group, field)? != false_or_empty(&candidate.row, field)? {
+            return Ok(FullProof::Indeterminate);
+        }
+    }
+    if number(&group, w!("Enabled"))? != 1
+        || number(&group, w!("Action"))? != 4
+        || !full_block_enforcement(&candidate.row)?
+    {
+        return Ok(FullProof::NotFull);
+    }
+    let mut filters = Vec::with_capacity(7);
+    for (_, class, part) in &candidate.parts {
+        let expected =
+            expected_filter_class(class).ok_or_else(|| io::Error::other("Unknown association"))?;
+        filters.push(native_reference(
+            session,
+            part,
+            local_server,
+            expected,
+            deadline,
+        )?);
+    }
+    // The existing parser checks InstanceID, exact app, negation, profile,
+    // protocol, ports, addresses, service/package/interface/security, and
+    // complete presence of all seven predicates. No second inference model.
+    Ok(
+        match scope_from_filters(&candidate.row, filters)?.app_block_coverage(&s.app, s.direction) {
+            Overlap::Covered => FullProof::Proven,
+            Overlap::Disjoint | Overlap::Partial => FullProof::NotFull,
+            Overlap::Unknown => FullProof::Indeterminate,
+        },
+    )
+}
+fn read_bulk_snapshot(deadline: Instant) -> io::Result<Vec<BulkProofRow>> {
+    let invalid = || io::Error::other("Incomplete bulk policy snapshot");
+    let session = Session::store("ActiveStore", true)?;
+    let mut app_map = HashMap::new();
+    session.visit_rows(
+        "SELECT InstanceID,AppPath,Package FROM MSFT_NetApplicationFilter",
+        BULK_RULE_CAP,
+        deadline,
+        |row| {
+            if app_map
+                .insert(
+                    string(&row, w!("InstanceID"))?,
+                    nullable_string(&row, w!("AppPath"))?,
+                )
+                .is_some()
+            {
+                return Err(invalid());
+            }
+            Ok(())
+        },
+    )?;
+    let mut local_server: Option<String> = None;
+    let mut all = HashSet::new();
+    let mut ids = HashSet::new();
+    let mut candidates = HashMap::<ReferenceKey, CandidateScope>::new();
+    session.visit_rows(
+        "SELECT * FROM MSFT_NetFirewallRule",
+        BULK_RULE_CAP,
+        deadline,
+        |row| {
+            let id = string(&row, w!("InstanceID"))?;
+            if !ids.insert(id.clone()) {
+                return Err(invalid());
+            }
+            let server = string(&row, w!("__SERVER"))?;
+            if server.is_empty() || server.contains(['\\', '/', '\0', ':']) {
+                return Err(invalid());
+            }
+            let local_server = local_server.get_or_insert_with(|| server.clone());
+            let key = rule_reference_key(&string(&row, w!("__PATH"))?, local_server)
+                .ok_or_else(invalid)?;
+            if !server.eq_ignore_ascii_case(local_server) || !all.insert(key.clone()) {
+                return Err(invalid());
+            }
+            let app = app_map.remove(&id).ok_or_else(invalid)?;
+            if number(&row, w!("Enabled"))? != 1
+                || number(&row, w!("Action"))? != 4
+                || crate::firewall::path(&app).is_err()
+            {
+                return Ok(());
+            }
+            let source = nullable_string(&row, w!("PolicyStoreSource"))?;
+            let source_type = number(&row, w!("PolicyStoreSourceType"))?;
+            let direction = number(&row, w!("Direction"))?;
+            if !valid_id(&id)
+                || source.is_empty()
+                || source.len() > 700
+                || source.contains(['\0', '\r', '\n'])
+                || app.contains(['\0', '\r', '\n'])
+                || !matches!(direction, 1 | 2)
+            {
+                return Ok(());
+            }
+            if candidates.len() >= BULK_CANDIDATE_CAP {
+                return Err(io::Error::other("Bulk candidate limit"));
+            }
+            candidates.insert(
+                key,
+                CandidateScope {
+                    selector: FullBlockSelector {
+                        id,
+                        source,
+                        source_type,
+                        app,
+                        direction,
+                    },
+                    row,
+                    parts: Vec::with_capacity(7),
+                },
+            );
+            Ok(())
+        },
+    )?;
+    if !app_map.is_empty() {
+        return Err(invalid());
+    }
+    if candidates.is_empty() {
+        time_check(deadline)?;
+        return Ok(Vec::new());
+    }
+    let local_server = local_server.ok_or_else(invalid)?;
+    // The documented base association supplies exact native relationships;
+    // consume forward-only, retaining seven refs only per candidate.
+    let mut group_counts = HashMap::<ReferenceKey, usize>::new();
+    session.visit_rows(
+        "SELECT * FROM MSFT_NetFirewallRuleFilters",
+        BULK_ASSOC_CAP,
+        deadline,
+        |assoc| {
+            let group = string(&assoc, w!("GroupComponent"))?;
+            let key = rule_reference_key(&group, &local_server).ok_or_else(invalid)?;
+            if !all.contains(&key) {
+                return Err(invalid());
+            }
+            *group_counts.entry(key.clone()).or_default() += 1;
+            if let Some(c) = candidates.get_mut(&key) {
+                if c.parts.len() >= 8 {
+                    return Err(invalid());
+                }
+                c.parts.push((
+                    group,
+                    string(&assoc, w!("__CLASS"))?,
+                    string(&assoc, w!("PartComponent"))?,
+                ));
+            }
+            Ok(())
+        },
+    )?;
+    if group_counts.len() != all.len() || group_counts.values().any(|n| *n < 7) {
+        return Err(invalid());
+    }
+    let mut result = Vec::with_capacity(candidates.len());
+    for (key, candidate) in candidates {
+        time_check(deadline)?;
+        // Individual native failures are uncertainty, not a false positive.
+        let proof = candidate_proof(&session, &candidate, &key, &local_server, deadline)
+            .unwrap_or(FullProof::Indeterminate);
+        time_check(deadline)?;
+        result.push(BulkProofRow {
+            profiles: number(&candidate.row, w!("Profiles"))?,
+            selector: candidate.selector,
+            proof,
+        });
+    }
+    result.sort_unstable_by(|a, b| a.selector.id.cmp(&b.selector.id));
+    Ok(result)
+}
+fn encode_bulk_rows(rows: &[BulkProofRow]) -> io::Result<Vec<u8>> {
+    if rows.len() > BULK_CANDIDATE_CAP {
+        return Err(io::Error::other("Bulk candidate limit"));
+    }
+    let mut b = (rows.len() as u16).to_le_bytes().to_vec();
+    for r in rows {
+        b.push(r.proof as u8);
+        b.push(r.selector.direction as u8);
+        b.extend(r.selector.source_type.to_le_bytes());
+        b.extend(r.profiles.to_le_bytes());
+        for s in [&r.selector.id, &r.selector.source, &r.selector.app] {
+            encode_string(&mut b, s)?;
+        }
+        if b.len() > BULK_BYTES_CAP {
+            return Err(io::Error::other("Bulk proof response limit"));
+        }
+    }
+    Ok(b)
+}
+fn bounded_bulk(
+    deadline: Instant,
+    slots: &'static AtomicUsize,
+    query: impl FnOnce() -> io::Result<Vec<u8>> + Send + 'static,
+) -> io::Result<Vec<u8>> {
+    time_check(deadline)?;
+    let permit = ProofPermit::acquire(slots)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "Native policy provider busy"))?;
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("firewall-proof-snapshot".into())
+        .spawn(move || {
+            let value = query();
+            drop(permit);
+            if Instant::now() < deadline {
+                let _ = send.send(value);
+            }
+        })?;
+    let value = receive
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Bulk firewall proof deadline"))??;
+    time_check(deadline)?;
+    Ok(value)
+}
+pub fn bulk_full_block_results(body: &[u8]) -> io::Result<Vec<u8>> {
+    if !body.is_empty() {
+        return Err(io::Error::other("Invalid bulk proof request"));
+    }
+    let deadline = Instant::now() + Duration::from_millis(3250);
+    bounded_bulk(deadline, &PROOF_SLOTS, move || {
+        encode_bulk_rows(&read_bulk_snapshot(deadline)?)
+    })
+}
+// One transient asynchronous native snapshot per broker. The result is
+// consumed once by the exact random token, and expires even without a client.
+use std::sync::{Arc, Condvar, Mutex};
+const BULK_ASYNC_LIMIT: Duration = Duration::from_secs(10);
+#[derive(Default)]
+struct BulkAsyncState {
+    cancelled: bool,
+    result: Option<io::Result<Vec<u8>>>,
+}
+type SharedBulk = Arc<(Mutex<BulkAsyncState>, Condvar)>;
+struct BulkAsyncJob {
+    token: [u8; 16],
+    deadline: Instant,
+    shared: SharedBulk,
+}
+#[derive(Default)]
+pub(crate) struct BulkProofJob {
+    job: Option<BulkAsyncJob>,
+}
+fn bulk_token() -> io::Result<[u8; 16]> {
+    let mut guid = windows::core::GUID::from_u128(0);
+    let hr = unsafe { windows_sys::Win32::System::Com::CoCreateGuid((&raw mut guid).cast()) };
+    let mut token = [0; 16];
+    token[..4].copy_from_slice(&guid.data1.to_le_bytes());
+    token[4..6].copy_from_slice(&guid.data2.to_le_bytes());
+    token[6..8].copy_from_slice(&guid.data3.to_le_bytes());
+    token[8..].copy_from_slice(&guid.data4);
+    if hr < 0 || token == [0; 16] {
+        return Err(io::Error::other("Bulk proof token generation failed"));
+    }
+    Ok(token)
+}
+impl BulkProofJob {
+    pub(crate) fn invalidate(&mut self) {
+        if let Some(job) = self.job.take() {
+            let (lock, wake) = &*job.shared;
+            if let Ok(mut state) = lock.lock() {
+                state.cancelled = true;
+                state.result = None;
+                wake.notify_all();
+            }
+        }
+    }
+    pub(crate) fn expire(&mut self) {
+        if self
+            .job
+            .as_ref()
+            .is_some_and(|j| Instant::now() >= j.deadline)
+        {
+            self.invalidate();
+        }
+    }
+    pub(crate) fn start(&mut self, body: &[u8]) -> io::Result<Vec<u8>> {
+        if !body.is_empty() {
+            return Err(io::Error::other("Invalid bulk proof start request"));
+        }
+        self.start_with(
+            bulk_token()?,
+            Instant::now() + BULK_ASYNC_LIMIT,
+            &PROOF_SLOTS,
+            |deadline| encode_bulk_rows(&read_bulk_snapshot(deadline)?),
+        )
+    }
+    fn start_with(
+        &mut self,
+        token: [u8; 16],
+        deadline: Instant,
+        slots: &'static AtomicUsize,
+        query: impl FnOnce(Instant) -> io::Result<Vec<u8>> + Send + 'static,
+    ) -> io::Result<Vec<u8>> {
+        self.expire();
+        time_check(deadline)?;
+        if token == [0; 16] {
+            return Err(io::Error::other("Invalid bulk proof token"));
+        }
+        if self.job.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Bulk proof already running",
+            ));
+        }
+        let permit = ProofPermit::acquire(slots).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::WouldBlock, "Native policy provider busy")
+        })?;
+        let shared = Arc::new((Mutex::new(BulkAsyncState::default()), Condvar::new()));
+        let worker = Arc::clone(&shared);
+        std::thread::Builder::new()
+            .name("firewall-proof-async".into())
+            .spawn(move || {
+                let result = query(deadline).and_then(|b| {
+                    if b.len() > BULK_BYTES_CAP {
+                        Err(io::Error::other("Bulk proof response limit"))
+                    } else {
+                        Ok(b)
+                    }
+                });
+                let (lock, wake) = &*worker;
+                if let Ok(mut state) = lock.lock()
+                    && !state.cancelled
+                    && Instant::now() < deadline
+                {
+                    state.result = Some(result);
+                    // No idle result survives the absolute deadline; notify
+                    // immediately on poll or invalidation. Hold the permit
+                    // while waiting so even abandoned jobs stay bounded.
+                    if let Ok((mut state, _)) = wake.wait_timeout_while(
+                        state,
+                        deadline.saturating_duration_since(Instant::now()),
+                        |s| !s.cancelled,
+                    ) {
+                        state.cancelled = true;
+                        state.result = None;
+                    }
+                }
+                drop(permit);
+            })?;
+        self.job = Some(BulkAsyncJob {
+            token,
+            deadline,
+            shared,
+        });
+        Ok(token.to_vec())
+    }
+    pub(crate) fn poll(&mut self, body: &[u8]) -> io::Result<Vec<u8>> {
+        let token: [u8; 16] = body
+            .try_into()
+            .map_err(|_| io::Error::other("Invalid bulk proof poll token"))?;
+        self.expire();
+        let job = self
+            .job
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Bulk proof token expired or absent"))?;
+        if job.token != token {
+            return Err(io::Error::other("Bulk proof token mismatch"));
+        }
+        let (lock, wake) = &*job.shared;
+        let mut state = lock
+            .lock()
+            .map_err(|_| io::Error::other("Bulk proof state unavailable"))?;
+        if Instant::now() >= job.deadline || state.cancelled {
+            drop(state);
+            self.invalidate();
+            return Err(io::Error::other("Bulk proof token expired"));
+        }
+        let Some(result) = state.result.take() else {
+            let mut out = vec![0];
+            out.extend(token);
+            return Ok(out);
+        };
+        state.cancelled = true;
+        wake.notify_all();
+        drop(state);
+        self.job = None;
+        let result = result?;
+        let mut out = vec![1];
+        out.extend(token);
+        out.extend(result);
+        Ok(out)
+    }
+}
+impl Drop for BulkProofJob {
+    fn drop(&mut self) {
+        self.invalidate();
+    }
+}
 #[cfg(test)]
 mod full_block_tests {
     use super::*;
@@ -1260,6 +1901,261 @@ mod full_block_tests {
         let t = Instant::now();
         assert_eq!(full_block_proofs(&both).unwrap(), [1, 1]);
         println!("paired_legacy_ms={}", t.elapsed().as_millis());
+    }
+    #[test]
+    fn reference_key_requires_complete_exact_identity() {
+        let a = r#"\\ANVIL\ROOT\StandardCimv2:MSFT_NetFirewallRule.SystemCreationClassName="one",SystemName="two",CreationClassName="three",PolicyRuleName="four""#;
+        let b = r#"\\anvil\root\standardcimv2:MSFT_NetFirewallRule.CreationClassName="three",PolicyRuleName="four",SystemCreationClassName="one",SystemName="two""#;
+        fn key(v: &str) -> Option<[String; 4]> {
+            rule_reference_key(v, "ANVIL")
+        }
+        assert_eq!(key(a), key(b));
+        assert!(key(a).is_some());
+        assert!(key(&a.replace("PolicyRuleName", "SystemName")).is_none());
+        assert!(key(&a.replace("PolicyRuleName", "Unknown")).is_none());
+        assert_ne!(key(a), key(&a.replace("four", "five")));
+        assert_ne!(key(a), key(&a.replace("ANVIL", "remote")));
+        assert!(key(&format!("{a},Other=\"x\"")).is_none());
+    }
+    #[test]
+    fn async_bulk_tokens_are_single_use_and_cancelled_on_invalidation() {
+        static SLOTS: AtomicUsize = AtomicUsize::new(0);
+        let mut job = BulkProofJob::default();
+        let start = Instant::now();
+        assert!(job.start(&[0]).is_err());
+        assert_eq!(
+            job.start_with([1; 16], start + Duration::from_secs(2), &SLOTS, |_| {
+                std::thread::sleep(Duration::from_millis(50));
+                Ok(vec![0, 0])
+            })
+            .unwrap(),
+            [1; 16]
+        );
+        assert!(job.poll(&[1; 15]).is_err());
+        assert!(job.poll(&[2; 16]).is_err());
+        assert!(
+            job.start_with([2; 16], start + Duration::from_secs(2), &SLOTS, |_| panic!(
+                "second job"
+            ))
+            .is_err()
+        );
+        let response = loop {
+            let b = job.poll(&[1; 16]).unwrap();
+            assert_eq!(&b[1..17], &[1; 16]);
+            if b[0] == 1 {
+                break b;
+            }
+            assert_eq!(b.len(), 17);
+            assert!(start.elapsed() < Duration::from_secs(1));
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(&response[17..], &[0, 0]);
+        assert!(job.poll(&[1; 16]).is_err());
+        job.start_with(
+            [2; 16],
+            Instant::now() + Duration::from_secs(1),
+            &SLOTS,
+            |_| Ok(vec![0, 0]),
+        )
+        .unwrap();
+        job.invalidate();
+        assert!(job.poll(&[2; 16]).is_err());
+        let start = Instant::now();
+        while SLOTS.load(Ordering::Acquire) != 0 {
+            assert!(start.elapsed() < Duration::from_secs(1));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    #[test]
+    fn async_bulk_abandoned_result_expires_and_stuck_worker_keeps_permit() {
+        static SLOTS: AtomicUsize = AtomicUsize::new(0);
+        let mut job = BulkProofJob::default();
+        job.start_with(
+            [1; 16],
+            Instant::now() + Duration::from_millis(80),
+            &SLOTS,
+            |_| Ok(vec![0, 0]),
+        )
+        .unwrap();
+        // No poll; worker drops abandoned response and permit on expiry.
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(SLOTS.load(Ordering::Acquire), 0);
+        assert!(
+            job.job
+                .as_ref()
+                .unwrap()
+                .shared
+                .0
+                .lock()
+                .unwrap()
+                .result
+                .is_none()
+        );
+        assert!(job.poll(&[1; 16]).is_err());
+        job.start_with(
+            [2; 16],
+            Instant::now() + Duration::from_millis(60),
+            &SLOTS,
+            |_| {
+                std::thread::sleep(Duration::from_millis(250));
+                Ok(vec![0, 0])
+            },
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(job.poll(&[2; 16]).is_err());
+        assert_eq!(SLOTS.load(Ordering::Acquire), 1);
+        let hold = ProofPermit::acquire(&SLOTS).unwrap();
+        assert!(
+            job.start_with(
+                [3; 16],
+                Instant::now() + Duration::from_secs(1),
+                &SLOTS,
+                |_| panic!("saturated")
+            )
+            .is_err()
+        );
+        drop(hold);
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(SLOTS.load(Ordering::Acquire), 0);
+    }
+    #[test]
+    #[ignore = "Read-only native async snapshot qualification"]
+    fn native_bulk_async_handler_read_only() {
+        let mut job = BulkProofJob::default();
+        for _ in 0..3 {
+            let start = Instant::now();
+            let token = job.start(&[]).unwrap();
+            let response = loop {
+                let b = job.poll(&token).unwrap();
+                if b[0] == 1 {
+                    break b;
+                }
+                assert_eq!(b[0], 0);
+                assert!(start.elapsed() < BULK_ASYNC_LIMIT);
+                std::thread::sleep(Duration::from_millis(250));
+            };
+            let count = u16::from_le_bytes(response[17..19].try_into().unwrap());
+            println!(
+                "async_handler_ms={} candidates={count} bytes={}",
+                start.elapsed().as_millis(),
+                response.len()
+            );
+            assert!(count > 0);
+        }
+    }
+    #[test]
+    fn bulk_limits_request_and_worker_timeout() {
+        assert!(bulk_full_block_results(&[0]).is_err());
+        let build = |id: String, app: String| BulkProofRow {
+            selector: FullBlockSelector {
+                id,
+                source: "PersistentStore".into(),
+                source_type: 1,
+                app,
+                direction: 2,
+            },
+            profiles: 0,
+            proof: FullProof::Proven,
+        };
+        let one = build("test-rule".into(), r"C:\test.exe".into());
+        let b = encode_bulk_rows(&[one]).unwrap();
+        assert_eq!(&b[..2], &[1, 0]);
+        assert_eq!(b[2], 1);
+        let excessive = (0..257)
+            .map(|i| build(format!("rule-{i}"), r"C:\test.exe".into()))
+            .collect::<Vec<_>>();
+        assert!(encode_bulk_rows(&excessive).is_err());
+        let excessive = (0..256)
+            .map(|i| build(format!("rule-{i}"), "a".repeat(750)))
+            .collect::<Vec<_>>();
+        assert!(encode_bulk_rows(&excessive).is_err());
+        static SLOTS: AtomicUsize = AtomicUsize::new(0);
+        let start = Instant::now();
+        let result = bounded_bulk(start + Duration::from_millis(50), &SLOTS, || {
+            std::thread::sleep(Duration::from_millis(200));
+            Ok(vec![1])
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_millis(170));
+        assert_eq!(SLOTS.load(Ordering::Acquire), 1);
+        let hold = ProofPermit::acquire(&SLOTS).unwrap();
+        assert_eq!(
+            bounded_bulk(Instant::now() + Duration::from_secs(1), &SLOTS, || panic!(
+                "spawned while saturated"
+            ))
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(hold);
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(SLOTS.load(Ordering::Acquire), 0);
+        assert_eq!(
+            bounded_bulk(Instant::now() + Duration::from_secs(1), &SLOTS, || Ok(
+                vec![9]
+            ))
+            .unwrap(),
+            [9]
+        );
+    }
+    #[test]
+    #[ignore = "Read-only bulk versus exact native policy proof qualification"]
+    fn native_bulk_exact_proof_read_only() {
+        let start = Instant::now();
+        let snapshots = read_bulk_snapshot(start + Duration::from_secs(90)).unwrap();
+        println!(
+            "bulk_ms={} candidates={}",
+            start.elapsed().as_millis(),
+            snapshots.len()
+        );
+        let session = Session::store("ActiveStore", true).unwrap();
+        let start = Instant::now();
+        let mut counts = [0; 3];
+        for row in snapshots {
+            let exact = full_block_proof(&session, &row.selector, start + Duration::from_secs(90))
+                .unwrap_or(FullProof::Indeterminate);
+            assert_eq!(row.proof, exact);
+            counts[exact as usize] += 1;
+        }
+        println!(
+            "exact_equivalence_ms={} verdict_counts_not_full_proven_indeterminate={counts:?}",
+            start.elapsed().as_millis()
+        );
+        assert!(counts.iter().sum::<usize>() > 0);
+    }
+    #[test]
+    #[ignore = "Read-only native provider latency diagnostic, ten-second limit"]
+    fn native_bulk_latency_read_only() {
+        for _ in 0..3 {
+            let start = Instant::now();
+            let result = read_bulk_snapshot(start + Duration::from_secs(10));
+            match result {
+                Ok(rows) => println!(
+                    "native_bulk_ms={} candidates={}",
+                    start.elapsed().as_millis(),
+                    rows.len()
+                ),
+                Err(e) => println!("native_bulk_ms={} error={e}", start.elapsed().as_millis()),
+            }
+        }
+    }
+    #[test]
+    #[ignore = "Read-only complete broker handler timing"]
+    fn native_bulk_handler_read_only() {
+        crate::metrics::print(Duration::from_secs(1)).unwrap();
+        for _ in 0..3 {
+            let start = Instant::now();
+            let body = bulk_full_block_results(&[]).unwrap();
+            let count = u16::from_le_bytes(body[..2].try_into().unwrap());
+            println!(
+                "handler_ms={} candidates={count} bytes={}",
+                start.elapsed().as_millis(),
+                body.len()
+            );
+            crate::metrics::print(start.elapsed()).unwrap();
+            assert!(count > 0);
+        }
     }
     #[test]
     #[ignore = "Read-only live native policy proof, requires explicit fixture environment"]

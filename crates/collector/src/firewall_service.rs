@@ -76,6 +76,7 @@ fn run(h: SERVICE_STATUS_HANDLE, c: &Config) -> io::Result<()> {
     service_security::firewall_binary(&sid, &c.operator)?;
     service_security::grant_process_pin(&c.operator)?;
     firewall::probe()?;
+    let mut bulk = crate::firewall_policy::BulkProofJob::default();
     let mut rules = crate::firewall_policy::RuleCache::default();
     pipe::firewall_serve(
         PIPE,
@@ -84,6 +85,22 @@ fn run(h: SERVICE_STATUS_HANDLE, c: &Config) -> io::Result<()> {
         &STOP,
         || report(h, SERVICE_RUNNING, 0),
         |kind, body| {
+            bulk.expire();
+            // Any policy mutation, or a new inventory/review generation, makes
+            // an outstanding proof snapshot stale. Never return it afterward.
+            if matches!(kind, 2 | 3 | 5 | 6 | 7 | 12 | 14 | 17 | 18 | 19 | 20) {
+                bulk.invalidate();
+            }
+            #[cfg(feature = "lab-wfp")]
+            if matches!(kind, 9 | 10) {
+                bulk.invalidate();
+            }
+            if kind == 24 {
+                return bulk.start(body);
+            }
+            if kind == 25 {
+                return bulk.poll(body);
+            }
             #[cfg(feature = "lab-wfp")]
             if (8..=11).contains(&kind) {
                 if !body.is_empty() {
@@ -113,6 +130,9 @@ fn run(h: SERVICE_STATUS_HANDLE, c: &Config) -> io::Result<()> {
             }
             if kind == 22 {
                 return crate::firewall_policy::full_block_results(body);
+            }
+            if kind == 23 {
+                return crate::firewall_policy::bulk_full_block_results(body);
             }
             if kind == 15 {
                 return crate::firewall_policy::scope_status(body);

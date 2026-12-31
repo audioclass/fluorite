@@ -754,6 +754,126 @@ pub fn full_block_proofs(rows: &[RuleRow]) -> io::Result<Vec<bool>> {
 pub fn full_block_results(rows: &[RuleRow]) -> io::Result<Vec<FullBlockProof>> {
     full_block_results_with(rows, |b| request(Endpoint::Firewall, 22, b))
 }
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FullBlockResultRow {
+    pub id: String,
+    pub source: String,
+    pub source_type: u32,
+    pub app: String,
+    pub direction: u32,
+    pub profiles: u32,
+    pub proof: FullBlockProof,
+}
+/// Complete bounded snapshot of supported enabled exact-application block rules.
+/// Missing selectors are not proof; callers must match exact identity fields.
+pub fn bulk_full_block_results() -> io::Result<Vec<FullBlockResultRow>> {
+    bulk_full_block_results_with(
+        |kind, b| request(Endpoint::Firewall, kind, b),
+        std::time::Duration::from_secs(10),
+    )
+}
+fn bulk_full_block_results_with(
+    send: impl Fn(u8, &[u8]) -> io::Result<Vec<u8>>,
+    budget: std::time::Duration,
+) -> io::Result<Vec<FullBlockResultRow>> {
+    let deadline = std::time::Instant::now() + budget;
+    let start = match send(24, &[]) {
+        Ok(v) => v,
+        // Exact legacy dispatch error only. Never retry slow/failed modern
+        // work through a second native query or silently infer a proof.
+        Err(e)
+            if e.kind() == io::ErrorKind::WouldBlock
+                && e.to_string() == "Unknown firewall request" =>
+        {
+            return decode_bulk_full_block_results(&send(23, &[])?);
+        }
+        Err(e) => return Err(e),
+    };
+    let token: [u8; 16] = start.as_slice().try_into().map_err(|_| fail())?;
+    if token == [0; 16] {
+        return Err(fail());
+    }
+    loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Bulk firewall proof deadline",
+            ));
+        }
+        let b = send(25, &token)?;
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Bulk firewall proof deadline",
+            ));
+        }
+        if b.get(1..17) != Some(token.as_slice()) {
+            return Err(fail());
+        }
+        match b.first() {
+            Some(0) if b.len() == 17 => std::thread::sleep(
+                std::time::Duration::from_millis(250)
+                    .min(deadline.saturating_duration_since(std::time::Instant::now())),
+            ),
+            Some(1) => return decode_bulk_full_block_results(&b[17..]),
+            _ => return Err(fail()),
+        }
+    }
+}
+fn decode_bulk_full_block_results(b: &[u8]) -> io::Result<Vec<FullBlockResultRow>> {
+    if b.len() > 96 * 1024 || b.len() < 2 {
+        return Err(fail());
+    }
+    let count = u16::from_le_bytes(b[..2].try_into().unwrap()) as usize;
+    if count > 256 {
+        return Err(fail());
+    }
+    let mut at = 2;
+    let mut rows = Vec::with_capacity(count);
+    let mut ids = std::collections::HashSet::new();
+    for _ in 0..count {
+        let h = b.get(at..at + 10).ok_or_else(fail)?;
+        let proof = decode_full_block_results(&h[..1], 1)?[0];
+        let direction = u32::from(h[1]);
+        let source_type = u32at(h, 2)?;
+        let profiles = u32at(h, 6)?;
+        at += 10;
+        let id = row_string(b, &mut at)?;
+        let source = row_string(b, &mut at)?;
+        let app = row_string(b, &mut at)?;
+        if (proof == FullBlockProof::Proven && !matches!(profiles, 0 | 7))
+            || !matches!(direction, 1 | 2)
+            || id.is_empty()
+            || id.len() > 240
+            || !id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_.:-{}".contains(&c))
+            || source.is_empty()
+            || source.len() > 700
+            || app.is_empty()
+            || app.len() > 1020
+            || source.contains(['\r', '\n'])
+            || app.contains(['\r', '\n'])
+            || !ids.insert(id.clone())
+        {
+            return Err(fail());
+        }
+        rows.push(FullBlockResultRow {
+            id,
+            source,
+            source_type,
+            app,
+            direction,
+            profiles,
+            proof,
+        });
+    }
+    if at != b.len() {
+        return Err(fail());
+    }
+    Ok(rows)
+}
 fn full_block_proofs_with(
     rows: &[RuleRow],
     send: impl Fn(&[u8]) -> io::Result<Vec<u8>>,
@@ -848,6 +968,144 @@ mod full_block_tests {
             full_block_proofs_with(&vec![sample(); 9], |_| panic!("over limit must not send"))
                 .is_err()
         );
+    }
+    #[test]
+    fn async_bulk_wrapper_checks_token_and_only_legacy_error_falls_back() {
+        let token = [9u8; 16];
+        let calls = std::cell::Cell::new(0);
+        let result = bulk_full_block_results_with(
+            |kind, body| {
+                let n = calls.get();
+                calls.set(n + 1);
+                match n {
+                    0 => {
+                        assert_eq!(kind, 24);
+                        assert!(body.is_empty());
+                        Ok(token.to_vec())
+                    }
+                    1 => {
+                        assert_eq!(kind, 25);
+                        assert_eq!(body, &token);
+                        Ok([&[0u8][..], &token].concat())
+                    }
+                    _ => {
+                        assert_eq!(kind, 25);
+                        assert_eq!(body, &token);
+                        Ok([&[1u8][..], &token, &[0, 0]].concat())
+                    }
+                }
+            },
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(result.is_empty());
+        assert_eq!(calls.get(), 3);
+        let result = bulk_full_block_results_with(
+            |kind, body| {
+                assert!(body.is_empty());
+                match kind {
+                    24 => Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "Unknown firewall request",
+                    )),
+                    23 => Ok(vec![0, 0]),
+                    _ => panic!("unexpected fallback"),
+                }
+            },
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(result.is_empty());
+        assert!(
+            bulk_full_block_results_with(
+                |kind, _| {
+                    assert_eq!(kind, 24);
+                    Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "Bulk firewall proof deadline",
+                    ))
+                },
+                std::time::Duration::from_secs(1)
+            )
+            .is_err()
+        );
+        assert!(
+            bulk_full_block_results_with(
+                |kind, _| match kind {
+                    24 => Ok(token.to_vec()),
+                    25 => Ok([&[1u8][..], &[8u8; 16], &[0, 0]].concat()),
+                    _ => panic!(),
+                },
+                std::time::Duration::from_secs(1)
+            )
+            .is_err()
+        );
+        assert!(
+            bulk_full_block_results_with(
+                |kind, _| match kind {
+                    24 => Ok(token.to_vec()),
+                    25 => Ok([&[0u8][..], &token, &[0]].concat()),
+                    _ => panic!(),
+                },
+                std::time::Duration::from_secs(1)
+            )
+            .is_err()
+        );
+        assert!(
+            bulk_full_block_results_with(
+                |kind, _| match kind {
+                    24 => Ok(token.to_vec()),
+                    25 => Ok([&[0u8][..], &token].concat()),
+                    _ => panic!(),
+                },
+                std::time::Duration::from_millis(20)
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn bulk_snapshot_decode_strict_identity_and_bounds() {
+        let mut body = vec![1, 0, 1, 2];
+        body.extend(1u32.to_le_bytes());
+        body.extend(0u32.to_le_bytes());
+        for s in ["exact-rule", "PersistentStore", r"C:\test.exe"] {
+            body.extend((s.len() as u16).to_le_bytes());
+            body.extend(s.as_bytes());
+        }
+        let rows = decode_bulk_full_block_results(&body).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].proof, FullBlockProof::Proven);
+        assert_eq!(rows[0].direction, 2);
+        assert_eq!(rows[0].id, "exact-rule");
+        assert_eq!(rows[0].source, "PersistentStore");
+        assert_eq!(rows[0].app, r"C:\test.exe");
+        for n in 0..body.len() {
+            assert!(decode_bulk_full_block_results(&body[..n]).is_err());
+        }
+        assert!(decode_bulk_full_block_results(&[0, 0]).unwrap().is_empty());
+        let mut bad = body.clone();
+        bad[2] = 3;
+        assert!(decode_bulk_full_block_results(&bad).is_err());
+        bad = body.clone();
+        bad[3] = 3;
+        assert!(decode_bulk_full_block_results(&bad).is_err());
+        bad = body.clone();
+        bad[8] = 1; // Profiles restricted; cannot be Proven
+        assert!(decode_bulk_full_block_results(&bad).is_err());
+        bad[2] = 0; // Same restriction is a valid non-full verdict
+        assert_eq!(
+            decode_bulk_full_block_results(&bad).unwrap()[0].proof,
+            FullBlockProof::NotFull
+        );
+        bad = body.clone();
+        bad[0] = 2;
+        bad.extend(&body[2..]);
+        assert!(decode_bulk_full_block_results(&bad).is_err());
+        bad = body.clone();
+        bad.push(0);
+        assert!(decode_bulk_full_block_results(&bad).is_err());
+        assert!(decode_bulk_full_block_results(&vec![0; 96 * 1024 + 1]).is_err());
+        assert!(decode_bulk_full_block_results(&[1, 1]).is_err());
     }
     #[test]
     fn tri_state_proofs_are_strict_and_invalid_is_indeterminate() {

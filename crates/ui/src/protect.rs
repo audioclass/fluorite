@@ -275,6 +275,9 @@ struct DirectionRules {
     external_full: bool,
     loading: bool,
     indeterminate: bool,
+    // Absolute validity survives a stalled policy worker.
+    proof_until: Option<Instant>,
+    full_until: Option<Instant>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DirectionLabel {
@@ -287,9 +290,20 @@ enum DirectionLabel {
 }
 impl DirectionRules {
     fn label(self, valid: bool, policy: Option<ProfilePolicy>, index: usize) -> DirectionLabel {
-        if self.loading {
+        self.label_at(valid, policy, index, Instant::now())
+    }
+    fn label_at(
+        self,
+        valid: bool,
+        policy: Option<ProfilePolicy>,
+        index: usize,
+        now: Instant,
+    ) -> DirectionLabel {
+        if self.indeterminate || self.proof_until.is_some_and(|until| now >= until) {
+            DirectionLabel::Unknown
+        } else if self.loading {
             DirectionLabel::Loading
-        } else if !valid || self.indeterminate {
+        } else if !valid {
             DirectionLabel::Unknown
         } else if (self.external_full || self.owned && self.owned_candidate)
             && policy.is_some_and(|p| p.all_enabled)
@@ -666,8 +680,10 @@ fn quick_rules(
 // Native policy can take several seconds per selector. Never put this work on
 // the traffic/history lane. The latest demand wins, and the worker publishes
 // every individual result. It is idle when no policy UI is listening.
-const INVENTORY_FRESH: Duration = Duration::from_secs(15);
-const PROOF_FRESH: Duration = Duration::from_secs(45);
+const INVENTORY_REFRESH: Duration = Duration::from_secs(15);
+const INVENTORY_VALID: Duration = Duration::from_secs(23);
+const PROOF_REFRESH: Duration = Duration::from_secs(30);
+const PROOF_VALID: Duration = Duration::from_secs(45);
 const RETRY_PROOF: Duration = Duration::from_secs(8);
 #[derive(Clone)]
 struct PolicySnapshot {
@@ -721,15 +737,39 @@ fn visible_priority<'a>(
     visible.sort_by_key(|r| proofs.get(&rule_key(r)).map(|p| p.at));
     visible
 }
-fn proof_state<T: Copy>(proof: Option<&TimedProof<T>>) -> Option<T> {
-    proof
-        .filter(|p| p.at.elapsed() < PROOF_FRESH)
-        .map(|p| p.value)
+fn proof_due<T>(
+    proof: Option<&TimedProof<T>>,
+    now: Instant,
+    uncertain: impl FnOnce(&T) -> bool,
+) -> bool {
+    proof.is_none_or(|p| {
+        now.saturating_duration_since(p.at)
+            >= if uncertain(&p.value) {
+                RETRY_PROOF
+            } else {
+                PROOF_REFRESH
+            }
+    })
+}
+fn min_deadline(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        _ => None,
+    }
 }
 fn policy_summary(
     rows: &[model::RuleRow],
     proofs: &HashMap<String, TimedProof<model::FullBlockProof>>,
     owners: &HashMap<String, TimedProof<Option<model::DirectionalBlock>>>,
+) -> HashMap<String, [DirectionRules; 2]> {
+    policy_summary_at(rows, proofs, owners, Instant::now())
+}
+fn policy_summary_at(
+    rows: &[model::RuleRow],
+    proofs: &HashMap<String, TimedProof<model::FullBlockProof>>,
+    owners: &HashMap<String, TimedProof<Option<model::DirectionalBlock>>>,
+    now: Instant,
 ) -> HashMap<String, [DirectionRules; 2]> {
     use model::FullBlockProof::*;
     let mut summary = summary_rules(rows);
@@ -738,37 +778,172 @@ fn policy_summary(
             continue;
         };
         let d = &mut entry[(row.direction - 1) as usize];
-        match proof_state(proofs.get(&rule_key(row))) {
-            Some(Proven) => d.external_full = true,
-            Some(NotFull) => {}
-            Some(Indeterminate) => d.indeterminate = true,
+        match proofs.get(&rule_key(row)) {
             None => d.loading = true,
+            Some(p) if now >= p.at + PROOF_VALID => d.indeterminate = true,
+            Some(p) => match p.value {
+                Proven => {
+                    let deadline = p.at + PROOF_VALID;
+                    d.external_full = true;
+                    d.full_until = Some(d.full_until.map_or(deadline, |until| until.max(deadline)));
+                }
+                NotFull => d.proof_until = min_deadline(d.proof_until, Some(p.at + PROOF_VALID)),
+                Indeterminate => d.indeterminate = true,
+            },
         }
     }
     for (path, pair) in &mut summary {
         for (i, d) in pair.iter_mut().enumerate() {
+            let mut owner_until = None;
             if d.owned_candidate {
-                match proof_state(owners.get(path)) {
-                    Some(Some(owner)) => {
-                        d.owned = if i == 0 {
-                            owner.inbound
-                        } else {
-                            owner.outbound
-                        }
-                    }
-                    Some(None) => d.indeterminate = true,
+                match owners.get(path) {
                     None => d.loading = true,
+                    Some(p) if now >= p.at + PROOF_VALID => d.indeterminate = true,
+                    Some(p) => match p.value {
+                        Some(owner) => {
+                            d.owned = if i == 0 {
+                                owner.inbound
+                            } else {
+                                owner.outbound
+                            };
+                            owner_until = Some(p.at + PROOF_VALID);
+                        }
+                        None => d.indeterminate = true,
+                    },
                 }
             }
-            // A verified full deny settles the scope question, but never
-            // assume ownership; require a separate owner proof for markers.
-            if d.owned || d.external_full && !d.owned_candidate {
+            // A known full deny proves the direction; extra uncertain denies
+            // do not negate it. Ownership is separate, and a marker must have
+            // current proof before any owner-specific operation is exposed.
+            if d.owned {
                 d.loading = false;
                 d.indeterminate = false;
+                d.proof_until = owner_until;
+            } else if d.external_full && (!d.owned_candidate || owner_until.is_some()) {
+                d.loading = false;
+                d.indeterminate = false;
+                d.proof_until = min_deadline(d.full_until, owner_until);
+            } else {
+                d.proof_until = min_deadline(d.proof_until, owner_until);
             }
         }
     }
     summary
+}
+// Kind 23 is a complete bounded native scope snapshot. Reconcile its
+// exact identities against the separately read compact effective inventory;
+// never infer a verdict from absent selectors or a just-matching app name.
+type ScopeKey = (String, String, u32, String, u32, u32);
+fn compact_scope_key(row: &model::RuleRow) -> ScopeKey {
+    (
+        row.id.clone(),
+        row.source.clone(),
+        row.source_type,
+        row.app.to_ascii_lowercase(),
+        row.direction,
+        row.profiles,
+    )
+}
+fn bulk_scope_key(row: &model::FullBlockResultRow) -> ScopeKey {
+    (
+        row.id.clone(),
+        row.source.clone(),
+        row.source_type,
+        row.app.to_ascii_lowercase(),
+        row.direction,
+        row.profiles,
+    )
+}
+fn candidate_signature(rows: &[model::RuleRow]) -> Vec<String> {
+    let mut keys: Vec<_> = rows
+        .iter()
+        .filter(|r| {
+            r.enabled == 1 && r.action == 4 && matches!(r.direction, 1 | 2) && !r.app.is_empty()
+        })
+        .map(rule_key)
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+fn reconcile_bulk(
+    rows: &[model::RuleRow],
+    bulk: &[model::FullBlockResultRow],
+    at: Instant,
+) -> Option<HashMap<String, TimedProof<model::FullBlockProof>>> {
+    let mut compact = HashMap::new();
+    for row in rows.iter().filter(|r| {
+        r.enabled == 1 && r.action == 4 && matches!(r.direction, 1 | 2) && !r.app.is_empty()
+    }) {
+        // A duplicate exact identity cannot provide unambiguous scope proof.
+        if compact.insert(compact_scope_key(row), row).is_some() {
+            return None;
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut proofs = HashMap::new();
+    for result in bulk {
+        let key = bulk_scope_key(result);
+        if !seen.insert(key.clone()) {
+            return None;
+        }
+        let row = compact.get(&key)?;
+        // Partial-profile, package, or unsupported rows may also be returned.
+        // They are never promoted to app-wide proof.
+        if proof_candidate(row) {
+            proofs.insert(
+                rule_key(row),
+                TimedProof {
+                    value: result.proof,
+                    at,
+                },
+            );
+        }
+    }
+    if proofs.len() != rows.iter().filter(|r| proof_candidate(r)).count() {
+        return None;
+    }
+    Some(proofs)
+}
+const BULK_BACKOFF: Duration = Duration::from_secs(60);
+// The async job may occupy ten seconds even though its IPC polls are short.
+// Budget the subsequent inventory call too; never extend the old inventory
+// hard deadline just because a bulk job is still in progress.
+const BULK_JOB_MAX: Duration = Duration::from_secs(10);
+const INVENTORY_MARGIN: Duration = Duration::from_secs(4);
+fn bulk_inventory_ready(fetched: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(fetched) + BULK_JOB_MAX + INVENTORY_MARGIN < INVENTORY_VALID
+}
+#[derive(Default)]
+struct BulkGate {
+    // Unsupported/incomplete/transport failures do not hammer the broker.
+    retry_at: Option<Instant>,
+    // A permanent candidate mismatch uses exact verification until the
+    // compact candidate inventory actually changes, not every 15s.
+    rejected_signature: Option<Vec<String>>,
+}
+impl BulkGate {
+    fn can_attempt(&self, due: bool, signature: &[String], now: Instant) -> bool {
+        due && self.retry_at.is_none_or(|t| now >= t)
+            && self.rejected_signature.as_deref() != Some(signature)
+    }
+}
+fn policy_epoch_current(shared: &SharedPolicy, epoch: u64) -> bool {
+    let slot = shared.lock().unwrap();
+    slot.revision == epoch && !slot.blocked
+}
+fn publish_policy_snapshot(
+    shared: &SharedPolicy,
+    epoch: u64,
+    snapshot: PolicySnapshot,
+    ctx: &egui::Context,
+) -> bool {
+    let mut slot = shared.lock().unwrap();
+    if slot.revision != epoch || slot.blocked {
+        return false;
+    }
+    slot.snapshot = Some(Arc::new(snapshot));
+    ctx.request_repaint();
+    true
 }
 fn policy_worker(ctx: egui::Context, shared: &SharedPolicy) {
     let weak = Arc::downgrade(shared);
@@ -780,6 +955,8 @@ fn policy_worker(ctx: egui::Context, shared: &SharedPolicy) {
         let mut inventory_ok = false;
         let mut proofs: HashMap<String, TimedProof<model::FullBlockProof>> = HashMap::new();
         let mut owners = HashMap::new();
+        let mut bulk_gate = BulkGate::default();
+        let mut signature = Vec::new();
         while let Some(shared) = weak.upgrade() {
             let (wanted, active, epoch) = {
                 let slot = shared.lock().unwrap();
@@ -803,7 +980,7 @@ fn policy_worker(ctx: egui::Context, shared: &SharedPolicy) {
                 proofs.clear();
                 owners.clear();
             }
-            let refreshed = inventory_at.is_none_or(|at| at.elapsed() >= INVENTORY_FRESH);
+            let refreshed = inventory_at.is_none_or(|at| at.elapsed() >= INVENTORY_REFRESH);
             if refreshed {
                 let result = model::firewall_rules(model::PolicyStore::Effective);
                 profile = profile_policy();
@@ -824,9 +1001,11 @@ fn policy_worker(ctx: egui::Context, shared: &SharedPolicy) {
                         owners.clear();
                     }
                     retain_current_proofs(&new_rows, &mut proofs);
+                    signature = candidate_signature(&new_rows);
                     rows = new_rows;
                 } else {
                     rows.clear();
+                    signature.clear();
                     proofs.clear();
                     owners.clear();
                 }
@@ -838,32 +1017,24 @@ fn policy_worker(ctx: egui::Context, shared: &SharedPolicy) {
                 let next_rules = visible_priority(&rows, &wanted, &proofs);
                 // Verify ownership before exposing an operation on a marker.
                 let compact = summary_rules(&rows);
-                let owners_due = wanted.iter().find(|p| {
-                    compact
-                        .get(&p.to_ascii_lowercase())
-                        .is_some_and(|d| d.iter().any(|x| x.owned_candidate))
-                        && owners.get(&p.to_ascii_lowercase()).is_none_or(
-                            |v: &TimedProof<Option<model::DirectionalBlock>>| {
-                                v.at.elapsed()
-                                    >= if v.value.is_some() {
-                                        PROOF_FRESH
-                                    } else {
-                                        RETRY_PROOF
-                                    }
-                            },
-                        )
-                });
+                let now = Instant::now();
+                let owners_due = wanted
+                    .iter()
+                    .filter(|p| {
+                        compact
+                            .get(&p.to_ascii_lowercase())
+                            .is_some_and(|d| d.iter().any(|x| x.owned_candidate))
+                            && proof_due(owners.get(&p.to_ascii_lowercase()), now, Option::is_none)
+                    })
+                    .min_by_key(|p| {
+                        owners
+                            .get(&p.to_ascii_lowercase())
+                            .map(|v: &TimedProof<Option<model::DirectionalBlock>>| v.at)
+                    });
                 let mut due = next_rules.into_iter().filter(|r| {
-                    proofs
-                        .get(&rule_key(r))
-                        .is_none_or(|v: &TimedProof<model::FullBlockProof>| {
-                            v.at.elapsed()
-                                >= if v.value == model::FullBlockProof::Indeterminate {
-                                    RETRY_PROOF
-                                } else {
-                                    PROOF_FRESH
-                                }
-                        })
+                    proof_due(proofs.get(&rule_key(r)), now, |v| {
+                        *v == model::FullBlockProof::Indeterminate
+                    })
                 });
                 let mut due_rows = due.next().into_iter().cloned().collect::<Vec<_>>();
                 if let Some(first) = due_rows.first() {
@@ -877,23 +1048,98 @@ fn policy_worker(ctx: egui::Context, shared: &SharedPolicy) {
                 // Publish the new inventory (with Loading placeholders) before
                 // waiting for the potentially slow native scope request.
                 let publish = |proofs: &HashMap<_, _>, owners: &HashMap<_, _>| {
-                    let snapshot = Arc::new(PolicySnapshot {
-                        summary: policy_summary(&rows, proofs, owners),
-                        paths: exact_rule_paths(&rows),
-                        profile,
-                        fetched: inventory_at.unwrap(),
-                        ok: inventory_ok,
-                    });
-                    let mut slot = shared.lock().unwrap();
-                    if slot.revision == epoch && !slot.blocked {
-                        slot.snapshot = Some(snapshot);
-                        ctx.request_repaint();
-                    }
+                    publish_policy_snapshot(
+                        &shared,
+                        epoch,
+                        PolicySnapshot {
+                            summary: policy_summary(&rows, proofs, owners),
+                            paths: exact_rule_paths(&rows),
+                            profile,
+                            fetched: inventory_at.unwrap(),
+                            ok: inventory_ok,
+                        },
+                        &ctx,
+                    );
                 };
                 if refreshed || owners_due.is_some() || !due_rows.is_empty() {
                     publish(&proofs, &owners);
                 }
-                if let Some(path) = owners_due {
+                // A single eligible bulk refresh resolves all candidates,
+                // including hidden rows, at once. Only one in-flight request.
+                // If unavailable or mismatched, fall back to the existing
+                // visible exact-pair scheduler with hard expiry intact.
+                if bulk_gate.can_attempt(!due_rows.is_empty(), &signature, now) {
+                    let started = Instant::now();
+                    if !bulk_inventory_ready(inventory_at.unwrap(), started) {
+                        // Publish still-valid prior data, then refresh the
+                        // compact inventory before the slow bulk job. No
+                        // generation reset or proof lifetime extension.
+                        inventory_at = None;
+                        continue;
+                    }
+                    let result = model::bulk_full_block_results();
+                    let at = Instant::now();
+                    // A user action/review may have invalidated this epoch
+                    // during a slow native read. Do not publish it.
+                    if !policy_epoch_current(&shared, epoch) {
+                        continue;
+                    }
+                    match result {
+                        // The underlying job may have captured its snapshot
+                        // before the final poll: use the conservative start
+                        // timestamp for the new hard proof deadline.
+                        Ok(bulk) => match reconcile_bulk(&rows, &bulk, started) {
+                            Some(next) => {
+                                proofs = next;
+                                bulk_gate.retry_at = None;
+                                bulk_gate.rejected_signature = None;
+                                publish(&proofs, &owners);
+                            }
+                            None => {
+                                // Snapshot mismatch is evidence the current
+                                // compact inventory may be outdated. Re-read
+                                // once, then use exact fallback for this
+                                // candidate signature rather than looping.
+                                bulk_gate.rejected_signature = Some(signature.clone());
+                                proofs.clear();
+                                owners.clear();
+                                publish_policy_snapshot(
+                                    &shared,
+                                    epoch,
+                                    PolicySnapshot {
+                                        summary: HashMap::new(),
+                                        paths: HashMap::new(),
+                                        profile: None,
+                                        fetched: at,
+                                        ok: false,
+                                    },
+                                    &ctx,
+                                );
+                                inventory_at = None;
+                            }
+                        },
+                        Err(_) => {
+                            bulk_gate.retry_at = Some(at + BULK_BACKOFF);
+                            // On a failed renewal the due verdict is no longer
+                            // confirmed. Mark it unknown and schedule exact
+                            // verification immediately; absent first proofs
+                            // remain Loading until the fallback has answered.
+                            for proof in proofs.values_mut() {
+                                proof.value = model::FullBlockProof::Indeterminate;
+                                proof.at = at.checked_sub(RETRY_PROOF).unwrap_or(at);
+                            }
+                            publish(&proofs, &owners);
+                        }
+                    }
+                    continue;
+                }
+                let owner_first = owners_due.filter(|path| {
+                    due_rows.first().is_none_or(|row| {
+                        owners.get(&path.to_ascii_lowercase()).map(|p| p.at)
+                            <= proofs.get(&rule_key(row)).map(|p| p.at)
+                    })
+                });
+                if let Some(path) = owner_first {
                     let value =
                         model::directional_block(path, model::DirectionalOperation::Status).ok();
                     owners.insert(
@@ -960,7 +1206,7 @@ fn worker(
             let snapshot = shared.lock().unwrap().snapshot.clone();
             let policy = snapshot
                 .as_ref()
-                .filter(|s| s.ok && s.fetched.elapsed() < INVENTORY_FRESH + Duration::from_secs(8))
+                .filter(|s| s.ok && s.fetched.elapsed() < INVENTORY_VALID)
                 .map(|s| &s.summary);
             let profile = snapshot.as_ref().and_then(|s| s.profile);
             let rule_paths = snapshot.as_ref().map(|s| &s.paths);
@@ -1288,8 +1534,8 @@ impl ProtectView {
             let snapshot = slot
                 .snapshot
                 .clone()
-                .filter(|s| s.fetched.elapsed() < INVENTORY_FRESH + Duration::from_secs(8));
-            let pending = snapshot.is_none() || slot.blocked;
+                .filter(|s| s.fetched.elapsed() < INVENTORY_VALID);
+            let pending = slot.snapshot.is_none() || slot.blocked;
             (snapshot, pending)
         };
         let current = snapshot.as_ref().filter(|s| s.ok && !self.action_waiting);
@@ -2256,8 +2502,333 @@ mod direction_tests {
             assert_eq!(label(&proofs), expected);
         }
         proofs.get_mut(&rule_key(&row)).unwrap().at =
-            Instant::now() - PROOF_FRESH - Duration::from_secs(1);
-        assert_eq!(label(&proofs), DirectionLabel::Loading);
+            Instant::now() - PROOF_VALID - Duration::from_secs(1);
+        assert_eq!(label(&proofs), DirectionLabel::Unknown);
+    }
+
+    fn bulk_fixture(r: &model::RuleRow, proof: model::FullBlockProof) -> model::FullBlockResultRow {
+        model::FullBlockResultRow {
+            id: r.id.clone(),
+            source: r.source.clone(),
+            source_type: r.source_type,
+            app: r.app.clone(),
+            direction: r.direction,
+            profiles: r.profiles,
+            proof,
+        }
+    }
+
+    #[test]
+    fn bulk_exact_snapshot_reconciles_780_rules_and_warms_hidden_candidates() {
+        use model::FullBlockProof::*;
+        let now = Instant::now();
+        let mut rows: Vec<_> = (0..780)
+            .map(|i| {
+                let path = format!(r"C:\Example\app{i:04}.exe");
+                let mut r = rule(
+                    &path,
+                    if i % 2 == 0 { 1 } else { 2 },
+                    if i < 6 { 4 } else { 2 },
+                    0,
+                );
+                r.id = format!("rule-{i}");
+                r
+            })
+            .collect();
+        rows[6].action = 4;
+        rows[6].profiles = 2; // known extra scoped row
+        let mut bulk = rows[..6]
+            .iter()
+            .enumerate()
+            .map(|(i, r)| bulk_fixture(r, [Proven, NotFull, Indeterminate][i % 3]))
+            .collect::<Vec<_>>();
+        bulk.push(bulk_fixture(&rows[6], NotFull));
+        bulk[0].app = bulk[0].app.to_ascii_uppercase();
+        let signature = candidate_signature(&rows);
+        let gate = BulkGate::default();
+        assert!(
+            !gate.can_attempt(false, &signature, now),
+            "no native snapshot without visible due work"
+        );
+        let visible = vec![rows[0].app.clone()];
+        let owners = HashMap::new();
+        let proofs = HashMap::new();
+        let pending = policy_summary_at(&rows, &proofs, &owners, now);
+        assert_eq!(
+            pending[&rows[0].app.to_ascii_lowercase()][0].label_at(true, private(), 0, now),
+            DirectionLabel::Loading
+        );
+        assert_eq!(visible_priority(&rows, &visible, &proofs).len(), 1);
+        assert!(gate.can_attempt(true, &signature, now));
+        let proofs = reconcile_bulk(&rows, &bulk, now).expect("complete exact snapshot");
+        assert_eq!(
+            proofs.len(),
+            6,
+            "all six visible and hidden candidates warmed in one result"
+        );
+        let summary = policy_summary_at(&rows, &proofs, &owners, now);
+        for (i, r) in rows[..6].iter().enumerate() {
+            let d = summary[&r.app.to_ascii_lowercase()][(r.direction - 1) as usize];
+            assert_eq!(
+                d.label_at(true, private(), (r.direction - 1) as usize, now),
+                [
+                    DirectionLabel::Blocked,
+                    DirectionLabel::Custom,
+                    DirectionLabel::Unknown
+                ][i % 3]
+            );
+        }
+        assert!(!proof_due(
+            proofs.get(&rule_key(&rows[0])),
+            now + Duration::from_secs(10),
+            |v| *v == Indeterminate
+        ));
+        assert!(proof_due(
+            proofs.get(&rule_key(&rows[0])),
+            now + PROOF_REFRESH,
+            |v| *v == Indeterminate
+        ));
+        let d = summary[&rows[0].app.to_ascii_lowercase()][0];
+        assert_eq!(
+            d.label_at(true, private(), 0, now + PROOF_VALID),
+            DirectionLabel::Unknown
+        );
+        // Missing, altered source/type/direction, or duplicate result cannot
+        // be mistaken for a true scope result, even if basename matches.
+        let mut invalid = bulk.clone();
+        invalid.remove(0);
+        assert!(reconcile_bulk(&rows, &invalid, now).is_none());
+        let mut invalid = bulk.clone();
+        invalid[0].source_type ^= 1;
+        assert!(reconcile_bulk(&rows, &invalid, now).is_none());
+        let mut invalid = bulk.clone();
+        invalid[0].direction = 2;
+        assert!(reconcile_bulk(&rows, &invalid, now).is_none());
+        let mut invalid = bulk.clone();
+        invalid.push(invalid[0].clone());
+        assert!(reconcile_bulk(&rows, &invalid, now).is_none());
+        let mut over = bulk.clone();
+        over.push(bulk_fixture(
+            &rule(r"C:\Other\app0000.exe", 1, 4, 0),
+            Proven,
+        ));
+        assert!(reconcile_bulk(&rows, &over, now).is_none());
+        // A failed or incompatible snapshot cannot trigger a stream of
+        // repeated native bulk reads. Exact visible fallback remains possible.
+        let gate = BulkGate {
+            retry_at: Some(now + BULK_BACKOFF),
+            rejected_signature: None,
+        };
+        assert!(!gate.can_attempt(true, &signature, now + Duration::from_secs(8)));
+        assert!(gate.can_attempt(true, &signature, now + BULK_BACKOFF));
+        let gate = BulkGate {
+            retry_at: None,
+            rejected_signature: Some(signature.clone()),
+        };
+        assert!(!gate.can_attempt(true, &signature, now + Duration::from_secs(3600)));
+        rows[0].enabled = 0;
+        assert!(gate.can_attempt(true, &candidate_signature(&rows), now));
+    }
+
+    #[test]
+    fn slow_bulk_preflight_preserves_hard_inventory_margin_and_proof_age() {
+        let start = Instant::now();
+        assert!(bulk_inventory_ready(start - Duration::from_secs(8), start));
+        assert!(!bulk_inventory_ready(start - Duration::from_secs(9), start));
+        assert!(!bulk_inventory_ready(start - INVENTORY_REFRESH, start));
+        let row = rule(r"C:\Example\slow.exe", 1, 4, 0);
+        let finished = start + BULK_JOB_MAX;
+        let proofs = reconcile_bulk(
+            std::slice::from_ref(&row),
+            &[bulk_fixture(&row, model::FullBlockProof::Proven)],
+            start,
+        )
+        .unwrap();
+        let d = policy_summary_at(
+            std::slice::from_ref(&row),
+            &proofs,
+            &HashMap::new(),
+            finished,
+        )[&row.app.to_ascii_lowercase()][0];
+        assert_eq!(
+            d.label_at(true, private(), 0, finished),
+            DirectionLabel::Blocked
+        );
+        assert_eq!(
+            d.label_at(true, private(), 0, start + PROOF_VALID),
+            DirectionLabel::Unknown,
+            "ten-second polling duration must not extend the hard scope validity"
+        );
+        assert!(proof_due(
+            proofs.get(&rule_key(&row)),
+            start + PROOF_REFRESH,
+            |v| *v == model::FullBlockProof::Indeterminate
+        ));
+    }
+
+    #[test]
+    fn bulk_publish_rejects_snapshot_from_slow_previous_generation_or_action() {
+        let ctx = egui::Context::default();
+        let shared = Arc::new(Mutex::new(PolicySlot::default()));
+        let row = rule(r"C:\Example\app.exe", 1, 4, 0);
+        let now = Instant::now();
+        let proofs = reconcile_bulk(
+            std::slice::from_ref(&row),
+            &[bulk_fixture(&row, model::FullBlockProof::Proven)],
+            now,
+        )
+        .unwrap();
+        let snapshot = PolicySnapshot {
+            summary: policy_summary_at(std::slice::from_ref(&row), &proofs, &HashMap::new(), now),
+            paths: HashMap::new(),
+            profile: private(),
+            fetched: now,
+            ok: true,
+        };
+        assert!(publish_policy_snapshot(&shared, 0, snapshot.clone(), &ctx));
+        {
+            let mut slot = shared.lock().unwrap();
+            slot.revision = 1;
+            slot.snapshot = None;
+            slot.blocked = true;
+        }
+        assert!(!policy_epoch_current(&shared, 0));
+        assert!(!publish_policy_snapshot(&shared, 0, snapshot.clone(), &ctx));
+        assert!(!publish_policy_snapshot(&shared, 1, snapshot.clone(), &ctx));
+        assert!(shared.lock().unwrap().snapshot.is_none());
+        {
+            let mut slot = shared.lock().unwrap();
+            slot.blocked = false;
+            slot.revision = 2;
+        }
+        assert!(!publish_policy_snapshot(&shared, 1, snapshot.clone(), &ctx));
+        assert!(publish_policy_snapshot(&shared, 2, snapshot, &ctx));
+    }
+
+    #[test]
+    fn renew_before_expiry_preserves_badge_but_hard_deadline_is_enforced_without_worker() {
+        use model::FullBlockProof::*;
+        let path = r"C:\Example\steady.exe";
+        let row = rule(path, 1, 4, 0);
+        let key = rule_key(&row);
+        let now = Instant::now();
+        let at = now - PROOF_REFRESH;
+        let mut proofs = HashMap::from([(key.clone(), TimedProof { value: Proven, at })]);
+        let owners = HashMap::new();
+        let make = |proofs: &HashMap<_, _>, time| {
+            policy_summary_at(std::slice::from_ref(&row), proofs, &owners, time)
+                [&path.to_ascii_lowercase()][0]
+        };
+        assert!(proof_due(proofs.get(&key), now, |v| *v == Indeterminate));
+        let before = make(&proofs, now);
+        assert_eq!(
+            before.label_at(true, private(), 0, now),
+            DirectionLabel::Blocked
+        );
+        // Even if the worker is busy/rechecking, the previous still-valid
+        // summary may render immediately, but must expire by itself.
+        let limit = at + PROOF_VALID;
+        assert_eq!(
+            before.label_at(true, private(), 0, limit - Duration::from_millis(1)),
+            DirectionLabel::Blocked
+        );
+        assert_eq!(
+            before.label_at(true, private(), 0, limit),
+            DirectionLabel::Unknown
+        );
+        assert_eq!(
+            make(&proofs, limit).label_at(true, private(), 0, limit),
+            DirectionLabel::Unknown
+        );
+        // Simulate an unchanged proof arriving before the deadline.
+        let renewed = now + Duration::from_secs(2);
+        proofs.insert(
+            key.clone(),
+            TimedProof {
+                value: Proven,
+                at: renewed,
+            },
+        );
+        let after = make(&proofs, renewed);
+        assert_eq!(
+            after.label_at(true, private(), 0, limit),
+            DirectionLabel::Blocked
+        );
+        assert!(!proof_due(
+            proofs.get(&key),
+            renewed + Duration::from_secs(10),
+            |v| *v == Indeterminate
+        ));
+        // A new ambiguous/missing/failed proof invalidates immediately.
+        proofs.insert(
+            key.clone(),
+            TimedProof {
+                value: Indeterminate,
+                at: renewed,
+            },
+        );
+        assert_eq!(
+            make(&proofs, renewed).label_at(true, private(), 0, renewed),
+            DirectionLabel::Unknown
+        );
+        assert!(!proof_due(
+            proofs.get(&key),
+            renewed + RETRY_PROOF - Duration::from_millis(1),
+            |v| *v == Indeterminate
+        ));
+        assert!(proof_due(proofs.get(&key), renewed + RETRY_PROOF, |v| *v
+            == Indeterminate));
+        proofs.insert(
+            key,
+            TimedProof {
+                value: NotFull,
+                at: renewed,
+            },
+        );
+        let scoped = make(&proofs, renewed);
+        assert_eq!(
+            scoped.label_at(true, private(), 0, renewed),
+            DirectionLabel::Custom
+        );
+        assert_eq!(
+            scoped.label_at(true, private(), 0, renewed + PROOF_VALID),
+            DirectionLabel::Unknown
+        );
+    }
+
+    #[test]
+    fn positive_scope_and_ownership_have_independent_absolute_expiry() {
+        use model::FullBlockProof::Proven;
+        let path = r"C:\Example\managed.exe";
+        let mut row = rule(path, 1, 4, 0);
+        row.group = "fluorite-managed-test".into();
+        let now = Instant::now();
+        let proofs = HashMap::from([(
+            rule_key(&row),
+            TimedProof {
+                value: Proven,
+                at: now,
+            },
+        )]);
+        let owners = HashMap::from([(
+            path.to_ascii_lowercase(),
+            TimedProof {
+                value: Some(model::DirectionalBlock {
+                    inbound: false,
+                    outbound: false,
+                }),
+                at: now - Duration::from_secs(40),
+            },
+        )]);
+        let d = policy_summary_at(std::slice::from_ref(&row), &proofs, &owners, now)
+            [&path.to_ascii_lowercase()][0];
+        assert_eq!(d.label_at(true, private(), 0, now), DirectionLabel::Blocked);
+        assert!(!d.owned);
+        assert_eq!(
+            d.label_at(true, private(), 0, now + Duration::from_secs(5)),
+            DirectionLabel::Unknown,
+            "expired ownership verification cannot authorize an action on a marker"
+        );
     }
 
     #[test]
@@ -2772,6 +3343,34 @@ fn firewall_catalog_renders_while_native_inventory_is_stalled() {
         "policy loading must not change application viewport"
     );
     out.drop_without_applying_deltas();
+    // The last inventory is still current during the refresh interval,
+    // but a stalled read must yield Unknown at the absolute hard deadline.
+    {
+        let mut slot = shared.lock().unwrap();
+        let snapshot = Arc::make_mut(slot.snapshot.as_mut().unwrap());
+        snapshot.fetched = Instant::now() - INVENTORY_REFRESH;
+    }
+    let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        view.ui(ui);
+    });
+    assert!(view.data.as_ref().unwrap().policy_ok);
+    output.drop_without_applying_deltas();
+    {
+        let mut slot = shared.lock().unwrap();
+        let snapshot = Arc::make_mut(slot.snapshot.as_mut().unwrap());
+        snapshot.fetched = Instant::now() - INVENTORY_VALID;
+    }
+    let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        view.ui(ui);
+    });
+    assert!(!view.data.as_ref().unwrap().policy_ok);
+    assert!(view.data.as_ref().unwrap().apps.iter().all(|app| {
+        app.rules
+            .iter()
+            .all(|r| r.label(false, None, 0) == DirectionLabel::Unknown)
+    }));
+    assert!(output.shapes.iter().any(|s| has(&s.shape, "Unknown")));
+    output.drop_without_applying_deltas();
     view.refresh_policy();
     assert!(
         shared.lock().unwrap().snapshot.is_none(),
