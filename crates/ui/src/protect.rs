@@ -213,6 +213,8 @@ fn icon(path: &[u16]) -> Option<egui::ColorImage> {
 }
 struct Request {
     visible: Option<Vec<String>>,
+    action: Option<(String, model::DirectionalOperation)>,
+    force_policy: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RecentActivity {
@@ -254,13 +256,183 @@ fn classify_recent(recent: Option<&Apps>, key: &str) -> RecentActivity {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct DirectionRules {
+    allow_profiles: u32,
+    deny: bool,
+    conditional: bool,
+    owned_candidate: bool,
+    owned: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectionLabel {
+    Allowed,
+    Blocked,
+    Custom,
+    WindowsDefault,
+    Unknown,
+}
+impl DirectionRules {
+    fn label(self, valid: bool, policy: Option<ProfilePolicy>, index: usize) -> DirectionLabel {
+        if !valid {
+            DirectionLabel::Unknown
+        } else if self.owned && self.owned_candidate && policy.is_some_and(|p| p.all_enabled) {
+            DirectionLabel::Blocked
+        } else if self.deny || self.owned || self.conditional {
+            DirectionLabel::Custom
+        } else if let Some(p) = policy {
+            if !p.all_enabled || (index == 0 && p.block_all_inbound) {
+                DirectionLabel::Custom
+            } else if p.active & (self.allow_profiles | p.default_allow[index]) == p.active {
+                DirectionLabel::Allowed
+            } else if self.allow_profiles != 0 || p.default_allow[index] != 0 {
+                DirectionLabel::Custom
+            } else {
+                DirectionLabel::WindowsDefault
+            }
+        } else if self.allow_profiles != 0 {
+            // Without current profile information do not imply a permit.
+            DirectionLabel::Custom
+        } else {
+            DirectionLabel::WindowsDefault
+        }
+    }
+}
+impl DirectionLabel {
+    fn caption(self) -> &'static str {
+        match self {
+            Self::Allowed => "Allowed",
+            Self::Blocked => "Blocked",
+            Self::Custom => "Custom",
+            Self::WindowsDefault => "Windows default",
+            Self::Unknown => "Unknown",
+        }
+    }
+    fn color(self) -> Color32 {
+        match self {
+            Self::Allowed => MINT,
+            Self::Blocked => Color32::from_rgb(245, 125, 132),
+            Self::Custom => AMBER,
+            _ => MUTED,
+        }
+    }
+    fn explanation(self) -> &'static str {
+        match self {
+            Self::Allowed => {
+                "Allowed by current Windows defaults or existing app rules within their original scopes. Other Windows restrictions may still apply."
+            }
+            Self::Blocked => {
+                "Verified fluorite directional block; other Windows policy still applies."
+            }
+            Self::Custom => {
+                "Existing Windows restrictions or conditional rules. Review in Advanced."
+            }
+            Self::WindowsDefault => {
+                "No enabled exact-app rules in this direction. Windows default and general rules apply."
+            }
+            Self::Unknown => "Windows rule inventory is unavailable.",
+        }
+    }
+}
+fn summary_rules(rules: &[model::RuleRow]) -> HashMap<String, [DirectionRules; 2]> {
+    let mut summary = HashMap::<String, [DirectionRules; 2]>::new();
+    for r in rules.iter().filter(|r| r.enabled == 1) {
+        let idx = match r.direction {
+            1 => 0,
+            2 => 1,
+            _ => continue,
+        };
+        if r.app.is_empty() || !matches!(r.action, 2 | 4) {
+            continue;
+        }
+        let entry = &mut summary.entry(r.app.to_ascii_lowercase()).or_default()[idx];
+        if !r.package.is_empty() {
+            entry.conditional = true;
+        }
+        if r.action == 2 {
+            match r.profiles {
+                0 | 2147483647 => entry.allow_profiles |= 7,
+                1..=7 => entry.allow_profiles |= r.profiles,
+                _ => entry.conditional = true,
+            }
+        } else {
+            entry.deny = true;
+            // A marker alone proves nothing; verify exact ownership via broker.
+            entry.owned_candidate |=
+                r.group.starts_with("fluorite-managed-") || r.name.starts_with("fluorite-managed-");
+        }
+    }
+    summary
+}
+#[derive(Clone, Copy, Debug)]
+struct ProfilePolicy {
+    active: u32,
+    all_enabled: bool,
+    block_all_inbound: bool,
+    default_allow: [u32; 2],
+}
+fn profile_policy() -> Option<ProfilePolicy> {
+    use windows::Win32::{
+        Foundation::VARIANT_TRUE,
+        NetworkManagement::WindowsFirewall::*,
+        System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+            CoUninitialize,
+        },
+    };
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() }
+        }
+    }
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
+        let _apartment = Apartment;
+        let policy: INetFwPolicy2 =
+            CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER).ok()?;
+        let active = u32::try_from(policy.CurrentProfileTypes().ok()?).ok()?;
+        if !(1..=7).contains(&active) {
+            return None;
+        }
+        let mut p = ProfilePolicy {
+            active,
+            all_enabled: true,
+            block_all_inbound: false,
+            default_allow: [0; 2],
+        };
+        for mask in [1, 2, 4] {
+            if active & mask == 0 {
+                continue;
+            }
+            let profile = NET_FW_PROFILE_TYPE2(mask as i32);
+            p.all_enabled &= policy.get_FirewallEnabled(profile).ok()? == VARIANT_TRUE;
+            p.block_all_inbound |= policy.get_BlockAllInboundTraffic(profile).ok()? == VARIANT_TRUE;
+            for (i, action) in [
+                policy.get_DefaultInboundAction(profile).ok()?,
+                policy.get_DefaultOutboundAction(profile).ok()?,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if action == NET_FW_ACTION_ALLOW {
+                    p.default_allow[i] |= mask;
+                } else if action != NET_FW_ACTION_BLOCK {
+                    return None;
+                }
+            }
+        }
+        Some(p)
+    }
+}
 struct App {
     row: AppRow,
     path: String,
     meta: Meta,
     graph: Option<Graph>,
     activity: RecentActivity,
-    rules: [usize; 4],
+    rules: [DirectionRules; 2],
+    traffic_listed: bool,
 }
 struct Response {
     apps: Vec<App>,
@@ -269,30 +441,104 @@ struct Response {
     observed: u64,
     complete: u64,
     policy_ok: bool,
+    profile: Option<ProfilePolicy>,
     end: i64,
+}
+struct WorkerReply {
+    data: Result<Response, String>,
+    action_completed: bool,
+    action_error: Option<String>,
 }
 fn matches_search(app: &App, needle: &str) -> bool {
     needle.is_empty()
         || app.row.key.to_lowercase().contains(needle)
         || app.meta.title.to_lowercase().contains(needle)
 }
+fn exact_rule_paths(rules: &[model::RuleRow]) -> HashMap<String, String> {
+    rules
+        .iter()
+        .filter_map(|r| {
+            let path = &r.app;
+            let b = path.as_bytes();
+            // Pure lexical filter; the broker independently performs all validation.
+            if r.enabled == 1
+                && r.package.is_empty()
+                && b.len() >= 7
+                && b.len() <= 1020
+                && b[0].is_ascii_alphabetic()
+                && &b[1..3] == b":\\"
+                && path.to_ascii_lowercase().ends_with(".exe")
+                && !path[3..].contains(':')
+                && !path.chars().any(char::is_control)
+            {
+                Some((path.to_ascii_lowercase(), path.clone()))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+fn add_rule_only_apps(
+    apps: &mut Vec<App>,
+    paths: &HashMap<String, String>,
+    rules: &HashMap<String, [DirectionRules; 2]>,
+    recent: Option<&Apps>,
+) {
+    let known: std::collections::HashSet<_> =
+        apps.iter().map(|a| a.path.to_ascii_lowercase()).collect();
+    for (key, path) in paths {
+        if known.contains(key) {
+            continue;
+        }
+        let row = AppRow {
+            key: format!("app:{path}"),
+            traffic: [0; 3],
+        };
+        apps.push(App {
+            activity: classify_recent(recent, &row.key),
+            row,
+            path: path.clone(),
+            meta: Meta {
+                title: name(path),
+                ..Default::default()
+            },
+            graph: None,
+            rules: rules.get(key).copied().unwrap_or_default(),
+            traffic_listed: false,
+        });
+    }
+}
 fn sort_apps(apps: &mut [App]) {
-    // Stable exact-path order; traffic updates never move a row to another page.
+    // Recent entries first; exact-path ordering within each continuous section.
     apps.sort_unstable_by(|a, b| {
-        a.path
-            .to_ascii_lowercase()
-            .cmp(&b.path.to_ascii_lowercase())
+        b.traffic_listed
+            .cmp(&a.traffic_listed)
+            .then_with(|| {
+                a.path
+                    .to_ascii_lowercase()
+                    .cmp(&b.path.to_ascii_lowercase())
+            })
             .then_with(|| a.path.cmp(&b.path))
     });
 }
-fn worker(ctx: egui::Context) -> (SyncSender<Request>, Receiver<Result<Response, String>>) {
+fn worker(ctx: egui::Context) -> (SyncSender<Request>, Receiver<WorkerReply>) {
     let (tx, rx) = mpsc::sync_channel::<Request>(1);
     let (out, results) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut cache: HashMap<String, Meta> = HashMap::new();
-        let mut policy: Option<(Instant, HashMap<String, [usize; 4]>)> = None;
+        let mut policy: Option<HashMap<String, [DirectionRules; 2]>> = None;
         let mut policy_at: Option<Instant> = None;
+        let mut rule_paths = HashMap::new();
+        let mut profile = None;
         while let Ok(req) = rx.recv() {
+            let action_error = req.action.as_ref().and_then(|(path, op)| {
+                model::directional_block(path, *op)
+                    .err()
+                    .map(|e| e.to_string())
+            });
+            if req.force_policy || req.action.is_some() {
+                policy_at = None;
+            }
             let mut fetch = || -> Result<Response, String> {
                 let (state, end) = model::live_state().map_err(|e| e.to_string())?;
                 if state != LiveState::Available {
@@ -307,21 +553,13 @@ fn worker(ctx: egui::Context) -> (SyncSender<Request>, Receiver<Result<Response,
                     policy = model::firewall_rules(model::PolicyStore::Effective)
                         .ok()
                         .map(|rules| {
-                            let mut summary = HashMap::new();
-                            for r in rules.iter().filter(|r| r.enabled == 1) {
-                                let idx = match (r.direction, r.action) {
-                                    (1, 4) => 0,
-                                    (1, 2) => 1,
-                                    (2, 4) => 2,
-                                    (2, 2) => 3,
-                                    _ => continue,
-                                };
-                                let entry =
-                                    summary.entry(r.app.to_ascii_lowercase()).or_insert([0; 4]);
-                                entry[idx] += 1;
-                            }
-                            (Instant::now(), summary)
+                            rule_paths = exact_rule_paths(&rules);
+                            summary_rules(&rules)
                         });
+                    if policy.is_none() {
+                        rule_paths.clear();
+                    }
+                    profile = profile_policy();
                 }
                 let unknown = list
                     .rows
@@ -341,9 +579,9 @@ fn worker(ctx: egui::Context) -> (SyncSender<Request>, Receiver<Result<Response,
                         });
                         let rules = policy
                             .as_ref()
-                            .and_then(|(_, p)| p.get(&path.to_ascii_lowercase()))
+                            .and_then(|p| p.get(&path.to_ascii_lowercase()))
                             .copied()
-                            .unwrap_or([0; 4]);
+                            .unwrap_or_default();
                         Some(App {
                             activity: classify_recent(recent.as_ref(), &row.key),
                             row,
@@ -351,9 +589,13 @@ fn worker(ctx: egui::Context) -> (SyncSender<Request>, Receiver<Result<Response,
                             meta,
                             graph: None,
                             rules,
+                            traffic_listed: true,
                         })
                     })
                     .collect();
+                if let Some(rules) = &policy {
+                    add_rule_only_apps(&mut apps, &rule_paths, rules, recent.as_ref());
+                }
                 sort_apps(&mut apps);
                 // Never request more than the visible rows (or an initial viewport).
                 // A slow/disconnected collector terminates the detail pass immediately.
@@ -384,6 +626,13 @@ fn worker(ctx: egui::Context) -> (SyncSender<Request>, Receiver<Result<Response,
                         cache.insert(a.row.key.clone(), metadata(&a.path));
                     }
                     a.meta = cache[&a.row.key].clone();
+                    if a.rules.iter().any(|r| r.owned_candidate)
+                        && let Ok(owned) =
+                            model::directional_block(&a.path, model::DirectionalOperation::Status)
+                    {
+                        a.rules[0].owned = owned.inbound;
+                        a.rules[1].owned = owned.outbound;
+                    }
                     if graph_ok {
                         match model::graph(end.saturating_sub(40), end, 1, &a.row.selector()) {
                             Ok(graph) => a.graph = Some(graph),
@@ -398,10 +647,18 @@ fn worker(ctx: egui::Context) -> (SyncSender<Request>, Receiver<Result<Response,
                     observed: list.observed,
                     complete: list.complete,
                     policy_ok: policy.is_some(),
+                    profile,
                     end,
                 })
             };
-            if out.send(fetch()).is_err() {
+            if out
+                .send(WorkerReply {
+                    data: fetch(),
+                    action_completed: req.action.is_some(),
+                    action_error,
+                })
+                .is_err()
+            {
                 break;
             }
             ctx.request_repaint();
@@ -417,7 +674,7 @@ pub enum Navigation {
 }
 pub struct ProtectView {
     tx: Option<SyncSender<Request>>,
-    rx: Option<Receiver<Result<Response, String>>>,
+    rx: Option<Receiver<WorkerReply>>,
     waiting: bool,
     next: Instant,
     data: Option<Response>,
@@ -426,8 +683,9 @@ pub struct ProtectView {
     activity_filter: Option<RecentActivity>,
     visible: Vec<String>,
     selected: Option<String>,
-    block: Option<AppBlockView>,
-    directions: Option<DirectionView>,
+    action_waiting: bool,
+    action_error: Option<String>,
+    force_policy: bool,
     textures: HashMap<String, egui::TextureHandle>,
     demo: bool,
 }
@@ -460,7 +718,8 @@ impl ProtectView {
                         },
                         graph,
                         activity: RecentActivity::Observed,
-                        rules: [0, 0, 0, 0],
+                        rules: [DirectionRules::default(); 2],
+                        traffic_listed: true,
                     }
                 })
                 .collect::<Vec<_>>();
@@ -471,6 +730,12 @@ impl ProtectView {
                 complete: 300,
                 apps,
                 policy_ok: true,
+                profile: Some(ProfilePolicy {
+                    active: 2,
+                    all_enabled: true,
+                    block_all_inbound: false,
+                    default_allow: [0, 2],
+                }),
                 end: s.end,
             }
         });
@@ -485,37 +750,70 @@ impl ProtectView {
             activity_filter: None,
             visible: Vec::new(),
             selected: None,
-            block: None,
-            directions: None,
+            action_waiting: false,
+            action_error: None,
+            force_policy: false,
             textures: HashMap::new(),
             demo,
+        }
+    }
+    pub fn refresh_policy(&mut self) {
+        self.force_policy = true;
+        self.next = Instant::now();
+        if let Some(d) = &mut self.data {
+            d.policy_ok = false;
         }
     }
     pub fn ui(&mut self, ui: &mut egui::Ui) -> Navigation {
         if let Some(rx) = &self.rx
             && let Ok(v) = rx.try_recv()
         {
-            self.waiting = false;
-            match v {
-                Ok(d) => {
+            if v.action_completed {
+                self.action_waiting = false;
+                self.action_error = v.action_error;
+            } else {
+                self.waiting = false;
+            }
+            match v.data {
+                Ok(mut d) => {
+                    if self.force_policy {
+                        d.policy_ok = false;
+                    }
                     self.data = Some(d);
                     self.error = None
                 }
-                Err(e) => self.error = Some(e),
+                Err(e) => {
+                    self.error = Some(e);
+                    if let Some(d) = &mut self.data {
+                        d.policy_ok = false;
+                    }
+                }
             }
         }
         if !self.waiting
+            && !self.action_waiting
             && Instant::now() >= self.next
             && let Some(tx) = &self.tx
         {
             self.waiting = tx
                 .try_send(Request {
                     visible: self.data.as_ref().map(|_| self.visible.clone()),
+                    action: None,
+                    force_policy: self.force_policy,
                 })
                 .is_ok();
+            if self.waiting {
+                self.force_policy = false;
+            }
             self.next = Instant::now() + Duration::from_secs(3);
         }
         let mut nav = Navigation::None;
+        if self.action_waiting {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(muted("Updating firewall…"));
+            });
+        }
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(text("Firewall").size(27.0).strong());
@@ -532,10 +830,15 @@ impl ProtectView {
             ui.label(RichText::new(format!("Last available data · {e}")).color(AMBER));
         }
         let mut chosen = None;
-        let mut block_intent = false;
+        if let Some(e) = &self.action_error {
+            ui.label(RichText::new(format!("Could not change firewall rule: {e}")).color(AMBER));
+        }
+        let mut requested = None;
+        let mut advanced = None;
+        let busy = self.action_waiting;
         panel().show(ui,|ui|{
             ui.horizontal(|ui|{
-                ui.label(text("Recently active applications").size(19.0).strong());
+                ui.label(text("Applications").size(19.0).strong());
                 ui.label(muted("Traffic in last 5 minutes").size(12.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                     if ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search executable / known title").desired_width(220.0)).changed(){self.next=Instant::now();}
@@ -554,7 +857,7 @@ impl ProtectView {
                 let needle = self.search.trim().to_lowercase();
                 let rows: Vec<_> = d.apps.iter().filter(|a| matches_search(a,&needle) && self.activity_filter.is_none_or(|state| a.activity==state)).collect();
                 ui.columns(5, |cols| {
-                    for (col, heading) in cols.iter_mut().zip(["APPLICATION","INBOUND RULES","OUTBOUND RULES","RECENT TRAFFIC","ACTION"]) {
+                    for (col, heading) in cols.iter_mut().zip(["APPLICATION","INBOUND","OUTBOUND","RECENT TRAFFIC","DETAILS"]) {
                         let tooltip = if heading == "RECENT TRAFFIC" { "Includes localhost activity; graph shows the last 40 seconds." } else { "Select an application to see its details." }; col.label(muted(heading).size(11.0).strong()).on_hover_text(tooltip);
                     }
                 });
@@ -589,15 +892,21 @@ impl ProtectView {
                                                 ui.add(egui::Label::new(RichText::new(a.activity.label()).size(10.0).color(if a.activity==RecentActivity::Observed { MINT } else { MUTED })).wrap_mode(egui::TextWrapMode::Truncate)).on_hover_text(a.activity.label());
                                             });
                                         });
-                                        chips(&mut cols[1],d.policy_ok,a.rules[0],a.rules[1]);
-                                        chips(&mut cols[2],d.policy_ok,a.rules[2],a.rules[3]);
+                                        for (i, col) in cols[1..3].iter_mut().enumerate() {
+                                            let label = a.rules[i].label(d.policy_ok,d.profile,i);
+                                            if let Some(choice) = direction_menu(col, i, label, a.rules[i].owned, !busy && d.policy_ok && !self.demo) {
+                                                match choice {
+                                                    DirectionChoice::Operation(op) => requested = Some((a.path.clone(), op)),
+                                                    DirectionChoice::Advanced => advanced = Some(a.path.clone()),
+                                                }
+                                            }
+                                        }
                                         cols[3].vertical(|ui|{
                                             spark(ui,a.graph.as_ref());
-                                            ui.label(muted(format!("↓ {}  ↑ {}",size(a.row.traffic[1]),size(a.row.traffic[0]))).size(10.0));
+                                            if a.traffic_listed { ui.label(muted(format!("Down {}  Up {}",size(a.row.traffic[1]),size(a.row.traffic[0]))).size(10.0)); } else { ui.label(muted("No recent sample").size(10.0)); }
                                         });
                                         cols[4].vertical(|ui| {
-                                            if ui.button("Block…").clicked(){chosen=Some(a.path.clone());block_intent=true;}
-                                            if ui.button("Allow / review").clicked(){chosen=Some(a.path.clone());}
+                                            if ui.button("Details").clicked(){chosen=Some(a.path.clone());}
                                         });
                                     });
                                 });
@@ -617,16 +926,29 @@ impl ProtectView {
 
             }else{ui.spinner();ui.label(muted("Reading applications and effective policy…"));}
         });
+        if let Some(action) = requested {
+            // Submit at selection time; never defer a firewall mutation until
+            // the user returns to this tab. A full queue is visible, not retried.
+            if self.tx.as_ref().is_some_and(|tx| {
+                tx.try_send(Request {
+                    visible: Some(self.visible.clone()),
+                    action: Some(action),
+                    force_policy: true,
+                })
+                .is_ok()
+            }) {
+                self.action_waiting = true;
+                self.action_error = None;
+            } else {
+                self.action_error = Some("Busy; choose the action again.".into());
+            }
+            ui.ctx().request_repaint();
+        }
+        if let Some(path) = advanced {
+            nav = Navigation::Rules(Some(path));
+        }
         if let Some(path) = chosen {
-            self.selected = Some(path.clone());
-            let mut b = AppBlockView::new(path.clone(), self.demo);
-            b.confirm = block_intent;
-            self.block = Some(b);
-            self.directions = Some(DirectionView::new(
-                path.clone(),
-                ui.ctx().clone(),
-                self.demo,
-            ));
+            self.selected = Some(path);
         }
         if let Some(path) = self.selected.clone() {
             let mut open = true;
@@ -645,14 +967,6 @@ impl ProtectView {
                         if !a.meta.company.is_empty() {
                             ui.label(muted(format!("{} · {}", a.meta.company, a.meta.version)));
                         }
-                    }
-                    if self.directions.as_mut().is_some_and(|d| d.ui(ui)) {
-                        ui.add_space(8.0);
-                    }
-                    if self.directions.as_ref().is_none_or(|d| d.state.is_none())
-                        && self.block.as_mut().is_some_and(|b| b.ui(ui))
-                    {
-                        nav = Navigation::Rules(Some(path.clone()));
                     }
                     if ui
                         .button("Recent destinations for this application")
@@ -673,39 +987,59 @@ impl ProtectView {
                     }
                 });
             if !open || !matches!(nav, Navigation::None) {
-                self.block = None;
-                self.directions = None;
                 self.selected = None;
             }
         }
         nav
     }
 }
-fn chips(ui: &mut egui::Ui, valid: bool, block: usize, allow: usize) {
-    if !valid {
-        ui.label(muted("Unknown"));
-        return;
-    }
-    if block == 0 && allow == 0 {
-        ui.label(muted("No specific rule").size(12.0));
-        return;
-    }
-    ui.horizontal_wrapped(|ui| {
-        if block > 0 {
-            ui.label(
-                RichText::new(format!("{block} block"))
-                    .color(AMBER)
-                    .size(12.0),
-            );
-        }
-        if allow > 0 {
-            ui.label(
-                RichText::new(format!("{allow} allow"))
-                    .color(MINT)
-                    .size(12.0),
-            );
-        }
+enum DirectionChoice {
+    Operation(model::DirectionalOperation),
+    Advanced,
+}
+fn direction_menu(
+    ui: &mut egui::Ui,
+    index: usize,
+    label: DirectionLabel,
+    owned: bool,
+    enabled: bool,
+) -> Option<DirectionChoice> {
+    use model::DirectionalOperation as Op;
+    let mut choice = None;
+    let trigger = RichText::new(format!("{}  ▾", label.caption()))
+        .color(label.color())
+        .strong()
+        .size(12.0);
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.scope(|ui| {
+            let tint = label.color();
+            let style = ui.style_mut();
+            style.visuals.widgets.inactive.bg_fill = tint.gamma_multiply(0.12);
+            style.visuals.widgets.inactive.weak_bg_fill = tint.gamma_multiply(0.14);
+            style.visuals.widgets.hovered.bg_fill = tint.gamma_multiply(0.24);
+            style.visuals.widgets.hovered.weak_bg_fill = tint.gamma_multiply(0.24);
+        ui.menu_button(trigger, |ui| {
+            let block = if index == 0 { Op::BlockInbound } else { Op::BlockOutbound };
+            let allow = if index == 0 { Op::UnblockInbound } else { Op::UnblockOutbound };
+            if owned {
+                if ui.button("Allow (restore permissions)").on_hover_text("Remove only fluorite's directional block. Existing Windows rules are unchanged.").clicked() {
+                    choice = Some(DirectionChoice::Operation(allow)); ui.close();
+                }
+            } else {
+                if ui.button("Block").on_hover_text("Block this application's selected direction on all profiles.").clicked() {
+                    choice = Some(DirectionChoice::Operation(block)); ui.close();
+                }
+                if matches!(label, DirectionLabel::Custom | DirectionLabel::WindowsDefault) && ui.button("Review existing permissions").clicked() {
+                    choice = Some(DirectionChoice::Advanced); ui.close();
+                }
+            }
+            if ui.button("Advanced rules").clicked() {
+                choice = Some(DirectionChoice::Advanced); ui.close();
+            }
+        }).response.on_hover_text(label.explanation());
+        });
     });
+    choice
 }
 fn spark(ui: &mut egui::Ui, g: Option<&Graph>) {
     let (r, _) = ui.allocate_exact_size(Vec2::new(112.0, 27.0), egui::Sense::hover());
@@ -764,118 +1098,6 @@ fn executable_metadata_is_local_and_bounded() {
     }
 }
 
-struct DirectionView {
-    tx: Option<SyncSender<model::DirectionalOperation>>,
-    rx: Option<Receiver<Result<model::DirectionalBlock, String>>>,
-    state: Option<model::DirectionalBlock>,
-    pending: Option<model::DirectionalOperation>,
-    busy: bool,
-    error: Option<String>,
-    demo: bool,
-}
-impl DirectionView {
-    fn new(path: String, ctx: egui::Context, demo: bool) -> Self {
-        let (tx, rx) = if demo {
-            (None, None)
-        } else {
-            let (tx, rx) = mpsc::sync_channel(1);
-            let (out, results) = mpsc::sync_channel(1);
-            std::thread::spawn(move || {
-                while let Ok(op) = rx.recv() {
-                    let result = model::directional_block(&path, op).map_err(|e| e.to_string());
-                    if out.send(result).is_err() {
-                        break;
-                    }
-                    ctx.request_repaint();
-                }
-            });
-            (Some(tx), Some(results))
-        };
-        let mut v = Self {
-            tx,
-            rx,
-            state: demo.then_some(model::DirectionalBlock {
-                inbound: false,
-                outbound: false,
-            }),
-            pending: None,
-            busy: false,
-            error: None,
-            demo,
-        };
-        v.submit(model::DirectionalOperation::Status);
-        v
-    }
-    fn submit(&mut self, op: model::DirectionalOperation) {
-        if !self.busy
-            && !self.demo
-            && let Some(tx) = &self.tx
-            && tx.try_send(op).is_ok()
-        {
-            self.busy = true;
-            self.error = None;
-        }
-    }
-    fn ui(&mut self, ui: &mut egui::Ui) -> bool {
-        if let Some(r) = self.rx.as_ref().and_then(|r| r.try_recv().ok()) {
-            self.busy = false;
-            match r {
-                Ok(v) => {
-                    self.state = Some(v);
-                    self.error = None
-                }
-                Err(e) => {
-                    self.state = None;
-                    self.error = Some(e)
-                }
-            }
-        }
-        let Some(s) = self.state else {
-            if self.busy {
-                ui.spinner();
-                ui.label(muted("Checking per-direction rules…"));
-            } else {
-                ui.label(muted(
-                    "Direction-specific controls unavailable; use existing rule review.",
-                ));
-            }
-            return false;
-        };
-        panel().show(ui,|ui|{
-            ui.label(text("Connection controls").size(16.0).strong());
-            ui.label(muted("Block creates an exact app-wide block in that direction. Remove block removes only fluorite’s own rule. Other Windows rules and default policy still apply."));
-            for (label,blocked,block,remove) in [
-                ("Inbound",s.inbound,model::DirectionalOperation::BlockInbound,model::DirectionalOperation::UnblockInbound),
-                ("Outbound",s.outbound,model::DirectionalOperation::BlockOutbound,model::DirectionalOperation::UnblockOutbound),
-            ] {
-                ui.horizontal(|ui|{
-                    ui.label(text(label).strong());
-                    ui.label(RichText::new(if blocked{"fluorite block"}else{"No fluorite block"}).color(if blocked{AMBER}else{MUTED}));
-                    if ui.add_enabled(!self.busy&&!self.demo,egui::Button::new(if blocked{"Remove block"}else{"Block…"})).clicked(){
-                        self.pending=Some(if blocked{remove}else{block});
-                    }
-                });
-            }
-            if let Some(op)=self.pending{
-                let label=match op{model::DirectionalOperation::BlockInbound=>"Block all inbound connections for this executable?",
-                    model::DirectionalOperation::BlockOutbound=>"Block all outbound connections for this executable?",
-                    model::DirectionalOperation::UnblockInbound=>"Remove fluorite's inbound block for this executable?",
-                    model::DirectionalOperation::UnblockOutbound=>"Remove fluorite's outbound block for this executable?",
-                    _=>"Read status?"};
-                ui.label(RichText::new(label).color(AMBER));
-                ui.horizontal(|ui|{
-                    if ui.add_enabled(!self.busy,egui::Button::new("Confirm")).clicked(){self.pending=None;self.submit(op);}
-                    if ui.button("Cancel").clicked(){self.pending=None;}
-                });
-            }
-            if self.busy {ui.spinner();}
-            if let Some(e)=&self.error{ui.label(RichText::new(e).color(AMBER));}
-            if ui.add_enabled(!self.busy&&!self.demo,egui::Button::new("Refresh direction status")).clicked(){self.submit(model::DirectionalOperation::Status);}
-        });
-        true
-    }
-}
-
 #[cfg(test)]
 #[test]
 fn protect_continuous_scroll_and_search_keep_exact_identity() {
@@ -897,7 +1119,8 @@ fn protect_continuous_scroll_and_search_keep_exact_identity() {
                 },
                 graph: None,
                 activity: RecentActivity::Unknown,
-                rules: [0; 4],
+                rules: [DirectionRules::default(); 2],
+                traffic_listed: true,
             }
         })
         .collect();
@@ -969,4 +1192,252 @@ fn recent_activity_never_infers_closed_or_missing_traffic() {
         RecentActivity::Unknown
     );
     assert_eq!(classify_recent(None, "app:absent"), RecentActivity::Unknown);
+}
+
+#[cfg(test)]
+mod direction_tests {
+    use super::*;
+    use model::RuleRow;
+    fn rule(path: &str, direction: u32, action: u32, profiles: u32) -> RuleRow {
+        RuleRow {
+            id: String::new(),
+            name: String::new(),
+            source: String::new(),
+            group: String::new(),
+            app: path.into(),
+            package: String::new(),
+            source_type: 1,
+            enabled: 1,
+            direction,
+            action,
+            profiles,
+            editable: false,
+        }
+    }
+    fn private() -> Option<ProfilePolicy> {
+        Some(ProfilePolicy {
+            active: 2,
+            all_enabled: true,
+            block_all_inbound: false,
+            default_allow: [0, 2],
+        })
+    }
+    #[test]
+    fn separate_protocol_profile_rules_become_one_app_direction() {
+        let path = r"C:\Program Files\Example\app.exe";
+        let other = r"C:\Program Files (x86)\Example\app.exe";
+        let mut rules = vec![
+            rule(path, 1, 2, 2),
+            rule(path, 1, 2, 2),
+            rule(path, 1, 2, 4),
+            rule(path, 1, 2, 4),
+            rule(other, 1, 4, 2),
+        ];
+        let summary = summary_rules(&rules);
+        let d = summary[&path.to_ascii_lowercase()];
+        assert_eq!(d[0].label(true, private(), 0), DirectionLabel::Allowed);
+        assert_eq!(d[1].label(true, private(), 1), DirectionLabel::Allowed);
+        assert_eq!(d[0].label(false, private(), 0), DirectionLabel::Unknown);
+        assert_eq!(d[0].label(true, None, 0), DirectionLabel::Custom);
+        let domain = Some(ProfilePolicy {
+            active: 1,
+            all_enabled: true,
+            block_all_inbound: false,
+            default_allow: [0, 1],
+        });
+        assert_eq!(d[0].label(true, domain, 0), DirectionLabel::Custom);
+        rules.push(rule(path, 1, 4, 2));
+        assert_eq!(
+            summary_rules(&rules)[&path.to_ascii_lowercase()][0].label(true, private(), 0),
+            DirectionLabel::Custom
+        );
+    }
+    #[test]
+    fn owned_block_must_be_verified_and_restore_preserves_remaining_restrictions() {
+        let path = r"C:\Example\app.exe";
+        let mut owned = rule(path, 1, 4, 0);
+        owned.group = "fluorite-managed-test".into();
+        let ordinary = rule(path, 1, 2, 2);
+        let foreign = rule(path, 1, 4, 4);
+        let mut d = summary_rules(&[owned.clone(), ordinary.clone(), foreign.clone()])
+            [&path.to_ascii_lowercase()][0];
+        assert_eq!(d.label(true, private(), 0), DirectionLabel::Custom);
+        d.owned = true;
+        assert_eq!(d.label(true, private(), 0), DirectionLabel::Blocked);
+        let d = summary_rules(&[ordinary.clone(), foreign])[&path.to_ascii_lowercase()][0];
+        assert_eq!(d.label(true, private(), 0), DirectionLabel::Custom);
+        let d = summary_rules(&[ordinary])[&path.to_ascii_lowercase()][0];
+        assert_eq!(d.label(true, private(), 0), DirectionLabel::Allowed);
+        assert_eq!(
+            DirectionRules::default().label(true, private(), 0),
+            DirectionLabel::WindowsDefault
+        );
+    }
+    #[test]
+    fn inconsistent_profiles_and_block_all_inbound_are_not_green() {
+        let rules = DirectionRules {
+            allow_profiles: 2,
+            ..Default::default()
+        };
+        let multiple = Some(ProfilePolicy {
+            active: 6,
+            all_enabled: true,
+            block_all_inbound: false,
+            default_allow: [0, 6],
+        });
+        assert_eq!(rules.label(true, multiple, 0), DirectionLabel::Custom);
+        let block_all = Some(ProfilePolicy {
+            block_all_inbound: true,
+            ..private().unwrap()
+        });
+        assert_eq!(rules.label(true, block_all, 0), DirectionLabel::Custom);
+        let disabled = Some(ProfilePolicy {
+            all_enabled: false,
+            ..private().unwrap()
+        });
+        assert_eq!(rules.label(true, disabled, 0), DirectionLabel::Custom);
+    }
+
+    #[test]
+    fn blocked_application_stays_listed_without_recent_traffic() {
+        let path = r"C:\Example\app.exe";
+        let rules = vec![
+            rule(path, 1, 4, 0),
+            rule(path, 2, 4, 0),
+            rule(r"C:\Other\other.exe", 1, 2, 2),
+        ];
+        let paths = exact_rule_paths(&rules);
+        let summary = summary_rules(&rules);
+        let mut apps = Vec::new();
+        add_rule_only_apps(&mut apps, &paths, &summary, None);
+        assert_eq!(apps.len(), 2);
+        assert!(apps.iter().all(|a| !a.traffic_listed));
+        let app = apps.iter().find(|a| a.path == path).unwrap();
+        assert_eq!(app.activity, RecentActivity::Unknown);
+        assert!(matches_search(app, "app.exe"));
+        add_rule_only_apps(&mut apps, &paths, &summary, None);
+        assert_eq!(apps.len(), 2);
+    }
+
+    // Exercise the actual menu with pointer events, not just the mapping.
+    #[test]
+    fn inline_dropdown_selects_exact_direction_without_modal() {
+        use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+        fn text_pos(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<Pos2> {
+            fn find(shape: &egui::Shape, text: &str) -> Option<Pos2> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text().starts_with(text) => {
+                        Some(t.pos + t.galley.rect.center().to_vec2())
+                    }
+                    egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, text)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|s| find(&s.shape, text))
+        }
+        fn frame(
+            ctx: &egui::Context,
+            index: usize,
+            label: DirectionLabel,
+            owned: bool,
+            events: Vec<Event>,
+        ) -> (egui::FullOutput, Option<DirectionChoice>) {
+            let mut choice = None;
+            let output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600., 400.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    choice = direction_menu(ui, index, label, owned, true);
+                },
+            );
+            (output, choice)
+        }
+        for (index, label, owned, menu, expected) in [
+            (
+                0,
+                DirectionLabel::Allowed,
+                false,
+                "Block",
+                model::DirectionalOperation::BlockInbound,
+            ),
+            (
+                1,
+                DirectionLabel::Allowed,
+                false,
+                "Block",
+                model::DirectionalOperation::BlockOutbound,
+            ),
+            (
+                0,
+                DirectionLabel::Blocked,
+                true,
+                "Allow (restore permissions)",
+                model::DirectionalOperation::UnblockInbound,
+            ),
+            (
+                1,
+                DirectionLabel::Blocked,
+                true,
+                "Allow (restore permissions)",
+                model::DirectionalOperation::UnblockOutbound,
+            ),
+        ] {
+            let ctx = egui::Context::default();
+            let click = |pos| {
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]
+            };
+            let (out, _) = frame(&ctx, index, label, owned, vec![]);
+            let trigger = text_pos(&out.shapes, label.caption()).expect("visible menu trigger");
+            out.drop_without_applying_deltas();
+            let (out, choice) = frame(&ctx, index, label, owned, click(trigger));
+            assert!(choice.is_none());
+            out.drop_without_applying_deltas();
+            let (out, _) = frame(&ctx, index, label, owned, vec![]);
+            let item = text_pos(&out.shapes, menu).expect("visible menu choice");
+            out.drop_without_applying_deltas();
+            let (out, choice) = frame(&ctx, index, label, owned, click(item));
+            assert!(matches!(choice, Some(DirectionChoice::Operation(op)) if op == expected));
+            out.drop_without_applying_deltas();
+        }
+    }
+    #[test]
+    #[ignore = "read-only Windows profile inspection"]
+    fn live_profile_read_is_available() {
+        let p = profile_policy().expect("read active Windows profile");
+        assert!((1..=7).contains(&p.active));
+        println!("{p:?}");
+        if let Ok(path) = std::env::var("FLUORITE_READ_ONLY_TEST_APP") {
+            let rows =
+                model::firewall_rules(model::PolicyStore::Effective).expect("read effective rules");
+            let summary = summary_rules(&rows);
+            let d = summary
+                .get(&path.to_ascii_lowercase())
+                .copied()
+                .expect("exact app rules");
+            println!(
+                "Selected application inbound={:?}, outbound={:?}",
+                d[0].label(true, Some(p), 0),
+                d[1].label(true, Some(p), 1)
+            );
+            assert_eq!(d[0].label(true, Some(p), 0), DirectionLabel::Allowed);
+            assert_eq!(d[1].label(true, Some(p), 1), DirectionLabel::Allowed);
+        }
+    }
 }

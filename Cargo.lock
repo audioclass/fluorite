@@ -1046,6 +1046,7 @@ dependencies = [
  "eframe",
  "fluorite-ipc",
  "wgpu",
+ "windows",
  "windows-sys 0.61.2",
 ]
 

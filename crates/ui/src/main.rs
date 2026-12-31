@@ -939,6 +939,9 @@ impl Fluorite {
                 if self.advanced_rules {
                     if ui.button("← Applications").clicked() {
                         self.advanced_rules = false;
+                        if let Some(protect) = &mut self.protect {
+                            protect.refresh_policy();
+                        }
                     }
                     self.firewall
                         .get_or_insert_with(|| FirewallView::new(demo))
@@ -1359,7 +1362,11 @@ impl eframe::App for Fluorite {
             .inner_margin(16.0)
             .show(ui, |ui| {
                 self.topbar(ui);
-                ui.add_space(if self.page == Page::Traffic { 6.0 } else { 14.0 });
+                ui.add_space(if self.page == Page::Traffic {
+                    6.0
+                } else {
+                    14.0
+                });
                 let body_height = ui.available_height();
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
