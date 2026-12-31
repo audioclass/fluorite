@@ -11,14 +11,15 @@ use windows_sys::Win32::{
     },
 };
 
-const PAGE_SIZE: usize = 12;
+const INITIAL_ROWS: usize = 12;
+const VISIBLE_LIMIT: usize = 24;
 const META_LIMIT: usize = 192;
 #[derive(Clone, Default)]
-struct Meta {
-    title: String,
-    version: String,
-    company: String,
-    icon: Option<egui::ColorImage>,
+pub(super) struct Meta {
+    pub(super) title: String,
+    pub(super) version: String,
+    pub(super) company: String,
+    pub(super) icon: Option<egui::ColorImage>,
 }
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -61,7 +62,7 @@ fn local_exe(path: &str) -> bool {
     }
     std::fs::metadata(path).is_ok_and(|m| m.is_file())
 }
-fn metadata(path: &str) -> Meta {
+pub(super) fn metadata(path: &str) -> Meta {
     let mut m = Meta {
         title: name(path),
         ..Default::default()
@@ -211,28 +212,86 @@ fn icon(path: &[u16]) -> Option<egui::ColorImage> {
     }
 }
 struct Request {
-    search: String,
-    page: usize,
+    visible: Option<Vec<String>>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecentActivity {
+    Observed,
+    NoneAttributed,
+    Unknown,
+}
+impl RecentActivity {
+    const ALL: [(Option<Self>, &'static str); 4] = [
+        (None, "All"),
+        (Some(Self::Observed), "Traffic in 40s"),
+        (Some(Self::NoneAttributed), "No traffic attributed in 40s"),
+        (Some(Self::Unknown), "Unknown activity"),
+    ];
+    fn label(self) -> &'static str {
+        match self {
+            Self::Observed => "Traffic in last 40s",
+            Self::NoneAttributed => "No traffic attributed in 40s",
+            Self::Unknown => "Recent activity unknown",
+        }
+    }
+}
+fn classify_recent(recent: Option<&Apps>, key: &str) -> RecentActivity {
+    let Some(recent) = recent else {
+        return RecentActivity::Unknown;
+    };
+    let row = recent.rows.iter().find(|r| r.key == key);
+    if row.is_some_and(|r| r.traffic != [0; 3]) {
+        RecentActivity::Observed
+    } else if recent.complete == 40
+        && recent.observed == 40
+        && (row.is_some() || recent.other == [0; 3])
+    {
+        // This only asserts nothing was attributed to the exact path; unknown
+        // identity traffic and process state remain independent.
+        RecentActivity::NoneAttributed
+    } else {
+        RecentActivity::Unknown
+    }
+}
+
 struct App {
     row: AppRow,
     path: String,
     meta: Meta,
     graph: Option<Graph>,
+    activity: RecentActivity,
     rules: [usize; 4],
 }
 struct Response {
     apps: Vec<App>,
-    total: usize,
+    unlisted: [u64; 3],
+    unknown: [u64; 3],
+    observed: u64,
+    complete: u64,
     policy_ok: bool,
     end: i64,
+}
+fn matches_search(app: &App, needle: &str) -> bool {
+    needle.is_empty()
+        || app.row.key.to_lowercase().contains(needle)
+        || app.meta.title.to_lowercase().contains(needle)
+}
+fn sort_apps(apps: &mut [App]) {
+    // Stable exact-path order; traffic updates never move a row to another page.
+    apps.sort_unstable_by(|a, b| {
+        a.path
+            .to_ascii_lowercase()
+            .cmp(&b.path.to_ascii_lowercase())
+            .then_with(|| a.path.cmp(&b.path))
+    });
 }
 fn worker(ctx: egui::Context) -> (SyncSender<Request>, Receiver<Result<Response, String>>) {
     let (tx, rx) = mpsc::sync_channel::<Request>(1);
     let (out, results) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut cache: HashMap<String, Meta> = HashMap::new();
-        let mut policy: Option<(Instant, Vec<model::RuleRow>)> = None;
+        let mut policy: Option<(Instant, HashMap<String, [usize; 4]>)> = None;
+        let mut policy_at: Option<Instant> = None;
         while let Ok(req) = rx.recv() {
             let mut fetch = || -> Result<Response, String> {
                 let (state, end) = model::live_state().map_err(|e| e.to_string())?;
@@ -242,72 +301,102 @@ fn worker(ctx: egui::Context) -> (SyncSender<Request>, Receiver<Result<Response,
                 let end = end.ok_or("Awaiting finalized traffic")?;
                 let list =
                     model::apps(end.saturating_sub(300), end, 1).map_err(|e| e.to_string())?;
-                if policy
-                    .as_ref()
-                    .is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(15))
-                {
+                let recent = model::apps(end.saturating_sub(40), end, 1).ok();
+                if policy_at.is_none_or(|t| t.elapsed() > Duration::from_secs(15)) {
+                    policy_at = Some(Instant::now());
                     policy = model::firewall_rules(model::PolicyStore::Effective)
                         .ok()
-                        .map(|p| (Instant::now(), p));
+                        .map(|rules| {
+                            let mut summary = HashMap::new();
+                            for r in rules.iter().filter(|r| r.enabled == 1) {
+                                let idx = match (r.direction, r.action) {
+                                    (1, 4) => 0,
+                                    (1, 2) => 1,
+                                    (2, 4) => 2,
+                                    (2, 2) => 3,
+                                    _ => continue,
+                                };
+                                let entry =
+                                    summary.entry(r.app.to_ascii_lowercase()).or_insert([0; 4]);
+                                entry[idx] += 1;
+                            }
+                            (Instant::now(), summary)
+                        });
                 }
-                let needle = req.search.to_lowercase();
-                let rows = list
+                let unknown = list
+                    .rows
+                    .iter()
+                    .find(|row| row.selector() == AppSelector::Unknown)
+                    .map_or([0; 3], |r| r.traffic);
+                let mut apps: Vec<_> = list
                     .rows
                     .into_iter()
-                    .filter(|r| matches!(r.selector(), AppSelector::Path(_)))
-                    .filter(|r| {
-                        needle.is_empty()
-                            || r.key.to_lowercase().contains(&needle)
-                            || cache
-                                .get(&r.key)
-                                .is_some_and(|m| m.title.to_lowercase().contains(&needle))
+                    .filter_map(|row| {
+                        let AppSelector::Path(path) = row.selector() else {
+                            return None;
+                        };
+                        let meta = cache.get(&row.key).cloned().unwrap_or_else(|| Meta {
+                            title: name(&path),
+                            ..Default::default()
+                        });
+                        let rules = policy
+                            .as_ref()
+                            .and_then(|(_, p)| p.get(&path.to_ascii_lowercase()))
+                            .copied()
+                            .unwrap_or([0; 4]);
+                        Some(App {
+                            activity: classify_recent(recent.as_ref(), &row.key),
+                            row,
+                            path,
+                            meta,
+                            graph: None,
+                            rules,
+                        })
                     })
-                    .collect::<Vec<_>>();
-                let total = rows.len();
-                let mut apps = Vec::new();
-                for row in rows
-                    .into_iter()
-                    .skip(req.page.saturating_mul(PAGE_SIZE))
-                    .take(PAGE_SIZE)
-                {
-                    let AppSelector::Path(path) = row.selector() else {
+                    .collect();
+                sort_apps(&mut apps);
+                // Never request more than the visible rows (or an initial viewport).
+                // A slow/disconnected collector terminates the detail pass immediately.
+                let mut graph_ok = true;
+                let mut work_left = VISIBLE_LIMIT;
+                for (i, a) in apps.iter_mut().enumerate() {
+                    if work_left == 0 {
+                        break;
+                    }
+                    let visible = req
+                        .visible
+                        .as_ref()
+                        .map_or(i < INITIAL_ROWS, |rows| rows.iter().any(|p| p == &a.path));
+                    if !visible {
                         continue;
-                    };
-                    if !cache.contains_key(&row.key) {
+                    }
+                    work_left -= 1;
+                    if !cache.contains_key(&a.row.key) {
                         if cache.len() >= META_LIMIT {
-                            cache.clear();
+                            // Retain the current catalog to avoid wholesale cache churn.
+                            cache.retain(|key, _| {
+                                req.visible.as_ref().is_some_and(|rows| {
+                                    rows.iter()
+                                        .any(|p| key.strip_prefix("app:") == Some(p.as_str()))
+                                })
+                            });
                         }
-                        cache.insert(row.key.clone(), metadata(&path));
+                        cache.insert(a.row.key.clone(), metadata(&a.path));
                     }
-                    let meta = cache[&row.key].clone();
-                    let graph = model::graph(end.saturating_sub(40), end, 1, &row.selector()).ok();
-                    let mut rules = [0; 4];
-                    if let Some((_, p)) = &policy {
-                        for r in p
-                            .iter()
-                            .filter(|r| r.enabled == 1 && r.app.eq_ignore_ascii_case(&path))
-                        {
-                            let idx = match (r.direction, r.action) {
-                                (1, 4) => 0,
-                                (1, 2) => 1,
-                                (2, 4) => 2,
-                                (2, 2) => 3,
-                                _ => continue,
-                            };
-                            rules[idx] += 1;
+                    a.meta = cache[&a.row.key].clone();
+                    if graph_ok {
+                        match model::graph(end.saturating_sub(40), end, 1, &a.row.selector()) {
+                            Ok(graph) => a.graph = Some(graph),
+                            Err(_) => graph_ok = false,
                         }
                     }
-                    apps.push(App {
-                        row,
-                        path,
-                        meta,
-                        graph,
-                        rules,
-                    });
                 }
                 Ok(Response {
                     apps,
-                    total,
+                    unlisted: list.other,
+                    unknown,
+                    observed: list.observed,
+                    complete: list.complete,
                     policy_ok: policy.is_some(),
                     end,
                 })
@@ -320,9 +409,11 @@ fn worker(ctx: egui::Context) -> (SyncSender<Request>, Receiver<Result<Response,
     });
     (tx, results)
 }
+
 pub enum Navigation {
     None,
     Rules(Option<String>),
+    Destinations(String, String),
 }
 pub struct ProtectView {
     tx: Option<SyncSender<Request>>,
@@ -332,7 +423,8 @@ pub struct ProtectView {
     data: Option<Response>,
     error: Option<String>,
     search: String,
-    page: usize,
+    activity_filter: Option<RecentActivity>,
+    visible: Vec<String>,
     selected: Option<String>,
     block: Option<AppBlockView>,
     directions: Option<DirectionView>,
@@ -367,12 +459,16 @@ impl ProtectView {
                             ..Default::default()
                         },
                         graph,
+                        activity: RecentActivity::Observed,
                         rules: [0, 0, 0, 0],
                     }
                 })
                 .collect::<Vec<_>>();
             Response {
-                total: apps.len(),
+                unlisted: [0; 3],
+                unknown: [0; 3],
+                observed: 300,
+                complete: 300,
                 apps,
                 policy_ok: true,
                 end: s.end,
@@ -386,7 +482,8 @@ impl ProtectView {
             data,
             error: None,
             search: String::new(),
-            page: 0,
+            activity_filter: None,
+            visible: Vec::new(),
             selected: None,
             block: None,
             directions: None,
@@ -413,8 +510,7 @@ impl ProtectView {
         {
             self.waiting = tx
                 .try_send(Request {
-                    search: self.search.clone(),
-                    page: self.page,
+                    visible: self.data.as_ref().map(|_| self.visible.clone()),
                 })
                 .is_ok();
             self.next = Instant::now() + Duration::from_secs(3);
@@ -440,52 +536,87 @@ impl ProtectView {
         panel().show(ui,|ui|{
             ui.horizontal(|ui|{
                 ui.label(text("Recently active applications").size(19.0).strong());
-                ui.label(muted("Last 5 minutes").size(12.0));
+                ui.label(muted("Traffic in last 5 minutes").size(12.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                    if ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search apps").desired_width(220.0)).changed(){self.page=0;self.next=Instant::now();}
+                    if ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search executable / known title").desired_width(220.0)).changed(){self.next=Instant::now();}
                 });
             });
             ui.label(muted("Rule indicators show exact app-specific effective-store rules, not a guarantee of connectivity. Select an app to review or change its rules.").size(12.0));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(muted("ACTIVITY").size(11.0).strong());
+                for (state,label) in RecentActivity::ALL {
+                    ui.selectable_value(&mut self.activity_filter,state,label);
+                }
+            });
+            ui.label(muted("40s activity is measured attribution, not whether the executable is running or closed.").size(11.0));
             ui.add_space(8.0);
             if let Some(d)=&self.data{
                 if !d.policy_ok{ui.label(RichText::new("Effective rules unavailable").color(AMBER));}
                 if self.textures.len()>META_LIMIT{self.textures.clear();}
-                let width=ui.available_width();
-                egui::Grid::new("protect-grid").striped(true).num_columns(5).spacing([18.0,7.0]).min_col_width((width-130.0).max(250.0)/5.0).show(ui,|ui|{
-                    for heading in ["APPLICATION","INBOUND RULES","OUTBOUND RULES","RECENT TRAFFIC","ACTION"]{ui.label(muted(heading).size(11.0).strong());}ui.end_row();
-                    for a in &d.apps{
-                        let selected=self.selected.as_deref()==Some(&a.path);
-                        ui.horizontal(|ui|{
-                            if let Some(image)=&a.meta.icon{
-                                let key=a.path.clone();
-                                let texture=self.textures.entry(key.clone()).or_insert_with(||ui.ctx().load_texture(key,image.clone(),egui::TextureOptions::LINEAR));
-                                ui.image((texture.id(),Vec2::splat(29.0)));
-                            }else{
-                                let(r,_)=ui.allocate_exact_size(Vec2::splat(29.0),egui::Sense::hover());
-                                let tint=app_color(&a.path);ui.painter().rect_filled(r,7.0,tint.gamma_multiply(0.18));
-                                ui.painter().text(r.center(),egui::Align2::CENTER_CENTER,a.meta.title.chars().next().unwrap_or('?').to_uppercase().to_string(),FontId::proportional(17.0),tint);
-                            }
-                            ui.vertical(|ui|{
-                                if ui.add(egui::Button::selectable(selected,&a.meta.title).wrap_mode(egui::TextWrapMode::Truncate)).on_hover_text(&a.path).clicked(){chosen=Some(a.path.clone())}
-                                ui.label(muted(if a.meta.version.is_empty(){name(&a.path)}else{a.meta.version.clone()}).size(11.0));
-                            });
-                        });
-                        chips(ui,d.policy_ok,a.rules[0],a.rules[1]);
-                        chips(ui,d.policy_ok,a.rules[2],a.rules[3]);
-                        ui.vertical(|ui|{
-                            spark(ui,a.graph.as_ref());
-                            ui.label(muted(format!("↓ {}   ↑ {}",size(a.row.traffic[1]),size(a.row.traffic[0]))).size(10.0));
-                        });
-                        ui.horizontal(|ui| { if ui.button("Block…").clicked(){chosen=Some(a.path.clone());block_intent=true;} else if ui.button("Allow / review").clicked(){chosen=Some(a.path.clone());} });
-                        ui.end_row();
+                let needle = self.search.trim().to_lowercase();
+                let rows: Vec<_> = d.apps.iter().filter(|a| matches_search(a,&needle) && self.activity_filter.is_none_or(|state| a.activity==state)).collect();
+                ui.columns(5, |cols| {
+                    for (col, heading) in cols.iter_mut().zip(["APPLICATION","INBOUND RULES","OUTBOUND RULES","RECENT TRAFFIC","ACTION"]) {
+                        col.label(muted(heading).size(11.0).strong());
                     }
                 });
-                ui.horizontal(|ui|{
-                    ui.label(muted(format!("{} applications · page {}",d.total,self.page+1)));
-                    if ui.add_enabled(self.page>0,egui::Button::new("Previous")).clicked(){self.page-=1;self.next=Instant::now()}
-                    if ui.add_enabled((self.page+1)*PAGE_SIZE<d.total,egui::Button::new("Next")).clicked(){self.page+=1;self.next=Instant::now()}
-                    ui.label(muted(format!("Latest sample: {}s ago",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs().saturating_sub(d.end as u64))).size(11.0));
-                });
+                ui.separator();
+                let mut visible = Vec::new();
+                if rows.is_empty() {
+                    ui.label(muted(if d.apps.is_empty() {"No listed applications with recent observed traffic."} else {"No retained applications match this search."}));
+                } else {
+                    egui::ScrollArea::vertical().id_salt("protect-scroll").max_height(520.0)
+                    .show_rows(ui, 58.0, rows.len(), |ui, range| {
+                        for i in range {
+                            let a = rows[i];
+                            if visible.len() < VISIBLE_LIMIT {visible.push(a.path.clone());}
+                            let selected=self.selected.as_deref()==Some(&a.path);
+                            ui.push_id(&a.path, |ui| {
+                                ui.allocate_ui(Vec2::new(ui.available_width(),58.0), |ui| {
+                                    ui.columns(5, |cols| {
+                                        cols[0].horizontal(|ui|{
+                                            if let Some(image)=&a.meta.icon{
+                                                let key=a.path.clone();
+                                                let texture=self.textures.entry(key.clone()).or_insert_with(||ui.ctx().load_texture(key,image.clone(),egui::TextureOptions::LINEAR));
+                                                ui.image((texture.id(),Vec2::splat(29.0)));
+                                            }else{
+                                                let(r,_)=ui.allocate_exact_size(Vec2::splat(29.0),egui::Sense::hover());
+                                                let tint=app_color(&a.path);ui.painter().rect_filled(r,7.0,tint.gamma_multiply(0.18));
+                                                ui.painter().text(r.center(),egui::Align2::CENTER_CENTER,a.meta.title.chars().next().unwrap_or('?').to_uppercase().to_string(),FontId::proportional(17.0),tint);
+                                            }
+                                            ui.vertical(|ui|{
+                                                if ui.add(egui::Button::selectable(selected,&a.meta.title).wrap_mode(egui::TextWrapMode::Truncate)).on_hover_text(&a.path).clicked(){chosen=Some(a.path.clone())}
+                                                let detail=if a.meta.version.is_empty(){name(&a.path)}else{a.meta.version.clone()};
+                                                ui.add(egui::Label::new(muted(&detail).size(11.0)).wrap_mode(egui::TextWrapMode::Truncate)).on_hover_text(detail);
+                                                ui.add(egui::Label::new(RichText::new(a.activity.label()).size(10.0).color(if a.activity==RecentActivity::Observed { MINT } else { MUTED })).wrap_mode(egui::TextWrapMode::Truncate)).on_hover_text(a.activity.label());
+                                            });
+                                        });
+                                        chips(&mut cols[1],d.policy_ok,a.rules[0],a.rules[1]);
+                                        chips(&mut cols[2],d.policy_ok,a.rules[2],a.rules[3]);
+                                        cols[3].vertical(|ui|{
+                                            spark(ui,a.graph.as_ref());
+                                            ui.label(muted(format!("↓ {}  ↑ {}",size(a.row.traffic[1]),size(a.row.traffic[0]))).size(10.0));
+                                        });
+                                        cols[4].vertical(|ui| {
+                                            if ui.button("Block…").clicked(){chosen=Some(a.path.clone());block_intent=true;}
+                                            if ui.button("Allow / review").clicked(){chosen=Some(a.path.clone());}
+                                        });
+                                    });
+                                });
+                            });
+                        }
+                    });
+                }
+                if visible != self.visible {
+                    self.visible = visible;
+                    self.next = Instant::now();
+                }
+                ui.label(muted(format!("{} of {} retained applications · {}s observed, {}s verified", rows.len(), d.apps.len(), d.observed, d.complete)).size(12.0));
+                if d.unlisted != [0;3] || d.unknown != [0;3] {
+                    ui.label(RichText::new(format!("Other unlisted: {} · Unknown attribution: {}", connections::total_size(d.unlisted), connections::total_size(d.unknown))).color(AMBER).size(11.0));
+                }
+                ui.label(muted(format!("Latest sample: {}s ago · process running/closed state not checked",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs().saturating_sub(d.end as u64))).size(11.0));
+
             }else{ui.spinner();ui.label(muted("Reading applications and effective policy…"));}
         });
         if let Some(path) = chosen {
@@ -524,6 +655,17 @@ impl ProtectView {
                         && self.block.as_mut().is_some_and(|b| b.ui(ui))
                     {
                         nav = Navigation::Rules(Some(path.clone()));
+                    }
+                    if ui
+                        .button("Recent destinations for this application")
+                        .clicked()
+                    {
+                        let title = self
+                            .data
+                            .as_ref()
+                            .and_then(|d| d.apps.iter().find(|a| a.path == path))
+                            .map_or_else(|| name(&path), |a| a.meta.title.clone());
+                        nav = Navigation::Destinations(path.clone(), title);
                     }
                     if ui
                         .button("Review existing rules for this application")
@@ -572,6 +714,13 @@ fn spark(ui: &mut egui::Ui, g: Option<&Graph>) {
     let p = ui.painter_at(r);
     p.rect_filled(r, 4.0, ELEVATED);
     let Some(g) = g else {
+        p.text(
+            r.center(),
+            egui::Align2::CENTER_CENTER,
+            "Detail pending",
+            FontId::proportional(10.0),
+            MUTED,
+        );
         return;
     };
     let max = g
@@ -727,4 +876,99 @@ impl DirectionView {
         });
         true
     }
+}
+
+#[cfg(test)]
+#[test]
+fn protect_continuous_scroll_and_search_keep_exact_identity() {
+    let ctx = egui::Context::default();
+    let mut view = ProtectView::new(ctx.clone(), true);
+    let mut apps: Vec<_> = (0..100)
+        .rev()
+        .map(|n| {
+            let path = format!(r"C:\Example\app{n:03}.exe");
+            App {
+                row: AppRow {
+                    key: format!("app:{path}"),
+                    traffic: [10, 20, 3],
+                },
+                path,
+                meta: Meta {
+                    title: format!("Example {n:03}"),
+                    ..Default::default()
+                },
+                graph: None,
+                activity: RecentActivity::Unknown,
+                rules: [0; 4],
+            }
+        })
+        .collect();
+    sort_apps(&mut apps);
+    assert!(apps[0].path.ends_with("app000.exe"));
+    assert!(apps[99].path.ends_with("app099.exe"));
+    view.data.as_mut().unwrap().apps = apps;
+    let output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(850.0, 640.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            assert!(matches!(view.ui(ui), Navigation::None));
+        },
+    );
+    assert!(!output.shapes.is_empty());
+    assert!(!view.visible.is_empty());
+    assert!(view.visible.len() <= VISIBLE_LIMIT);
+    assert_eq!(view.data.as_ref().unwrap().apps.len(), 100);
+    output.drop_without_applying_deltas();
+    view.search = "app099".into();
+    let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        view.ui(ui);
+    });
+    assert_eq!(view.visible, [r"C:\Example\app099.exe"]);
+    output.drop_without_applying_deltas();
+    view.search = "Example 007".into();
+    let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        view.ui(ui);
+    });
+    assert_eq!(view.visible, [r"C:\Example\app007.exe"]);
+    output.drop_without_applying_deltas();
+}
+
+#[cfg(test)]
+#[test]
+fn recent_activity_never_infers_closed_or_missing_traffic() {
+    let mut a = Apps {
+        resolution: 1,
+        observed: 40,
+        complete: 39,
+        total: [10, 20, 1],
+        other: [0; 3],
+        rows: vec![AppRow {
+            key: "app:C:\\Example\\observed.exe".into(),
+            traffic: [10, 20, 1],
+        }],
+    };
+    assert_eq!(
+        classify_recent(Some(&a), &a.rows[0].key),
+        RecentActivity::Observed
+    );
+    assert_eq!(
+        classify_recent(Some(&a), "app:absent"),
+        RecentActivity::Unknown
+    );
+    a.complete = 40;
+    assert_eq!(
+        classify_recent(Some(&a), "app:absent"),
+        RecentActivity::NoneAttributed
+    );
+    a.other = [1, 0, 1];
+    assert_eq!(
+        classify_recent(Some(&a), "app:absent"),
+        RecentActivity::Unknown
+    );
+    assert_eq!(classify_recent(None, "app:absent"), RecentActivity::Unknown);
 }

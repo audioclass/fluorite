@@ -217,6 +217,7 @@ pub struct LiveStats {
 #[derive(Default)]
 struct Published {
     snapshot: Option<Arc<Recent>>,
+    preview: Option<Arc<crate::preview::Snapshot>>,
     last_end: Option<i64>,
     unavailable: bool,
     generation: u64,
@@ -389,12 +390,13 @@ impl LivePipe {
                         if let Some(reply) = protocol::dispatch_settings(settings.as_ref(), &req) {
                             return reply;
                         }
-                        let (snapshot, last_end, unavailable, generation) = {
+                        let (snapshot, preview, last_end, unavailable, generation) = {
                             let published = snapshots
                                 .lock()
                                 .map_err(|_| io::Error::other("Publisher unavailable"))?;
                             (
                                 published.snapshot.clone(),
+                                published.preview.clone(),
                                 published.last_end,
                                 published.unavailable,
                                 published.generation,
@@ -403,13 +405,24 @@ impl LivePipe {
                         if stopping.load(Ordering::Acquire) {
                             return Err(io::Error::other("Publisher stopping"));
                         }
-                        let reply = protocol::dispatch(
-                            &reader,
-                            snapshot.as_deref(),
-                            last_end,
-                            unavailable,
-                            req,
-                        )?;
+                        let reply = if matches!(req, protocol::Request::ObservedTraffic) {
+                            let body = preview
+                                .as_ref()
+                                .filter(|_| !unavailable)
+                                .and_then(|p| p.body(last_end).ok());
+                            match body {
+                                Some(body) => protocol::frame(0, &body, protocol::RESPONSE_MAX)?,
+                                None => protocol::frame(1, &[], protocol::RESPONSE_MAX)?,
+                            }
+                        } else {
+                            protocol::dispatch(
+                                &reader,
+                                snapshot.as_deref(),
+                                last_end,
+                                unavailable,
+                                req,
+                            )?
+                        };
                         if snapshots
                             .lock()
                             .map_err(|_| io::Error::other("Publisher unavailable"))?
@@ -459,11 +472,25 @@ impl LivePipe {
             .lock()
             .map_err(|_| io::Error::other("Publisher unavailable"))?;
         p.snapshot = None;
+        p.preview = None;
         p.unavailable = true;
         p.generation = p
             .generation
             .checked_add(1)
             .ok_or_else(|| io::Error::other("Publisher generation overflow"))?;
+        Ok(())
+    }
+    pub fn publish_preview(&self, snapshot: crate::preview::Snapshot) -> io::Result<()> {
+        if self.join.as_ref().is_none_or(|j| j.is_finished()) {
+            return Err(io::Error::other("Local read interface stopped"));
+        }
+        let mut p = self
+            .shared
+            .lock()
+            .map_err(|_| io::Error::other("Publisher unavailable"))?;
+        if !p.unavailable {
+            p.preview = Some(Arc::new(snapshot));
+        }
         Ok(())
     }
     pub fn publish(&self, recent: &Recent) -> io::Result<()> {
@@ -1253,6 +1280,76 @@ mod tests {
             let stats = pipe.finish().unwrap();
             assert!(start.elapsed() < Duration::from_secs(1));
             assert!(stats.completed >= 4 && stats.timed_out == 1);
+        });
+    }
+    #[test]
+    fn provisional_pipe_clips_verified_boundary_and_invalidates_on_loss() {
+        use crate::{attribution::Network, net::Direction, preview::Ring};
+        use fluorite_ipc::preview::{self, OP};
+        with_worker(|worker| {
+            let name = name();
+            let pipe = LivePipe::start(name.clone(), worker.reader().unwrap()).unwrap();
+            let query = || {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let h = loop {
+                    match open(&name, std::process::id()) {
+                        Ok(h) => break h,
+                        Err(e) if Instant::now() < deadline => {
+                            assert_ne!(e.kind(), io::ErrorKind::PermissionDenied);
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(e) => panic!("Reconnect failed: {e}"),
+                    }
+                };
+                exchange(
+                    &h,
+                    &protocol::frame(OP, &[], protocol::REQUEST_MAX).unwrap(),
+                )
+                .unwrap()
+            };
+            assert_eq!(query().0, 1);
+            let mut r = Ring::default();
+            for (time, bytes) in [(2750, 3), (3001, 7), (4001, 11)] {
+                r.observe(
+                    time,
+                    Network {
+                        pid: 1,
+                        time: 0,
+                        direction: Direction::Send,
+                        bytes,
+                    },
+                );
+            }
+            pipe.publish_preview(r.snapshot(4250)).unwrap();
+            let (code, reply) = query();
+            assert_eq!(code, 0);
+            assert_eq!(preview::decode(&reply).unwrap().bins.len(), 3);
+            let mut recent = Recent::default();
+            recent.advance(2);
+            pipe.publish(&recent).unwrap();
+            let (code, reply) = query();
+            assert_eq!(code, 0);
+            let observed = preview::decode(&reply).unwrap();
+            assert_eq!(observed.verified_through_ms, Some(3000));
+            assert_eq!(
+                observed.bins.iter().map(|p| p.tx).collect::<Vec<_>>(),
+                vec![7, 11]
+            );
+            pipe.invalidate().unwrap();
+            assert_eq!(query().0, 1);
+            pipe.publish_preview(r.snapshot(4250)).unwrap();
+            assert_eq!(query().0, 1);
+            recent.advance(3);
+            pipe.publish(&recent).unwrap();
+            assert_eq!(query().0, 1);
+            pipe.publish_preview(r.snapshot(4250)).unwrap();
+            let (code, reply) = query();
+            assert_eq!(code, 0);
+            let observed = preview::decode(&reply).unwrap();
+            assert_eq!(observed.verified_through_ms, Some(4000));
+            assert_eq!(observed.bins.len(), 1);
+            assert_eq!(observed.bins[0].tx, 11);
+            pipe.finish().unwrap();
         });
     }
     #[test]

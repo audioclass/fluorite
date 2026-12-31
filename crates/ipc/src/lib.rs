@@ -336,3 +336,4 @@ pub fn request(endpoint: Endpoint, kind: u8, body: &[u8]) -> io::Result<Vec<u8>>
     })
 }
 pub mod model;
+pub mod preview;

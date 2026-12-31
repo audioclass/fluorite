@@ -1,10 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod connections;
 mod gl_probe;
+mod live_tail;
 mod protect;
 use eframe::egui::{self, Color32, FontId, RichText, Stroke, Vec2};
 use fluorite_ipc::model::{self, AppRow, AppSelector, Apps, Graph, LiveState, Point};
 use std::{
-    sync::mpsc::{self, Receiver, SyncSender},
+    collections::HashMap,
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, SyncSender},
+    },
     time::{Duration, Instant},
 };
 
@@ -56,6 +62,8 @@ struct ViewRequest {
 struct Snapshot {
     graph: Graph,
     apps: Apps,
+    provisional: Option<fluorite_ipc::preview::ObservedTraffic>,
+    app_meta: HashMap<String, Arc<protect::Meta>>,
     end: i64,
     fetch_time: Instant,
     live: bool,
@@ -64,7 +72,10 @@ struct Reply {
     generation: u64,
     result: Result<Snapshot, String>,
 }
-fn fetch(req: &ViewRequest) -> Result<Snapshot, String> {
+fn fetch(
+    req: &ViewRequest,
+    cache: &mut HashMap<String, Arc<protect::Meta>>,
+) -> Result<Snapshot, String> {
     let (state, end) = model::live_state().map_err(|e| e.to_string())?;
     let raw = end.ok_or_else(|| "Waiting for the first finalized sample".to_owned())?;
     let (length, step) = req.range.values();
@@ -74,9 +85,38 @@ fn fetch(req: &ViewRequest) -> Result<Snapshot, String> {
         .ok_or_else(|| "No history".to_owned())?;
     let graph = model::graph(start, end, step, &req.app).map_err(|e| e.to_string())?;
     let apps = model::apps(start, end, step).map_err(|e| e.to_string())?;
+    // Resource reads are foreground-worker only and limited per refresh.
+    // Keep exact executable keys for queries and firewall actions.
+    if cache.len() >= 192 {
+        cache.retain(|key, _| apps.rows.iter().any(|row| &row.key == key));
+    }
+    let mut new_reads = 0;
+    for row in &apps.rows {
+        if new_reads >= 4 || cache.len() >= 192 {
+            break;
+        }
+        if !cache.contains_key(&row.key)
+            && let AppSelector::Path(path) = row.selector()
+        {
+            cache.insert(row.key.clone(), Arc::new(protect::metadata(&path)));
+            new_reads += 1;
+        }
+    }
+    let app_meta = apps
+        .rows
+        .iter()
+        .filter_map(|row| {
+            cache
+                .get(&row.key)
+                .map(|meta| (row.key.clone(), Arc::clone(meta)))
+        })
+        .collect();
+
     Ok(Snapshot {
         graph,
         apps,
+        provisional: None,
+        app_meta,
         end,
         fetch_time: Instant::now(),
         live: state == LiveState::Available,
@@ -86,12 +126,29 @@ fn start_worker(ctx: egui::Context) -> (SyncSender<ViewRequest>, Receiver<Reply>
     let (tx, rx) = mpsc::sync_channel::<ViewRequest>(1);
     let (out, results) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
+        let mut cache = HashMap::new();
         while let Ok(req) = rx.recv() {
             let reply = Reply {
                 generation: req.generation,
-                result: fetch(&req),
+                result: fetch(&req, &mut cache),
             };
             if out.send(reply).is_err() {
+                break;
+            }
+            ctx.request_repaint();
+        }
+    });
+    (tx, results)
+}
+type PreviewReply = (u64, Option<fluorite_ipc::preview::ObservedTraffic>);
+fn start_preview_worker(ctx: egui::Context) -> (SyncSender<u64>, Receiver<PreviewReply>) {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let (out, results) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        while let Ok(generation) = rx.recv() {
+            // No history SQL, metadata lookups or app-attribution work on this path.
+            let observed = fluorite_ipc::preview::observed_traffic().ok();
+            if out.send((generation, observed)).is_err() {
                 break;
             }
             ctx.request_repaint();
@@ -102,12 +159,14 @@ fn start_worker(ctx: egui::Context) -> (SyncSender<ViewRequest>, Receiver<Reply>
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Traffic,
+    Destinations,
     Firewall,
     Settings,
 }
 struct Fluorite {
     firewall: Option<FirewallView>,
     protect: Option<protect::ProtectView>,
+    connections: Option<connections::ConnectionsView>,
     advanced_rules: bool,
     app_block: Option<AppBlockView>,
     settings: Option<SettingsView>,
@@ -116,11 +175,18 @@ struct Fluorite {
     selection: AppSelector,
     selected_name: Option<String>,
     search: String,
+    app_sort: connections::Sort,
+    app_textures: HashMap<String, egui::TextureHandle>,
     generation: u64,
     waiting: bool,
     next: Instant,
     requests: Option<SyncSender<ViewRequest>>,
     results: Option<Receiver<Reply>>,
+    preview_requests: Option<SyncSender<u64>>,
+    preview_results: Option<Receiver<PreviewReply>>,
+    preview_waiting: bool,
+    preview_next: Instant,
+    observed: Option<fluorite_ipc::preview::ObservedTraffic>,
     snapshot: Option<Snapshot>,
     shift_at: Option<Instant>,
     smooth: bool,
@@ -228,6 +294,9 @@ fn demo_snapshot(range: Range, selected: &AppSelector) -> Snapshot {
         });
     }
     Snapshot {
+        app_meta: HashMap::new(),
+        provisional: (range == Range::Live && *selected == AppSelector::All)
+            .then(|| live_tail::demo(end)),
         graph: Graph {
             step,
             resolution: step,
@@ -292,6 +361,12 @@ impl Fluorite {
             let (t, r) = start_worker(cc.egui_ctx.clone());
             (Some(t), Some(r))
         };
+        let (preview_requests, preview_results) = if demo {
+            (None, None)
+        } else {
+            let (t, r) = start_preview_worker(cc.egui_ctx.clone());
+            (Some(t), Some(r))
+        };
         Self {
             page: if std::env::args().any(|v| v == "--protect") {
                 Page::Firewall
@@ -300,6 +375,7 @@ impl Fluorite {
             },
             firewall: None,
             protect: None,
+            connections: None,
             advanced_rules: false,
             app_block: None,
             settings: None,
@@ -307,11 +383,18 @@ impl Fluorite {
             selection: AppSelector::All,
             selected_name: None,
             search: String::new(),
+            app_sort: connections::Sort::Total,
+            app_textures: HashMap::new(),
             generation: 0,
             waiting: false,
             next: Instant::now(),
             requests,
             results,
+            preview_requests,
+            preview_results,
+            preview_waiting: false,
+            preview_next: Instant::now(),
+            observed: None,
             snapshot: demo.then(|| demo_snapshot(Range::Live, &AppSelector::All)),
             shift_at: None,
             smooth: true,
@@ -323,6 +406,8 @@ impl Fluorite {
         self.generation = self.generation.wrapping_add(1);
         self.next = Instant::now();
         self.snapshot = None;
+        self.observed = None;
+        self.preview_next = Instant::now();
         self.shift_at = None;
         self.error = None;
         if self.demo {
@@ -330,6 +415,28 @@ impl Fluorite {
         }
     }
     fn poll(&mut self) {
+        let preview_visible = self.page == Page::Traffic
+            && self.range == Range::Live
+            && self.selection == AppSelector::All;
+        if !preview_visible {
+            self.observed = None;
+        }
+        if let Some(rx) = &self.preview_results {
+            while let Ok((generation, observed)) = rx.try_recv() {
+                self.preview_waiting = false;
+                if preview_visible && generation == self.generation {
+                    self.observed = observed;
+                }
+            }
+        }
+        if preview_visible
+            && !self.preview_waiting
+            && Instant::now() >= self.preview_next
+            && let Some(tx) = &self.preview_requests
+        {
+            self.preview_waiting = tx.try_send(self.generation).is_ok();
+            self.preview_next = Instant::now() + Duration::from_millis(250);
+        }
         if let Some(rx) = &self.results {
             while let Ok(reply) = rx.try_recv() {
                 self.waiting = false;
@@ -410,6 +517,7 @@ impl Fluorite {
                     ui.add_space(24.0);
                     for (page, label) in [
                         (Page::Traffic, "Overview"),
+                        (Page::Destinations, "Destinations"),
                         (Page::Firewall, "Firewall"),
                         (Page::Settings, "Settings"),
                     ] {
@@ -425,7 +533,14 @@ impl Fluorite {
                         .stroke(Stroke::new(if selected { 1.0 } else { 0.0 }, BORDER))
                         .min_size(Vec2::new(94.0, 34.0));
                         if ui.add(button).clicked() {
+                            let previous = self.page;
                             self.page = page;
+                            if page == Page::Destinations && previous == Page::Traffic {
+                                let view = self.connections.get_or_insert_with(|| {
+                                    connections::ConnectionsView::new(ui.ctx().clone(), self.demo)
+                                });
+                                view.select(self.selection.clone(), self.selected_name.clone());
+                            }
                             if page == Page::Firewall {
                                 self.advanced_rules = false;
                             }
@@ -489,6 +604,13 @@ impl Fluorite {
                     self.change();
                 }
             }
+            if ui.button("Recent destinations").clicked() {
+                let view = self.connections.get_or_insert_with(|| {
+                    connections::ConnectionsView::new(ui.ctx().clone(), self.demo)
+                });
+                view.select(self.selection.clone(), self.selected_name.clone());
+                self.page = Page::Destinations;
+            }
             if let Some(label) = &self.selected_name {
                 ui.separator();
                 ui.label(text(label));
@@ -499,6 +621,9 @@ impl Fluorite {
                 }
             }
         });
+        if self.page == Page::Destinations {
+            return;
+        }
         ui.add_space(10.0);
         if let AppSelector::Path(path) = self.selection.clone() {
             if self.app_block.as_ref().is_none_or(|a| a.path != path) {
@@ -611,6 +736,17 @@ impl Fluorite {
                 };
                 draw_graph(ui, &s.graph, self.smooth, shift);
             });
+            if self.range == Range::Live && self.selection == AppSelector::All {
+                ui.add_space(8.0);
+                let observed = if self.demo {
+                    s.provisional.as_ref()
+                } else if s.live && self.error.is_none() {
+                    self.observed.as_ref()
+                } else {
+                    None
+                };
+                live_tail::ui(ui, observed, s.end, self.demo);
+            }
             if let Some(err) = &self.error {
                 ui.label(
                     RichText::new(format!("Showing last available data · {err}")).color(AMBER),
@@ -618,10 +754,21 @@ impl Fluorite {
             }
             ui.add_space(14.0);
             let mut chosen = None;
+            if self.app_textures.len() > 192 {
+                self.app_textures
+                    .retain(|key, _| s.app_meta.contains_key(key));
+            }
             panel().show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(text("Top applications").size(19.0).strong());
-                    ui.label(muted(format!("{} shown", s.apps.rows.len())).size(11.0));
+                    ui.label(muted(format!("{} retained", s.apps.rows.len())).size(11.0));
+                    egui::ComboBox::from_id_salt("usage-sort")
+                        .selected_text(format!("Sort: {}", self.app_sort.label()))
+                        .show_ui(ui, |ui| {
+                            for order in connections::Sort::ALL {
+                                ui.selectable_value(&mut self.app_sort, order, order.label());
+                            }
+                        });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.search)
@@ -635,47 +782,75 @@ impl Fluorite {
                     .max_height(330.0)
                     .show(ui, |ui| {
                         egui::Grid::new("apps")
-                            .num_columns(4)
-                            .min_col_width((ui.available_width() - 85.0).max(250.0) / 4.0)
+                            .num_columns(5)
+                            .min_col_width((ui.available_width() - 100.0).max(300.0) / 5.0)
                             .striped(true)
                             .spacing([16.0, 5.0])
                             .show(ui, |ui| {
                                 ui.label(muted("APPLICATION").size(11.0));
                                 ui.label(RichText::new("DOWNLOAD").size(11.0).color(MINT));
                                 ui.label(RichText::new("UPLOAD").size(11.0).color(LILAC));
+                                ui.label(muted("TOTAL").size(11.0));
                                 ui.label(muted("SHARE").size(11.0));
                                 ui.end_row();
-                                for row in &s.apps.rows {
-                                    let label = name(&row.key);
-                                    if !self.search.is_empty()
-                                        && !row
-                                            .key
-                                            .to_lowercase()
-                                            .contains(&self.search.to_lowercase())
+                                let mut rows: Vec<_> = s.apps.rows.iter().collect();
+                                rows.sort_unstable_by(|a, b| {
+                                    self.app_sort
+                                        .amount(b.traffic)
+                                        .cmp(&self.app_sort.amount(a.traffic))
+                                        .then_with(|| a.key.cmp(&b.key))
+                                });
+                                let needle = self.search.to_lowercase();
+                                for row in rows {
+                                    let meta = s.app_meta.get(&row.key);
+                                    let label =
+                                        meta.map_or_else(|| name(&row.key), |m| m.title.clone());
+                                    if !needle.is_empty()
+                                        && !row.key.to_lowercase().contains(&needle)
+                                        && !label.to_lowercase().contains(&needle)
                                     {
                                         continue;
                                     }
                                     let mut clicked = false;
                                     ui.horizontal(|ui| {
-                                        let (r, _) = ui.allocate_exact_size(
-                                            Vec2::splat(24.0),
-                                            egui::Sense::hover(),
-                                        );
-                                        let tint = app_color(&row.key);
-                                        ui.painter().rect_filled(r, 6.0, tint.gamma_multiply(0.19));
-                                        let initial = label
-                                            .chars()
-                                            .next()
-                                            .unwrap_or('?')
-                                            .to_uppercase()
-                                            .collect::<String>();
-                                        ui.painter().text(
-                                            r.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            initial,
-                                            FontId::proportional(13.0),
-                                            tint,
-                                        );
+                                        if let Some(image) = meta.and_then(|m| m.icon.as_ref()) {
+                                            let key = row.key.clone();
+                                            let texture = self
+                                                .app_textures
+                                                .entry(key.clone())
+                                                .or_insert_with(|| {
+                                                    ui.ctx().load_texture(
+                                                        key,
+                                                        image.clone(),
+                                                        egui::TextureOptions::LINEAR,
+                                                    )
+                                                });
+                                            ui.image((texture.id(), Vec2::splat(24.0)));
+                                        } else {
+                                            let (r, _) = ui.allocate_exact_size(
+                                                Vec2::splat(24.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            let tint = app_color(&row.key);
+                                            ui.painter().rect_filled(
+                                                r,
+                                                6.0,
+                                                tint.gamma_multiply(0.19),
+                                            );
+                                            let initial = label
+                                                .chars()
+                                                .next()
+                                                .unwrap_or('?')
+                                                .to_uppercase()
+                                                .collect::<String>();
+                                            ui.painter().text(
+                                                r.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                initial,
+                                                FontId::proportional(13.0),
+                                                tint,
+                                            );
+                                        }
                                         clicked = ui
                                             .add(
                                                 egui::Button::selectable(
@@ -684,7 +859,15 @@ impl Fluorite {
                                                 )
                                                 .wrap_mode(egui::TextWrapMode::Truncate),
                                             )
-                                            .on_hover_text(&row.key)
+                                            .on_hover_text(meta.map_or_else(
+                                                || row.key.clone(),
+                                                |m| {
+                                                    format!(
+                                                        "{}\n{}\n{}",
+                                                        row.key, m.company, m.version
+                                                    )
+                                                },
+                                            ))
                                             .clicked();
                                     });
                                     if clicked {
@@ -692,6 +875,11 @@ impl Fluorite {
                                     }
                                     ui.label(text(size(row.traffic[1])));
                                     ui.label(text(size(row.traffic[0])));
+                                    ui.label(text(connections::total_size(row.traffic)))
+                                        .on_hover_text(format!(
+                                            "{} ETW events (not connections)",
+                                            row.traffic[2]
+                                        ));
                                     usage_bar(ui, row.traffic, s.apps.total);
                                     ui.end_row();
                                 }
@@ -699,12 +887,18 @@ impl Fluorite {
                                     ui.label(muted("Other applications"));
                                     ui.label(text(size(s.apps.other[1])));
                                     ui.label(text(size(s.apps.other[0])));
+                                    ui.label(text(connections::total_size(s.apps.other)))
+                                        .on_hover_text(format!(
+                                            "{} ETW events (not connections)",
+                                            s.apps.other[2]
+                                        ));
                                     usage_bar(ui, s.apps.other, s.apps.total);
                                     ui.end_row();
                                 }
                             });
                     });
             });
+            ui.label(muted(format!("Application breakdown: {} measured · {}s observed, {}s verified. Other retains measured traffic outside the listed apps; search does not change the total.", connections::total_size(s.apps.total), s.apps.observed, s.apps.complete)).size(11.0));
             if let Some((sel, label)) = chosen {
                 self.selection = sel;
                 self.selected_name = Some(label);
@@ -739,6 +933,13 @@ impl Fluorite {
     }
     fn other_page(&mut self, ui: &mut egui::Ui) {
         match self.page {
+            Page::Destinations => {
+                self.connections
+                    .get_or_insert_with(|| {
+                        connections::ConnectionsView::new(ui.ctx().clone(), self.demo)
+                    })
+                    .ui(ui);
+            }
             Page::Firewall => {
                 let demo = self.demo;
                 if self.advanced_rules {
@@ -754,6 +955,13 @@ impl Fluorite {
                         .get_or_insert_with(|| protect::ProtectView::new(ui.ctx().clone(), demo));
                     match view.ui(ui) {
                         protect::Navigation::None => {}
+                        protect::Navigation::Destinations(path, title) => {
+                            let view = self.connections.get_or_insert_with(|| {
+                                connections::ConnectionsView::new(ui.ctx().clone(), self.demo)
+                            });
+                            view.select(AppSelector::Path(path), Some(title));
+                            self.page = Page::Destinations;
+                        }
                         protect::Navigation::Rules(path) => {
                             let fw = self.firewall.get_or_insert_with(|| FirewallView::new(demo));
                             fw.filter = path.unwrap_or_default();
@@ -815,7 +1023,7 @@ fn app_color(key: &str) -> Color32 {
     ][(hash % 5) as usize]
 }
 fn usage_bar(ui: &mut egui::Ui, values: [u64; 3], total: [u64; 3]) {
-    let overall = total[0].saturating_add(total[1]).max(1) as f64;
+    let overall = (total[0] as u128 + total[1] as u128).max(1) as f64;
     let down = (values[1] as f64 / overall).clamp(0.0, 1.0) as f32;
     let up = (values[0] as f64 / overall).clamp(0.0, 1.0 - down as f64) as f32;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(105.0, 8.0), egui::Sense::hover());

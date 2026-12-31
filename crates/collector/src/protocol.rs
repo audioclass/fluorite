@@ -18,6 +18,7 @@ pub enum Request {
     },
     LiveWindow,
     LiveState,
+    ObservedTraffic,
     Apps {
         start: i64,
         end: i64,
@@ -64,6 +65,7 @@ pub fn parse(kind: u8, body: &[u8]) -> io::Result<Request> {
         }
         (4, []) => Ok(Request::LiveWindow),
         (5, []) => Ok(Request::LiveState),
+        (fluorite_ipc::preview::OP, []) => Ok(Request::ObservedTraffic),
         (6, bytes) if bytes.len() == 24 => {
             let mut g = body.to_vec();
             g.push(0);
@@ -263,7 +265,9 @@ pub fn dispatch(
 ) -> io::Result<Vec<u8>> {
     let result: fluorite_history::Result<Vec<u8>> = match req {
         Request::Status => worker.read_status().map(status_body),
-        Request::RetentionGet | Request::RetentionSet { .. } => Err(invalid().into()),
+        Request::RetentionGet | Request::RetentionSet { .. } | Request::ObservedTraffic => {
+            Err(invalid().into())
+        }
         Request::Apps { start, end, step } => worker.app_totals(start, end, step).map(app_body),
         Request::LiveState => {
             let state = if recent.is_some() {
@@ -359,6 +363,11 @@ mod tests {
         assert_eq!(parse(1, &[]).unwrap(), Request::Status);
         assert!(parse(1, &[0]).is_err());
         assert!(parse(99, &[]).is_err());
+        assert_eq!(
+            parse(fluorite_ipc::preview::OP, &[]).unwrap(),
+            Request::ObservedTraffic
+        );
+        assert!(parse(fluorite_ipc::preview::OP, &[1]).is_err());
         assert!(header(b"FLU2\x01\0\0\0\0", REQUEST_MAX).is_err());
         let mut h = frame(1, &[], REQUEST_MAX).unwrap();
         h[5..9].copy_from_slice(&((REQUEST_MAX + 1) as u32).to_le_bytes());

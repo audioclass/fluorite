@@ -237,9 +237,169 @@ pub fn apps(start: i64, end: i64, step: i64) -> io::Result<Apps> {
     let req = request_range(start, end, step)?;
     decode_apps(&request(Endpoint::Collector, 6, &req)?, start, end, step)
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Transport {
+    Tcp,
+    Udp,
+}
+impl Transport {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tcp => "TCP",
+            Self::Udp => "UDP",
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerRow {
+    pub transport: Transport,
+    pub address: std::net::SocketAddr,
+    /// Sent bytes, received bytes, ETW event count (not connection count).
+    pub traffic: [u64; 3],
+}
+#[derive(Debug, Clone)]
+pub struct Peers {
+    pub start: i64,
+    pub end: i64,
+    pub observed: u64,
+    pub complete: u64,
+    pub total: [u64; 3],
+    /// Measured traffic whose destination was not retained.
+    pub other: [u64; 3],
+    pub rows: Vec<PeerRow>,
+}
+pub fn decode_peers(b: &[u8]) -> io::Result<Peers> {
+    if b.len() < 84 {
+        return Err(fail());
+    }
+    let start = i64at(b, 0)?;
+    let end = i64at(b, 8)?;
+    if start < 0 || end <= start || end - start > 300 {
+        return Err(fail());
+    }
+    let observed = u64at(b, 16)?;
+    let complete = u64at(b, 24)?;
+    // The service only publishes peer windows whose observed timeline is contiguous.
+    // Complete coverage can still be lower and must be displayed explicitly.
+    if observed != (end - start) as u64 || complete > observed {
+        return Err(fail());
+    }
+    let total = [u64at(b, 32)?, u64at(b, 40)?, u64at(b, 48)?];
+    let other = [u64at(b, 56)?, u64at(b, 64)?, u64at(b, 72)?];
+    let count = u32at(b, 80)? as usize;
+    if count > 2560 || b.len() != 84 + 44 * count {
+        return Err(fail());
+    }
+    let mut rows = Vec::with_capacity(count);
+    let mut seen = std::collections::HashSet::new();
+    let mut sums = other;
+    for i in 0..count {
+        let at = 84 + i * 44;
+        let transport = match b[at] {
+            6 => Transport::Tcp,
+            17 => Transport::Udp,
+            _ => return Err(fail()),
+        };
+        let address = match b[at + 1] {
+            4 if b[at + 6..at + 18] == [0; 12] => std::net::IpAddr::V4(std::net::Ipv4Addr::from(
+                <[u8; 4]>::try_from(&b[at + 2..at + 6]).unwrap(),
+            )),
+            6 => std::net::IpAddr::V6(std::net::Ipv6Addr::from(
+                <[u8; 16]>::try_from(&b[at + 2..at + 18]).unwrap(),
+            )),
+            _ => return Err(fail()),
+        };
+        let address = std::net::SocketAddr::new(
+            address,
+            u16::from_le_bytes(b[at + 18..at + 20].try_into().unwrap()),
+        );
+        if !seen.insert((transport, address)) {
+            return Err(fail());
+        }
+        let traffic = [u64at(b, at + 20)?, u64at(b, at + 28)?, u64at(b, at + 36)?];
+        for (sum, n) in sums.iter_mut().zip(traffic) {
+            *sum = sum.checked_add(n).ok_or_else(fail)?;
+        }
+        rows.push(PeerRow {
+            transport,
+            address,
+            traffic,
+        });
+    }
+    if sums != total {
+        return Err(fail());
+    }
+    Ok(Peers {
+        start,
+        end,
+        observed,
+        complete,
+        total,
+        other,
+        rows,
+    })
+}
+pub fn peers(app: &AppSelector) -> io::Result<Peers> {
+    let mut req = Vec::new();
+    selector(&mut req, app)?;
+    decode_peers(&request(Endpoint::Collector, 3, &req)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_peer_reply() -> Vec<u8> {
+        let mut b = vec![];
+        for n in [10u64, 14, 4, 3, 100, 200, 10, 10, 20, 1] {
+            b.extend(n.to_le_bytes());
+        }
+        b.extend(2u32.to_le_bytes());
+        b.extend([6, 4, 192, 0, 2, 1]);
+        b.extend([0; 12]);
+        b.extend(443u16.to_le_bytes());
+        for n in [30u64, 50, 2] {
+            b.extend(n.to_le_bytes());
+        }
+        b.extend([17, 6]);
+        b.extend(
+            "2001:db8::1"
+                .parse::<std::net::Ipv6Addr>()
+                .unwrap()
+                .octets(),
+        );
+        b.extend(53u16.to_le_bytes());
+        for n in [60u64, 130, 7] {
+            b.extend(n.to_le_bytes());
+        }
+        b
+    }
+    #[test]
+    fn peer_decode_checks_address_coverage_and_accounting() {
+        let good = sample_peer_reply();
+        let p = decode_peers(&good).unwrap();
+        assert_eq!((p.start, p.end, p.observed, p.complete), (10, 14, 4, 3));
+        assert_eq!(p.total, [100, 200, 10]);
+        assert_eq!(p.other, [10, 20, 1]);
+        assert_eq!(p.rows[0].address.to_string(), "192.0.2.1:443");
+        assert_eq!(p.rows[1].address.to_string(), "[2001:db8::1]:53");
+        assert_eq!(p.rows[0].transport, Transport::Tcp);
+        assert_eq!(p.rows[1].transport, Transport::Udp);
+        for offset in [0usize, 8, 16, 24, 32, 56, 80, 84, 85, 90, 104] {
+            let mut bad = good.clone();
+            bad[offset] = 255;
+            assert!(decode_peers(&bad).is_err(), "offset {offset}");
+        }
+        assert!(decode_peers(&good[..good.len() - 1]).is_err());
+        let mut duplicate = good.clone();
+        duplicate.copy_within(84..104, 128);
+        assert!(decode_peers(&duplicate).is_err());
+        let mut overflow = good.clone();
+        overflow[56..64].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(decode_peers(&overflow).is_err());
+    }
+
     #[test]
     fn graph_rejects_bad_counts_and_coverage() {
         let mut b = Vec::new();

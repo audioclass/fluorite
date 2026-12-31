@@ -28,6 +28,8 @@ mod net;
 #[cfg(windows)]
 mod pipe;
 #[cfg(windows)]
+mod preview;
+#[cfg(windows)]
 mod process_etw;
 #[cfg(windows)]
 mod protocol;

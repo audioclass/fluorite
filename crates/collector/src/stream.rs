@@ -258,6 +258,7 @@ struct Model {
     next: i64,
     pending: BTreeMap<i64, Vec<Net>>,
     pending_count: usize,
+    preview: Option<crate::preview::Ring>,
     classic: Vec<Transition>,
     modern: Vec<Transition>,
     observations: Vec<Observation>,
@@ -275,6 +276,7 @@ impl Model {
             next: first,
             pending: BTreeMap::new(),
             pending_count: 0,
+            preview: None,
             classic: vec![],
             modern: vec![],
             observations: vec![],
@@ -283,7 +285,8 @@ impl Model {
         }
     }
     fn net(&mut self, n: Net) -> io::Result<()> {
-        let second = self.clock.second(n.network.time);
+        let unix = self.clock.file_at(n.network.time) - UNIX_OFFSET;
+        let second = unix.div_euclid(10_000_000) as i64;
         if second < self.next {
             self.counts.late.add(n.network);
             return Err(io::Error::other("Network event arrived after finalization"));
@@ -291,6 +294,9 @@ impl Model {
         if self.pending_count >= PENDING {
             self.counts.capacity_errors += 1;
             return Err(io::Error::other("Pending network event cap exceeded"));
+        }
+        if let Some(preview) = &mut self.preview {
+            preview.observe(unix.div_euclid(10_000) as i64, n.network);
         }
         self.pending.entry(second).or_default().push(n);
         self.pending_count += 1;
@@ -697,6 +703,9 @@ fn aggregate_owned(
     } else {
         None
     };
+    if interface.is_some() {
+        model.preview = Some(crate::preview::Ring::default());
+    }
     if let Some(tx) = ready {
         tx.send(())
             .map_err(|_| io::Error::other("Capture startup cancelled"))?;
@@ -704,6 +713,7 @@ fn aggregate_owned(
     let mut last_poll = Instant::now();
     let mut last_clock = clock;
     let mut last_graph = Instant::now();
+    let mut last_health: Option<i64> = None;
     let mut begun = false;
     let (end, complete_before, healthy) = loop {
         let incoming = rx.recv_timeout(Duration::from_millis(50));
@@ -796,6 +806,7 @@ fn aggregate_owned(
                     )?;
                     return Err(io::Error::other("Capture health checkpoint reported loss").into());
                 }
+                last_health = Some(at);
                 let until = clock.second(at) - LAG;
                 history.add(model.finalize(until, None)?)?;
                 history.confirm(until.min(model.next))?;
@@ -818,6 +829,19 @@ fn aggregate_owned(
         }
         if begun && poll_due {
             last_poll = Instant::now();
+            // A preview is never a health claim. Stop publishing when the
+            // existing independent health signal is stale; the pipe expires
+            // the last snapshot rather than filling any interval with zeros.
+            if last_health.is_some_and(|at| {
+                let elapsed = i128::from(last_clock.anchor) - i128::from(at);
+                elapsed >= 0 && elapsed * 2 < i128::from(clock.freq) * 5
+            }) && let Some(p) = &interface
+                && let Some(ring) = &model.preview
+            {
+                let as_of_ms =
+                    ((clock.file_at(last_clock.anchor) - UNIX_OFFSET).div_euclid(10_000)) as i64;
+                p.publish_preview(ring.snapshot(as_of_ms))?;
+            }
             let until = clock.second(last_clock.anchor) - LAG;
             history.add(model.finalize(until, None)?)?;
             if last_graph.elapsed() >= Duration::from_secs(5) && history.sequence > 0 {
@@ -1474,6 +1498,44 @@ mod tests {
                 address: "192.0.2.1:443".parse().unwrap(),
             },
         }
+    }
+    #[test]
+    fn fake_ingress_preview_never_mutates_final_history_or_admits_late_event() {
+        let mut model = Model::new(clock());
+        model.preview = Some(crate::preview::Ring::default());
+        // Event-time order differs from callback order, including a missing
+        // quarter-second bin; no PID/path inference is in the preview.
+        for (time, bytes) in [(1700, 17), (1090, 2), (1020, 3), (2400, 23)] {
+            model.net(event(9123, time, bytes)).unwrap();
+        }
+        let read = |m: &Model, watermark| {
+            fluorite_ipc::preview::decode(
+                &m.preview
+                    .as_ref()
+                    .unwrap()
+                    .snapshot(3_601_500)
+                    .body(watermark)
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let observed = read(&model, None);
+        assert_eq!(
+            observed
+                .bins
+                .iter()
+                .map(|p| (p.start_ms, p.tx, p.events))
+                .collect::<Vec<_>>(),
+            vec![(3_600_000, 5, 2), (3_600_500, 17, 1), (3_601_250, 23, 1)]
+        );
+        let durable = model.finalize(3601, None).unwrap();
+        assert_eq!(durable.len(), 1);
+        assert_eq!(durable[0].apps.iter().map(|a| a.sent).sum::<u64>(), 22);
+        let before = read(&model, Some(3601));
+        assert_eq!(before.bins.len(), 1);
+        assert_eq!(before.bins[0].tx, 23);
+        assert!(model.net(event(9123, 1200, 200)).is_err());
+        assert_eq!(read(&model, Some(3601)), before);
     }
     fn advanced(c: Clock, elapsed: i64, awake: i64) -> Clock {
         Clock {
