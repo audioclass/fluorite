@@ -273,3 +273,190 @@ mod tests {
         assert!(decode_apps(&b, 10, 11, 1).is_err());
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolicyStore {
+    Local,
+    Effective,
+}
+#[derive(Clone, Debug)]
+pub struct RuleRow {
+    pub id: String,
+    pub name: String,
+    pub source: String,
+    pub group: String,
+    pub app: String,
+    pub package: String,
+    pub source_type: u32,
+    pub enabled: u32,
+    pub direction: u32,
+    pub action: u32,
+    pub profiles: u32,
+    pub editable: bool,
+}
+fn row_string(b: &[u8], at: &mut usize) -> io::Result<String> {
+    let len =
+        u16::from_le_bytes(b.get(*at..*at + 2).ok_or_else(fail)?.try_into().unwrap()) as usize;
+    *at += 2;
+    if len > 4096 {
+        return Err(fail());
+    }
+    let s = std::str::from_utf8(b.get(*at..*at + len).ok_or_else(fail)?)
+        .map_err(|_| fail())?
+        .to_owned();
+    *at += len;
+    if s.contains('\0') {
+        return Err(fail());
+    }
+    Ok(s)
+}
+fn parse_rule(b: &[u8]) -> io::Result<RuleRow> {
+    if b.len() < 21 || b[20] > 1 {
+        return Err(fail());
+    }
+    let mut at = 21;
+    let r = RuleRow {
+        source_type: u32at(b, 0)?,
+        enabled: u32at(b, 4)?,
+        direction: u32at(b, 8)?,
+        action: u32at(b, 12)?,
+        profiles: u32at(b, 16)?,
+        editable: b[20] == 1,
+        id: row_string(b, &mut at)?,
+        name: row_string(b, &mut at)?,
+        source: row_string(b, &mut at)?,
+        group: row_string(b, &mut at)?,
+        app: row_string(b, &mut at)?,
+        package: row_string(b, &mut at)?,
+    };
+    if at != b.len() || r.id.is_empty() {
+        return Err(fail());
+    }
+    Ok(r)
+}
+fn rule_page(b: &[u8]) -> io::Result<(u64, usize, usize, Vec<RuleRow>)> {
+    if b.len() < 20 {
+        return Err(fail());
+    }
+    let generation = u64at(b, 0)?;
+    let total = u32at(b, 8)? as usize;
+    let offset = u32at(b, 12)? as usize;
+    let count = u32at(b, 16)? as usize;
+    if generation == 0
+        || total > 16384
+        || offset > total
+        || count > 128
+        || offset + count > total
+        || (offset < total && count == 0)
+    {
+        return Err(fail());
+    }
+    let mut rows = Vec::with_capacity(count);
+    let mut at = 20;
+    for _ in 0..count {
+        let len = u32at(b, at)? as usize;
+        at += 4;
+        if len > 25000 {
+            return Err(fail());
+        }
+        rows.push(parse_rule(b.get(at..at + len).ok_or_else(fail)?)?);
+        at += len;
+    }
+    if at != b.len() {
+        return Err(fail());
+    }
+    Ok((generation, total, offset, rows))
+}
+pub fn firewall_rules(store: PolicyStore) -> io::Result<Vec<RuleRow>> {
+    let result = (|| {
+        let b = request(
+            Endpoint::Firewall,
+            12,
+            &[if store == PolicyStore::Local { 0 } else { 1 }],
+        )?;
+        let (generation, total, offset, mut rows) = rule_page(&b)?;
+        if offset != 0 {
+            return Err(fail());
+        }
+        while rows.len() < total {
+            let mut body = generation.to_le_bytes().to_vec();
+            let expected = rows.len();
+            body.extend((expected as u32).to_le_bytes());
+            let b = request(Endpoint::Firewall, 13, &body)?;
+            let (g, n, offset, more) = rule_page(&b)?;
+            if g != generation || n != total || offset != expected {
+                return Err(fail());
+            }
+            rows.extend(more);
+        }
+        let mut ids = std::collections::HashSet::new();
+        if rows.iter().any(|r| !ids.insert(&r.id)) {
+            return Err(fail());
+        }
+        Ok(rows)
+    })();
+    if result.is_err() {
+        let _ = request(Endpoint::Firewall, 14, &[]);
+    }
+    result
+}
+#[derive(Clone, Debug)]
+pub struct RuleReview {
+    pub enabled: u32,
+    pub direction: u32,
+    pub action: u32,
+    pub label: String,
+    pub path: String,
+    pub version: String,
+}
+fn decode_review(b: &[u8]) -> io::Result<RuleReview> {
+    let s = std::str::from_utf8(b).map_err(|_| fail())?;
+    let lines: Vec<_> = s.lines().collect();
+    if lines.len() != 4 {
+        return Err(fail());
+    }
+    let fields: Vec<_> = lines[0].split_whitespace().collect();
+    if fields.len() != 3 {
+        return Err(fail());
+    }
+    let num = |j: usize, prefix: &str| {
+        fields[j]
+            .strip_prefix(prefix)
+            .ok_or_else(fail)?
+            .parse::<u32>()
+            .map_err(|_| fail())
+    };
+    let field = |j: usize, prefix: &str| {
+        lines[j]
+            .strip_prefix(prefix)
+            .map(str::to_owned)
+            .ok_or_else(fail)
+    };
+    let r = RuleReview {
+        enabled: num(0, "state=")?,
+        direction: num(1, "direction=")?,
+        action: num(2, "action=")?,
+        label: field(1, "label=")?,
+        path: field(2, "path=")?,
+        version: field(3, "version=")?,
+    };
+    if !matches!(r.enabled, 1 | 2)
+        || !matches!(r.direction, 1 | 2)
+        || !matches!(r.action, 2 | 4)
+        || r.version.len() != 64
+        || !r.version.bytes().all(|x| x.is_ascii_hexdigit())
+    {
+        return Err(fail());
+    }
+    Ok(r)
+}
+pub fn review_rule(id: &str) -> io::Result<RuleReview> {
+    decode_review(&request(Endpoint::Firewall, 5, id.as_bytes())?)
+}
+pub fn set_rule(id: &str, token: &str, enabled: bool) -> io::Result<RuleReview> {
+    decode_review(&request(
+        Endpoint::Firewall,
+        if enabled { 6 } else { 7 },
+        format!("{id}\n{token}").as_bytes(),
+    )?)
+}

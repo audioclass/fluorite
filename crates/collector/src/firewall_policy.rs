@@ -206,6 +206,9 @@ struct Session {
 }
 impl Session {
     fn local() -> io::Result<Self> {
+        Self::store("PersistentStore", false)
+    }
+    fn store(store: &str, trace: bool) -> io::Result<Self> {
         let apartment = Apartment::new()?;
         let locator: IWbemLocator =
             unsafe { CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER) }.map_err(err)?;
@@ -237,8 +240,11 @@ impl Session {
         .map_err(err)?;
         let ctx: IWbemContext =
             unsafe { CoCreateInstance(&WbemContext, None, CLSCTX_INPROC_SERVER) }.map_err(err)?;
-        unsafe { ctx.SetValue(w!("PolicyStore"), 0, &VARIANT::from("PersistentStore")) }
-            .map_err(err)?;
+        unsafe { ctx.SetValue(w!("PolicyStore"), 0, &VARIANT::from(store)) }.map_err(err)?;
+        if trace {
+            unsafe { ctx.SetValue(w!("TracePolicyStore"), 0, &VARIANT::from(true)) }
+                .map_err(err)?;
+        }
         Ok(Self {
             services,
             ctx,
@@ -487,5 +493,184 @@ mod tests {
         }
         assert!(valid_id("fluorite-lab-editor-A"));
         assert!(valid_id("{a7eff9fe-f0c4-42c3-99c4-00cafe44fc00}"));
+    }
+}
+
+const MAX_POLICY_BYTES: usize = 2 * 1024 * 1024;
+const PAGE_BUDGET: usize = 96 * 1024;
+#[derive(Default)]
+pub struct RuleCache {
+    generation: u64,
+    snapshot: Option<(Instant, Vec<Vec<u8>>)>,
+}
+fn nullable_string(row: &IWbemClassObject, name: PCWSTR) -> io::Result<String> {
+    let v = prop(row, name)?;
+    if matches!(v.vt(), VT_EMPTY | VT_NULL) {
+        return Ok(String::new());
+    }
+    if v.vt() != VT_BSTR {
+        return Err(io::Error::other("Unexpected policy string type"));
+    }
+    let s = BSTR::try_from(&v).map_err(err)?.to_string();
+    if s.len() > 4096 || s.contains('\0') {
+        return Err(io::Error::other("Oversized policy string"));
+    }
+    Ok(s)
+}
+fn number(row: &IWbemClassObject, name: PCWSTR) -> io::Result<u32> {
+    u32::try_from(&prop(row, name)?).map_err(err)
+}
+fn encode_string(b: &mut Vec<u8>, s: &str) -> io::Result<()> {
+    if s.len() > 4096 {
+        return Err(io::Error::other("Oversized policy field"));
+    }
+    b.extend((s.len() as u16).to_le_bytes());
+    b.extend(s.as_bytes());
+    Ok(())
+}
+fn list_rules(active: bool) -> io::Result<Vec<Vec<u8>>> {
+    let session = Session::store(
+        if active {
+            "ActiveStore"
+        } else {
+            "PersistentStore"
+        },
+        active,
+    )?;
+    let deadline = Instant::now() + Duration::from_millis(3000);
+    let filters = session.rows(
+        "SELECT InstanceID,AppPath,Package FROM MSFT_NetApplicationFilter",
+        MAX_RULES,
+        deadline,
+    )?;
+    let mut paths = HashMap::<String, Option<(String, String)>>::new();
+    for r in filters {
+        let id = string(&r, w!("InstanceID"))?;
+        let path = nullable_string(&r, w!("AppPath"))?;
+        let package = nullable_string(&r, w!("Package"))?;
+        paths
+            .entry(id)
+            .and_modify(|v| *v = None)
+            .or_insert(Some((path, package)));
+    }
+    let rules=session.rows("SELECT InstanceID,DisplayName,PolicyStoreSource,PolicyStoreSourceType,Enabled,Direction,Action,Profiles,Owner,RuleGroup FROM MSFT_NetFirewallRule",MAX_RULES,deadline)?;
+    let mut result = Vec::new();
+    let mut size = 0usize;
+    let mut ids = HashSet::new();
+    for r in rules {
+        let id = string(&r, w!("InstanceID"))?;
+        let label = nullable_string(&r, w!("DisplayName"))?;
+        let source = nullable_string(&r, w!("PolicyStoreSource"))?;
+        let source_type = number(&r, w!("PolicyStoreSourceType"))?;
+        let enabled = number(&r, w!("Enabled"))?;
+        let direction = number(&r, w!("Direction"))?;
+        let action = number(&r, w!("Action"))?;
+        let profiles = number(&r, w!("Profiles"))?;
+        let owner = nullable_string(&r, w!("Owner"))?;
+        let group = nullable_string(&r, w!("RuleGroup"))?;
+        let (path, package) = paths.remove(&id).flatten().unwrap_or_default();
+        let unique = ids.insert(id.clone());
+        if !unique {
+            return Err(io::Error::other("Ambiguous provider rule identity"));
+        }
+        let eligible = !active
+            && source == "PersistentStore"
+            && source_type == 1
+            && owner.is_empty()
+            && package.is_empty()
+            && valid_id(&id)
+            && matches!(enabled, 1 | 2)
+            && matches!(direction, 1 | 2)
+            && matches!(action, 2 | 4)
+            && crate::firewall::path(&path).is_ok();
+        let mut b = Vec::new();
+        for n in [source_type, enabled, direction, action, profiles] {
+            b.extend(n.to_le_bytes());
+        }
+        b.push(u8::from(eligible));
+        for s in [&id, &label, &source, &group, &path, &package] {
+            encode_string(&mut b, s)?;
+        }
+        size = size
+            .checked_add(b.len())
+            .ok_or_else(|| io::Error::other("Policy inventory overflow"))?;
+        if size > MAX_POLICY_BYTES {
+            return Err(io::Error::other(
+                "Policy inventory exceeds bounded snapshot size",
+            ));
+        }
+        result.push((id, b));
+    }
+    result.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Ok(result.into_iter().map(|(_, b)| b).collect())
+}
+impl RuleCache {
+    pub fn clear(&mut self) {
+        self.snapshot = None;
+    }
+    pub fn refresh(&mut self, body: &[u8]) -> io::Result<Vec<u8>> {
+        self.clear();
+        let active = match body {
+            [0] => false,
+            [1] => true,
+            _ => return Err(io::Error::other("Invalid policy store selector")),
+        };
+        let rows = list_rules(active)?;
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Policy generation overflow"))?;
+        self.snapshot = Some((Instant::now(), rows));
+        self.page(self.generation, 0)
+    }
+    pub fn next(&mut self, body: &[u8]) -> io::Result<Vec<u8>> {
+        if body.len() != 12 {
+            return Err(io::Error::other("Invalid policy page"));
+        }
+        let generation = u64::from_le_bytes(body[..8].try_into().unwrap());
+        let offset = u32::from_le_bytes(body[8..].try_into().unwrap()) as usize;
+        self.page(generation, offset)
+    }
+    fn page(&mut self, generation: u64, offset: usize) -> io::Result<Vec<u8>> {
+        if generation != self.generation {
+            return Err(io::Error::other("Stale policy snapshot"));
+        }
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|(t, _)| t.elapsed() > Duration::from_secs(30))
+        {
+            self.clear();
+            return Err(io::Error::other("Policy snapshot expired"));
+        }
+        let (_, rows) = self
+            .snapshot
+            .as_ref()
+            .ok_or_else(|| io::Error::other("No policy snapshot"))?;
+        if offset > rows.len() {
+            return Err(io::Error::other("Invalid policy page offset"));
+        }
+        let mut b = Vec::new();
+        b.extend(generation.to_le_bytes());
+        b.extend((rows.len() as u32).to_le_bytes());
+        b.extend((offset as u32).to_le_bytes());
+        b.extend(0u32.to_le_bytes());
+        let mut count = 0usize;
+        for row in rows.iter().skip(offset).take(128) {
+            if b.len() + row.len() + 4 > PAGE_BUDGET {
+                break;
+            }
+            b.extend((row.len() as u32).to_le_bytes());
+            b.extend(row);
+            count += 1;
+        }
+        if offset < rows.len() && count == 0 {
+            return Err(io::Error::other("Policy row too large"));
+        }
+        b[16..20].copy_from_slice(&(count as u32).to_le_bytes());
+        if offset + count == rows.len() {
+            self.clear();
+        }
+        Ok(b)
     }
 }

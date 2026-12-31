@@ -76,6 +76,7 @@ fn run(h: SERVICE_STATUS_HANDLE, c: &Config) -> io::Result<()> {
     service_security::firewall_binary(&sid, &c.operator)?;
     service_security::grant_process_pin(&c.operator)?;
     firewall::probe()?;
+    let mut rules = crate::firewall_policy::RuleCache::default();
     pipe::firewall_serve(
         PIPE,
         &c.operator,
@@ -97,6 +98,15 @@ fn run(h: SERVICE_STATUS_HANDLE, c: &Config) -> io::Result<()> {
                 };
                 crate::lab_wfp::win::run_action(op)?;
                 return Ok(vec![0]);
+            }
+            match kind {
+                12 => return rules.refresh(body),
+                13 => return rules.next(body),
+                14 if body.is_empty() => {
+                    rules.clear();
+                    return Ok(vec![0]);
+                }
+                _ => rules.clear(),
             }
             if kind == 4 {
                 if !body.is_empty() {

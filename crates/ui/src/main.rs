@@ -103,6 +103,7 @@ enum Page {
     Settings,
 }
 struct Fluorite {
+    firewall: Option<FirewallView>,
     page: Page,
     range: Range,
     selection: AppSelector,
@@ -284,6 +285,7 @@ impl Fluorite {
         };
         Self {
             page: Page::Traffic,
+            firewall: None,
             range: Range::Live,
             selection: AppSelector::All,
             selected_name: None,
@@ -583,10 +585,10 @@ impl Fluorite {
     fn other_page(&mut self, ui: &mut egui::Ui) {
         match self.page {
             Page::Firewall => {
-                ui.heading("Firewall");
-                ui.label(muted("Windows Firewall is the source of truth."));
-                ui.add_space(18.0);
-                panel().show(ui,|ui|{ui.heading("Rule management");ui.label("Native rule inventory and exact reviewed local edits have been qualified separately.");ui.label(muted("The production rule list, direction controls and effective-status explanations are being connected. Ask to Connect is not enabled."));});
+                let demo = self.demo;
+                self.firewall
+                    .get_or_insert_with(|| FirewallView::new(demo))
+                    .ui(ui);
             }
             Page::Settings => {
                 ui.heading("Settings");
@@ -769,4 +771,317 @@ fn main() -> eframe::Result<()> {
         },
         Box::new(|cc| Ok(Box::new(Fluorite::new(cc, demo)))),
     )
+}
+
+enum FirewallJob {
+    List(model::PolicyStore),
+    Review(String),
+    Edit {
+        id: String,
+        token: String,
+        enabled: bool,
+    },
+}
+enum FirewallResult {
+    Rows(Vec<model::RuleRow>),
+    Reviewed(model::RuleReview),
+    Edited(model::RuleReview),
+}
+struct FirewallView {
+    store: model::PolicyStore,
+    rows: Vec<model::RuleRow>,
+    filter: String,
+    selected: Option<model::RuleRow>,
+    review: Option<model::RuleReview>,
+    jobs: Option<SyncSender<FirewallJob>>,
+    replies: Option<Receiver<Result<FirewallResult, String>>>,
+    busy: bool,
+    message: Option<String>,
+    demo: bool,
+}
+impl FirewallView {
+    fn new(demo: bool) -> Self {
+        let (jobs, replies) = if demo {
+            (None, None)
+        } else {
+            let (t, r) = mpsc::sync_channel::<FirewallJob>(1);
+            let (o, rx) = mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                while let Ok(job) = r.recv() {
+                    let result = match job {
+                        FirewallJob::List(store) => {
+                            model::firewall_rules(store).map(FirewallResult::Rows)
+                        }
+                        FirewallJob::Review(id) => {
+                            model::review_rule(&id).map(FirewallResult::Reviewed)
+                        }
+                        FirewallJob::Edit { id, token, enabled } => {
+                            model::set_rule(&id, &token, enabled).map(FirewallResult::Edited)
+                        }
+                    }
+                    .map_err(|e| e.to_string());
+                    if o.send(result).is_err() {
+                        break;
+                    }
+                }
+            });
+            (Some(t), Some(rx))
+        };
+        let mut s = Self {
+            store: model::PolicyStore::Local,
+            rows: Vec::new(),
+            filter: String::new(),
+            selected: None,
+            review: None,
+            jobs,
+            replies,
+            busy: false,
+            message: None,
+            demo,
+        };
+        s.refresh();
+        s
+    }
+    fn submit(&mut self, job: FirewallJob) {
+        if self.busy || self.demo {
+            return;
+        }
+        if let Some(tx) = &self.jobs
+            && tx.try_send(job).is_ok()
+        {
+            self.busy = true;
+            self.message = None;
+        }
+    }
+    fn refresh(&mut self) {
+        if self.demo {
+            self.rows = (0..5)
+                .map(|i| model::RuleRow {
+                    id: format!("demo-{i}"),
+                    name: [
+                        "Browser: web access",
+                        "Game client: inbound",
+                        "Cloud sync: outgoing",
+                        "Remote access: public network",
+                        "Example legacy rule",
+                    ][i]
+                        .into(),
+                    source: if self.store == model::PolicyStore::Local {
+                        "PersistentStore"
+                    } else {
+                        "ActiveStore"
+                    }
+                    .into(),
+                    group: "Example rules".into(),
+                    app: format!("C:\\Demo\\application-{i}.exe"),
+                    package: String::new(),
+                    source_type: 1,
+                    enabled: if i == 4 { 2 } else { 1 },
+                    direction: if i == 1 || i == 3 { 1 } else { 2 },
+                    action: if i == 1 || i == 3 { 4 } else { 2 },
+                    profiles: if i == 3 { 4 } else { 0 },
+                    editable: false,
+                })
+                .collect();
+            return;
+        }
+        self.submit(FirewallJob::List(self.store));
+    }
+    fn poll(&mut self) {
+        let result = self.replies.as_ref().and_then(|r| r.try_recv().ok());
+        if let Some(reply) = result {
+            self.busy = false;
+            match reply {
+                Ok(FirewallResult::Rows(rows)) => {
+                    self.rows = rows;
+                    self.message = None;
+                }
+                Ok(FirewallResult::Reviewed(review)) => self.review = Some(review),
+                Ok(FirewallResult::Edited(review)) => {
+                    if let Some(s) = &mut self.selected {
+                        s.enabled = review.enabled;
+                        if let Some(row) = self.rows.iter_mut().find(|r| r.id == s.id) {
+                            row.enabled = review.enabled;
+                        }
+                    }
+                    self.message = Some("Windows Firewall rule updated and read back.".into());
+                    self.review = Some(review);
+                }
+                Err(e) => {
+                    self.message = Some(e);
+                    self.review = None;
+                }
+            }
+        }
+    }
+    fn choose(&mut self, row: model::RuleRow) {
+        self.review = None;
+        self.selected = Some(row.clone());
+        if row.editable && !self.demo {
+            self.submit(FirewallJob::Review(row.id));
+        }
+    }
+    fn ui(&mut self, ui: &mut egui::Ui) {
+        self.poll();
+        ui.label(RichText::new("Firewall").size(30.0).strong());
+        ui.label(muted("Windows Defender Firewall is the source of truth."));
+        ui.add_space(16.0);
+        ui.horizontal(|ui| {
+            let mut new_store = self.store;
+            ui.add_enabled_ui(!self.busy, |ui| {
+                ui.selectable_value(&mut new_store, model::PolicyStore::Local, "Local rules");
+                ui.selectable_value(
+                    &mut new_store,
+                    model::PolicyStore::Effective,
+                    "Effective policy",
+                );
+                if ui.button("Refresh").clicked() {
+                    self.refresh();
+                }
+            });
+            if new_store != self.store {
+                self.store = new_store;
+                self.rows.clear();
+                self.selected = None;
+                self.review = None;
+                self.refresh();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.filter)
+                        .hint_text("Search rules or apps")
+                        .desired_width(220.0),
+                );
+            });
+        });
+        if self.busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(muted("Reading native policy…"));
+            });
+        }
+        if let Some(m) = &self.message {
+            ui.label(RichText::new(m).color(AMBER));
+        }
+        ui.add_space(10.0);
+        let width = ui.available_width();
+        let mut chosen = None;
+        panel().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    text(format!("{} rules", self.rows.len()))
+                        .size(17.0)
+                        .strong(),
+                );
+                ui.label(muted(if self.store == model::PolicyStore::Effective {
+                    "Effective store · read-only"
+                } else {
+                    "Persistent store · eligible rules editable"
+                }));
+            });
+            ui.add_space(8.0);
+            let needle = self.filter.to_lowercase();
+            egui::ScrollArea::vertical()
+                .max_height(335.0)
+                .show(ui, |ui| {
+                    egui::Grid::new("rules")
+                        .num_columns(4)
+                        .striped(true)
+                        .min_col_width((width - 90.0).max(140.0) / 4.0)
+                        .spacing([12., 8.])
+                        .show(ui, |ui| {
+                            for label in ["RULE", "DIRECTION", "ACTION", "ADMIN STATUS"] {
+                                ui.label(muted(label).size(11.));
+                            }
+                            ui.end_row();
+                            for row in &self.rows {
+                                if !needle.is_empty()
+                                    && !format!("{} {} {} {}", row.name, row.app, row.group, row.id)
+                                        .to_lowercase()
+                                        .contains(&needle)
+                                {
+                                    continue;
+                                }
+                                let label = if row.name.is_empty() {
+                                    &row.id
+                                } else {
+                                    &row.name
+                                };
+                                if ui
+                                    .add_enabled(
+                                        !self.busy,
+                                        egui::Button::selectable(
+                                            self.selected.as_ref().is_some_and(|r| r.id == row.id),
+                                            label,
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Truncate),
+                                    )
+                                    .on_hover_text(format!("{label}\n{}", row.app))
+                                    .clicked()
+                                {
+                                    chosen = Some(row.clone());
+                                }
+                                ui.label(if row.direction == 1 {
+                                    "Inbound"
+                                } else if row.direction == 2 {
+                                    "Outbound"
+                                } else {
+                                    "Unknown"
+                                });
+                                ui.label(
+                                    RichText::new(if row.action == 2 {
+                                        "Allow"
+                                    } else if row.action == 4 {
+                                        "Block"
+                                    } else {
+                                        "Other"
+                                    })
+                                    .color(if row.action == 4 { AMBER } else { MINT }),
+                                );
+                                ui.label(
+                                    RichText::new(if row.enabled == 1 {
+                                        "Enabled"
+                                    } else if row.enabled == 2 {
+                                        "Disabled"
+                                    } else {
+                                        "Unknown"
+                                    })
+                                    .color(if row.enabled == 1 { MINT } else { MUTED }),
+                                );
+                                ui.end_row();
+                            }
+                        });
+                });
+        });
+        if let Some(row) = chosen {
+            self.choose(row);
+        }
+        if let Some(row) = self.selected.clone() {
+            ui.add_space(14.0);
+            panel().show(ui,|ui|{
+                ui.label(text(&row.name).size(18.0).strong());
+                ui.label(muted(format!("Rule ID: {}",row.id)));ui.label(muted(format!("Origin: {}",row.source)));
+                if !row.app.is_empty(){ui.label(text(&row.app));}
+                ui.label(muted(format!("Profile mask: {} | {} | {}",row.profiles,if row.direction==1{"Inbound"}else{"Outbound"},if row.action==4{"Block"}else{"Allow"})));
+                ui.horizontal(|ui|{
+                    ui.label(muted("Effective status:"));
+                    ui.label(RichText::new(if row.enabled==2{"Disabled"}else{"Unknown / conditional"}).color(if row.enabled==2{MUTED}else{AMBER}).strong());
+                });
+                if row.enabled==1{ui.label(muted("Enabled is administrative state, not proof every connection is permitted. Exact scope/precedence analysis is a separate check."));}
+                if self.demo{ui.label(muted("Demo only: does not change firewall rules."));}
+                else if row.editable{
+                    if let Some(review)=self.review.clone(){
+                        if review.path!=row.app && !review.path.eq_ignore_ascii_case(&row.app){ui.label(RichText::new("Application scope differs; refresh before editing.").color(AMBER));}
+                        else {
+                            let enable=review.enabled==2;
+                            ui.label(muted("The reviewed local Windows Firewall rule will be modified directly."));
+                            if ui.add_enabled(!self.busy,egui::Button::new(if enable{"Enable this rule"}else{"Disable this rule"})).clicked(){
+                                self.submit(FirewallJob::Edit{id:row.id,token:review.version,enabled:enable});
+                            }
+                        }
+                    }else{ui.label(muted("Waiting for exact rule review."));}
+                }else{ui.label(muted("Read-only: effective, protected or unsupported rule scope."));}
+            });
+        }
+    }
 }
