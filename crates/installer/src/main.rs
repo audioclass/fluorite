@@ -1,6 +1,7 @@
 //! Native installation engine. No shell scripts, driver, firewall-wide
 //! changes, user/group changes or policy relaxation. A packaged UI can call
 //! this narrowly scoped engine after elevation. No graphical launch as admin.
+mod upgrade;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -1122,13 +1123,16 @@ fn run() -> Result<()> {
         [mode, op, flag] if mode == "install" && flag == "--automatic" => {
             install(&dir, &p, op, true, false)
         }
+        [mode] if mode == "validate-upgrade" => upgrade::run(&dir, &p, true),
+        [mode] if mode == "upgrade" => upgrade::run(&dir, &p, false),
+        [mode] if mode == "recover-upgrade" => upgrade::recover(&p),
         [mode] if mode == "validate-uninstall" => uninstall(&p, false, true),
         [mode] if mode == "uninstall" => uninstall(&p, false, false),
         [mode, flag] if mode == "uninstall" && flag == "--remove-history" => {
             uninstall(&p, true, false)
         }
         _ => Err(err(
-            "Usage: fluorite-install validate-install <operator SID> | install <operator SID> [--automatic] | validate-uninstall | uninstall [--remove-history]",
+            "Usage: fluorite-install validate-install <operator SID> | install <operator SID> [--automatic] | validate-upgrade | upgrade | recover-upgrade | validate-uninstall | uninstall [--remove-history]",
         )),
     }
 }
