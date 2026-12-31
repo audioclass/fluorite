@@ -505,12 +505,166 @@ pub mod win {
         Ok(())
     }
 
+    const FAMILY_SUB: GUID = GUID::from_u128(0x6cc3fbc2_4caa_4d73_9d92_742a666d90a3);
+    const FAMILY_BASE: u128 = 0x9f7f7696_7845_49a5_ac5d_219505527010;
+    fn family_cleanup_verified(e: &Engine) -> io::Result<()> {
+        let mut sub = ptr::null_mut();
+        let r = unsafe { FwpmSubLayerGetByKey0(e.0, &FAMILY_SUB, &mut sub) };
+        if r != FWP_E_SUBLAYER_NOT_FOUND as u32 {
+            if r == 0 {
+                let _owned = Mem(sub);
+                return Err(io::Error::other("Family sublayer still present"));
+            }
+            check(r)?;
+        }
+        for i in 0..8 {
+            let key = GUID::from_u128(FAMILY_BASE + i);
+            let mut p = ptr::null_mut();
+            let r = unsafe { FwpmFilterGetByKey0(e.0, &key, &mut p) };
+            if r != FWP_E_FILTER_NOT_FOUND as u32 {
+                if r == 0 {
+                    let _owned = Mem(p);
+                    return Err(io::Error::other("Family filter still present"));
+                }
+                check(r)?;
+            }
+        }
+        Ok(())
+    }
+    fn family_add(e: &Engine, index: u16, known: bool, a: &Mem<FWP_BYTE_BLOB>) -> io::Result<()> {
+        let v6 = index >= 2;
+        let port = 53233 + index;
+        let protocol = if index.is_multiple_of(2) { 6 } else { 17 };
+        let mut name = wide(NAME);
+        let display = FWPM_DISPLAY_DATA0 {
+            name: name.as_mut_ptr(),
+            description: ptr::null_mut(),
+        };
+        let mut v6addr = FWP_BYTE_ARRAY16 {
+            byteArray16: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        };
+        let address = if v6 {
+            condition(
+                FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                FWP_BYTE_ARRAY16_TYPE,
+                FWP_CONDITION_VALUE0_0 {
+                    byteArray16: &mut v6addr,
+                },
+            )
+        } else {
+            condition(
+                FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                FWP_UINT32,
+                FWP_CONDITION_VALUE0_0 { uint32: IP },
+            )
+        };
+        let mut c = vec![
+            condition(
+                FWPM_CONDITION_IP_REMOTE_PORT,
+                FWP_UINT16,
+                FWP_CONDITION_VALUE0_0 { uint16: port },
+            ),
+            condition(
+                FWPM_CONDITION_IP_PROTOCOL,
+                FWP_UINT8,
+                FWP_CONDITION_VALUE0_0 { uint8: protocol },
+            ),
+            address,
+        ];
+        if known {
+            c.push(condition(
+                FWPM_CONDITION_ALE_APP_ID,
+                FWP_BYTE_BLOB_TYPE,
+                FWP_CONDITION_VALUE0_0 { byteBlob: a.0 },
+            ));
+        }
+        let f = FWPM_FILTER0 {
+            filterKey: GUID::from_u128(FAMILY_BASE + u128::from(index) * 2 + u128::from(known)),
+            displayData: display,
+            layerKey: if v6 {
+                FWPM_LAYER_ALE_AUTH_CONNECT_V6
+            } else {
+                FWPM_LAYER_ALE_AUTH_CONNECT_V4
+            },
+            subLayerKey: FAMILY_SUB,
+            weight: FWP_VALUE0 {
+                r#type: FWP_UINT8,
+                Anonymous: FWP_VALUE0_0 {
+                    uint8: if known { 12 } else { 1 },
+                },
+            },
+            numFilterConditions: c.len() as u32,
+            filterCondition: c.as_mut_ptr(),
+            action: FWPM_ACTION0 {
+                r#type: if known {
+                    FWP_ACTION_PERMIT
+                } else {
+                    FWP_ACTION_BLOCK
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        check(unsafe { FwpmFilterAdd0(e.0, &f, ptr::null_mut(), ptr::null_mut()) })
+    }
+    fn families() -> io::Result<()> {
+        let mut h = ptr::null_mut();
+        let s = FWPM_SESSION0 {
+            flags: FWPM_SESSION_FLAG_DYNAMIC,
+            txnWaitTimeoutInMSec: 1000,
+            ..Default::default()
+        };
+        check(unsafe { FwpmEngineOpen0(ptr::null(), 10, ptr::null(), &s, &mut h) })?;
+        let e = Engine(h);
+        family_cleanup_verified(&e)?;
+        let mut p = ptr::null_mut();
+        check(unsafe {
+            FwpmGetAppIdFromFileName0(
+                wide(r"C:\ProgramData\fluorite-lab-fixtures\account-A\traffic.exe").as_ptr(),
+                &mut p,
+            )
+        })?;
+        if p.is_null() {
+            return Err(io::Error::other("Missing fixture identity"));
+        }
+        let a = Mem(p);
+        check(unsafe { FwpmTransactionBegin0(e.0, 0) })?;
+        let result = (|| {
+            add_policy_sub(&e, FAMILY_SUB, 0x2800)?;
+            for i in 0..4 {
+                family_add(&e, i, false, &a)?;
+                family_add(&e, i, true, &a)?;
+            }
+            check(unsafe { FwpmTransactionCommit0(e.0) })
+        })();
+        if result.is_err() {
+            unsafe { FwpmTransactionAbort0(e.0) };
+            result?;
+        }
+        println!("FAMILY_READY");
+        use std::io::Write;
+        std::io::stdout().flush()?;
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        drop(e);
+        family_cleanup_verified(&engine()?)?;
+        println!("Family fixture absent");
+        Ok(())
+    }
+
     pub fn run_action(action: &str) -> io::Result<()> {
         if !std::env::var("COMPUTERNAME")
             .unwrap_or_default()
             .eq_ignore_ascii_case("windows11-lab")
         {
             return Err(io::Error::other("Disposable lab only"));
+        }
+        if action == "families" {
+            return families();
+        }
+        if action == "families-status" {
+            family_cleanup_verified(&engine()?)?;
+            println!("Family fixture absent");
+            return Ok(());
         }
         if action == "arbitration" || action == "arbitration-deny" {
             return arbitration(action == "arbitration-deny");
