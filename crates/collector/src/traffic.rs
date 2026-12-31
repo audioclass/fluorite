@@ -238,3 +238,139 @@ pub fn verify(stats: &Stats, cases: &[TestCase]) -> bool {
     }
     ok
 }
+
+/// Sustained synthetic traffic, without Internet or disk writes. Both
+/// endpoints run as independent child processes; collector resource
+/// measurements do not include their payload generation.
+const LOAD_BLOCK: usize = 1024 * 1024;
+pub fn load_server(blocks: u64) -> io::Result<()> {
+    use std::io::Write;
+    if !(1..=15360).contains(&blocks) {
+        return Err(io::Error::other("Invalid loopback load size"));
+    }
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    println!("{}", listener.local_addr()?.port());
+    io::stdout().flush()?;
+    let (mut socket, peer) = listener.accept()?;
+    if !peer.ip().is_loopback() {
+        return Err(io::Error::other("Load peer is not loopback"));
+    }
+    socket.set_read_timeout(Some(DEADLINE))?;
+    socket.set_write_timeout(Some(DEADLINE))?;
+    let mut data = vec![0; LOAD_BLOCK];
+    for _ in 0..blocks {
+        socket.read_exact(&mut data)?;
+        check(&data)?;
+        socket.write_all(&data)?;
+    }
+    Ok(())
+}
+pub fn load_client(port: u16, blocks: u64, mib_per_second: u64) -> io::Result<()> {
+    if port == 0 || !(1..=15360).contains(&blocks) || !(1..=128).contains(&mib_per_second) {
+        return Err(io::Error::other("Invalid loopback load parameters"));
+    }
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let mut socket = TcpStream::connect_timeout(&address, DEADLINE)?;
+    socket.set_read_timeout(Some(DEADLINE))?;
+    socket.set_write_timeout(Some(DEADLINE))?;
+    let mut data = vec![PAYLOAD; LOAD_BLOCK];
+    let start = Instant::now();
+    for i in 0..blocks {
+        socket.write_all(&data)?;
+        data.fill(0);
+        socket.read_exact(&mut data)?;
+        check(&data)?;
+        let due = Duration::from_secs_f64((i + 1) as f64 / mib_per_second as f64);
+        if let Some(remaining) = due.checked_sub(start.elapsed()) {
+            thread::sleep(remaining);
+        }
+    }
+    Ok(())
+}
+pub fn run_load(
+    server_exe: &Path,
+    client_exe: &Path,
+    seconds: u64,
+    rate: u64,
+    failed: &std::sync::atomic::AtomicBool,
+) -> io::Result<u64> {
+    use std::{
+        io::{BufRead, BufReader},
+        sync::{atomic::Ordering, mpsc},
+    };
+    if !(1..=120).contains(&seconds) || !(1..=128).contains(&rate) {
+        return Err(io::Error::other("Invalid paced load duration/rate"));
+    }
+    let blocks = seconds * rate;
+    let command = Command::new(server_exe)
+        .args(["load-server", &blocks.to_string()])
+        .stdout(Stdio::piped())
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x08000000)
+        .spawn()?;
+    let mut server = ChildGuard(command);
+    let output = server
+        .0
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("Missing fixture readiness pipe"))?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    let ready = thread::spawn(move || {
+        let mut reader = BufReader::new(output);
+        let mut line = String::new();
+        let result = reader.read_line(&mut line).and_then(|n| {
+            if n == 0 {
+                Err(io::Error::other("Load server exited before readiness"))
+            } else {
+                line.trim().parse::<u16>().map_err(io::Error::other)
+            }
+        });
+        let _ = tx.send(result);
+    });
+    let port = rx
+        .recv_timeout(DEADLINE)
+        .map_err(|_| io::Error::other("Load server readiness timeout"))??;
+    ready
+        .join()
+        .map_err(|_| io::Error::other("Load server readiness failed"))?;
+    let start = Instant::now();
+    let mut client = ChildGuard(
+        Command::new(client_exe)
+            .args([
+                "load-client",
+                &port.to_string(),
+                &blocks.to_string(),
+                &rate.to_string(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .stdin(Stdio::null())
+            .creation_flags(0x08000000)
+            .spawn()?,
+    );
+    loop {
+        if failed.load(Ordering::Acquire) {
+            return Err(io::Error::other("Collector health stopped paced load"));
+        }
+        let c = client.0.try_wait()?;
+        let s = server.0.try_wait()?;
+        if c.is_some_and(|status| !status.success()) || s.is_some_and(|status| !status.success()) {
+            return Err(io::Error::other("Synthetic load child failed"));
+        }
+        if c.is_some() && s.is_some() {
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(seconds + 15) {
+            return Err(io::Error::other("Paced load fixture timed out"));
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let bytes = blocks * LOAD_BLOCK as u64;
+    let elapsed = start.elapsed().as_secs_f64();
+    println!(
+        "Controlled independent-child loopback: {bytes} bytes each direction; {elapsed:.2}s; {:.1} Mbit/s each direction",
+        bytes as f64 * 8. / elapsed / 1_000_000.
+    );
+    Ok(bytes)
+}

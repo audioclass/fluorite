@@ -1,6 +1,9 @@
 //! Bounded asynchronous timeline writer. The sole DB connection owns queries
 //! as well as writes, so dashboard paging cannot pin a second WAL snapshot.
-use super::{Graph, Policy, TierStatus, Timeline, TimelineBatch, TimelineCommit};
+use super::{
+    Graph, Policy, TierStatus, Timeline, TimelineBatch, TimelineCommit,
+    health::{Fault, Gap},
+};
 use crate::{AppId, EpochStart, Result};
 use std::{
     io,
@@ -42,6 +45,18 @@ enum Request {
         reply: Reply<(u64, bool)>,
     },
     Status(Reply<[TierStatus; 4]>),
+    Confirm {
+        through: i64,
+        reply: Reply<u64>,
+    },
+    Gap {
+        gap: Gap,
+        reply: Reply<bool>,
+    },
+    Faults {
+        limit: usize,
+        reply: Reply<Vec<Fault>>,
+    },
     Stop(Reply<Shutdown>),
 }
 fn close(db: &mut Timeline, epoch: [u8; 16], failed: bool) -> Result<Shutdown> {
@@ -86,6 +101,19 @@ fn serve(mut db: Timeline, epoch: [u8; 16], rx: Receiver<Request>) {
             }
             Request::Status(reply) => {
                 let _ = reply.send(db.status().map_err(|e| e.to_string()));
+            }
+            Request::Confirm { through, reply } => {
+                let result = db.confirm_health(epoch, through).map_err(|e| e.to_string());
+                failed |= result.is_err();
+                let _ = reply.send(result);
+            }
+            Request::Gap { gap, reply } => {
+                let result = db.record_gap(epoch, gap).map_err(|e| e.to_string());
+                failed |= result.is_err();
+                let _ = reply.send(result);
+            }
+            Request::Faults { limit, reply } => {
+                let _ = reply.send(db.faults(limit).map_err(|e| e.to_string()));
             }
             Request::Stop(reply) => {
                 let _ = reply.send(close(&mut db, epoch, failed).map_err(|e| e.to_string()));
@@ -203,6 +231,33 @@ impl Worker {
             .as_ref()
             .ok_or_else(|| io::Error::other("Timeline worker closed"))?
             .send(Request::Status(reply))
+            .map_err(|_| io::Error::other("Timeline worker disconnected"))?;
+        Ok(rx.recv()?.map_err(io::Error::other)?)
+    }
+    pub fn confirm_health(&self, through: i64) -> Result<u64> {
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Timeline worker closed"))?
+            .send(Request::Confirm { through, reply })
+            .map_err(|_| io::Error::other("Timeline worker disconnected"))?;
+        Ok(rx.recv()?.map_err(io::Error::other)?)
+    }
+    pub fn record_gap(&self, gap: Gap) -> Result<bool> {
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Timeline worker closed"))?
+            .send(Request::Gap { gap, reply })
+            .map_err(|_| io::Error::other("Timeline worker disconnected"))?;
+        Ok(rx.recv()?.map_err(io::Error::other)?)
+    }
+    pub fn faults(&self, limit: usize) -> Result<Vec<Fault>> {
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Timeline worker closed"))?
+            .send(Request::Faults { limit, reply })
             .map_err(|_| io::Error::other("Timeline worker disconnected"))?;
         Ok(rx.recv()?.map_err(io::Error::other)?)
     }

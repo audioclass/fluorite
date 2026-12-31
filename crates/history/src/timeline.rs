@@ -11,6 +11,7 @@ use std::{
 };
 
 pub const YEAR: i64 = 366 * 86_400;
+pub mod health;
 pub mod worker;
 const STEPS: [i64; 4] = [1, 5, 60, 3600];
 const WINDOWS: [i64; 4] = [3600, 86_400, 30 * 86_400, YEAR];
@@ -80,6 +81,7 @@ pub struct TimelineBatch {
     id: [u8; 16],
     now: i64,
     seconds: Vec<Second>,
+    provisional: bool,
 }
 impl TimelineBatch {
     pub fn new(
@@ -127,7 +129,15 @@ impl TimelineBatch {
             id,
             now,
             seconds,
+            provisional: false,
         })
+    }
+    /// Production capture may write observed bytes before its health
+    /// watermark is confirmed. Eligibility is retained separately; these
+    /// seconds do not count as complete until the explicit confirmation.
+    pub fn provisional(mut self) -> Self {
+        self.provisional = true;
+        self
     }
     pub fn sequence(&self) -> u64 {
         self.sequence
@@ -232,7 +242,7 @@ impl Timeline {
             if count != 0 {
                 return Err(err("Not an empty fluorite timeline database"));
             }
-        } else if version != 2 || app != 0x464c554f {
+        } else if version != 3 || app != 0x464c554f {
             return Err(err("Unsupported or unrelated timeline database"));
         }
         if version == 0 {
@@ -281,7 +291,13 @@ impl Timeline {
                 CREATE TABLE timeline_state(singleton INTEGER PRIMARY KEY CHECK(singleton=1), last_second INTEGER NOT NULL) STRICT;
                 INSERT INTO timeline_state VALUES(1,-1);
                 CREATE TABLE writer_state(singleton INTEGER PRIMARY KEY CHECK(singleton=1), epoch BLOB NOT NULL CHECK(length(epoch)=16), sequence INTEGER NOT NULL CHECK(sequence>=0), last_batch BLOB CHECK(last_batch IS NULL OR length(last_batch)=16), clean INTEGER NOT NULL CHECK(clean IN(0,1))) STRICT;
-                PRAGMA application_id=1179407695; PRAGMA user_version=2; COMMIT;"
+                CREATE TABLE pending_health(at INTEGER PRIMARY KEY CHECK(at>=0)) STRICT;
+                CREATE TABLE health_faults(seq INTEGER PRIMARY KEY, epoch BLOB NOT NULL CHECK(length(epoch)=16), token BLOB NOT NULL CHECK(length(token)=16),
+                    reason INTEGER NOT NULL CHECK(reason BETWEEN 1 AND 6), start INTEGER NOT NULL CHECK(start>=0), end INTEGER NOT NULL CHECK(end>start),
+                    events INTEGER NOT NULL CHECK(events>=0), tx INTEGER NOT NULL CHECK(tx>=0), rx INTEGER NOT NULL CHECK(rx>=0),
+                    UNIQUE(epoch,token,reason)) STRICT;
+                CREATE INDEX health_fault_end ON health_faults(end);
+                PRAGMA application_id=1179407695; PRAGMA user_version=3; COMMIT;"
             )?;
         }
         let mut wal = path.as_os_str().to_os_string();
@@ -303,6 +319,9 @@ impl Timeline {
         let previous_unclean = prior.as_ref().is_some_and(|w| !w.clean);
         if previous_unclean && !recover_unclean {
             return Err(err("Unclean timeline epoch requires exclusive recovery"));
+        }
+        if previous_unclean {
+            health::recover_pending(&tx, prior.as_ref().expect("unclean epoch exists"))?;
         }
         let last_sequence = if let Some(prior) = prior.filter(|w| w.epoch == epoch) {
             tx.execute("UPDATE writer_state SET clean=0 WHERE singleton=1", [])?;
@@ -337,6 +356,13 @@ impl Timeline {
         Ok(())
     }
     pub fn finish_epoch(&mut self, epoch: [u8; 16]) -> Result<()> {
+        let pending: u64 = self
+            .conn
+            .query_row("SELECT count(*) FROM pending_health", [], |r| r.get(0))?;
+        if pending != 0 {
+            return Err(err("Unconfirmed capture coverage remains pending"));
+        }
+
         if self.conn.execute(
             "UPDATE writer_state SET clean=1 WHERE singleton=1 AND epoch=?1 AND clean=0",
             [&epoch[..]],
@@ -410,6 +436,7 @@ impl Timeline {
                 tx=tx+excluded.tx,rx=rx+excluded.rx,events=events+excluded.events,
                 peak_tx=max(peak_tx,excluded.peak_tx),peak_rx=max(peak_rx,excluded.peak_rx)",
             )?;
+            let mut pending_health = tx.prepare("INSERT INTO pending_health(at) VALUES(?1)")?;
             let mut coverage = tx.prepare("INSERT INTO coverage VALUES(?1,?2,1,?3)
                 ON CONFLICT(tier,bucket) DO UPDATE SET observed=observed+1,complete=complete+excluded.complete")?;
             for s in &batch.seconds {
@@ -423,6 +450,9 @@ impl Timeline {
                     return Err(err(
                         "Finalized second is outside all retained history tiers",
                     ));
+                }
+                if batch.provisional && s.complete {
+                    pending_health.execute([s.at])?;
                 }
                 let mut total = Volume::default();
                 for sample in &s.apps {
@@ -462,7 +492,11 @@ impl Timeline {
                     }
                 }
                 for &(tier, bucket) in &buckets {
-                    coverage.execute(params![tier, bucket, i64::from(s.complete)])?;
+                    coverage.execute(params![
+                        tier,
+                        bucket,
+                        i64::from(s.complete && !batch.provisional)
+                    ])?;
                     if total.tx != 0 || total.rx != 0 || total.events != 0 {
                         usage.execute(params![
                             tier,
@@ -475,6 +509,10 @@ impl Timeline {
                     }
                 }
             }
+        }
+        let pending: u64 = tx.query_row("SELECT count(*) FROM pending_health", [], |r| r.get(0))?;
+        if pending > health::MAX_PENDING {
+            return Err(err("Capture health confirmation window exceeded"));
         }
         for i in 0..4 {
             let tier = i as i64;
@@ -504,6 +542,13 @@ impl Timeline {
         if let Some(s) = batch.seconds.last() {
             tx.execute("UPDATE timeline_state SET last_second=?1", [s.at])?;
         }
+        health::prune_faults(
+            &tx,
+            batch
+                .now
+                .saturating_sub(self.policy.retention_seconds)
+                .max(0),
+        )?;
         tx.execute(
             "UPDATE writer_state SET sequence=?1,last_batch=?2 WHERE singleton=1",
             params![checked_int(batch.sequence)?, &batch.id[..]],
@@ -575,6 +620,7 @@ impl Timeline {
             };
         }
         tx.execute("DELETE FROM apps WHERE id>1 AND refs=0", [])?;
+        health::prune_faults(&tx, now.saturating_sub(seconds).max(0))?;
         tx.commit()?;
         self.policy = policy;
         Ok(status)

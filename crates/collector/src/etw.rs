@@ -258,6 +258,11 @@ unsafe extern "system" fn callback(record: *mut EVENT_RECORD) {
             bytes: event.bytes,
         });
     }
+    if let Some(ingress) = consumer.stream.as_mut()
+        && matches!(&decoded, Decode::UnsupportedVersion | Decode::Truncated)
+    {
+        ingress.unsupported();
+    }
     consumer.stats.observe(decoded);
 }
 
@@ -299,7 +304,13 @@ fn capture_inner<T>(
     stream: Option<stream::Ingress>,
     work: impl FnOnce() -> io::Result<T>,
 ) -> io::Result<(Capture, T)> {
+    let health = stream.as_ref().map(stream::Ingress::health_signal);
+    let start_before = identity::qpc()?;
     let mut session = Session::start(audit, paths)?;
+    if let Some(ref signal) = health {
+        signal.begin(start_before, identity::qpc()?)?;
+    }
+
     let mut logger_name = session.name.clone();
     let (tx, rx) = mpsc::sync_channel(1);
     let consumer = thread::spawn(move || -> io::Result<Consumer> {
@@ -363,9 +374,37 @@ fn capture_inner<T>(
     };
     // Give the consumer a scheduling opportunity before starting test traffic.
     thread::sleep(Duration::from_millis(250));
-    let result = work();
+    let result = if let Some(signal) = health {
+        // Query only our own trace periodically. No callback is blocked by
+        // database work or a health checkpoint.
+        thread::scope(|scope| {
+            let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
+            let owned = &session;
+            let monitor = scope.spawn(move || {
+                while let Err(mpsc::RecvTimeoutError::Timeout) =
+                    stop_rx.recv_timeout(Duration::from_secs(5))
+                {
+                    if let Ok(at) = identity::qpc() {
+                        let healthy = owned
+                            .control(EVENT_TRACE_CONTROL_QUERY)
+                            .is_ok_and(|p| p.EventsLost == 0 && p.RealTimeBuffersLost == 0);
+                        signal.checkpoint(at, healthy);
+                    } else {
+                        break;
+                    }
+                }
+            });
+            let result = work();
+            let _ = stop_tx.send(());
+            let _ = monitor.join();
+            result
+        })
+    } else {
+        work()
+    };
     let flush = session.control(EVENT_TRACE_CONTROL_FLUSH);
     thread::sleep(Duration::from_millis(250));
+    let stop_before = identity::qpc()?;
     let stop = session.stop();
     if stop.is_err() {
         // CloseTrace can unblock a real-time ProcessTrace call on another thread.
@@ -381,7 +420,15 @@ fn capture_inner<T>(
     flush?;
     let properties = stop?;
     let streaming = match state.stream.take() {
-        Some(ingress) => Some(ingress.finish(end_qpc?)),
+        Some(ingress) => Some(ingress.finish(
+            end_qpc?,
+            stop_before,
+            properties.EventsLost == 0
+                && properties.RealTimeBuffersLost == 0
+                && state.stats.unsupported == 0
+                && state.stats.truncated == 0
+                && result.is_ok(),
+        )),
         None => None,
     };
     Ok((

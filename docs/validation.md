@@ -153,3 +153,27 @@ Elevated release results on Windows:
 Reopening the committed timeline produced exact all-traffic byte/event totals and the expected independent app and startup-process TX/RX counts. Both temporary executable and database fixtures were removed after the runs. The earlier finite identity-only ordinary test also conserved all decoded bytes, including a small explicitly Unknown portion. A low-traffic 90-second ordinary run does not establish high-throughput streaming, hours-long operation or whole-product resource use.
 
 All 47 workspace tests and Clippy passed. No service, firewall rule, telemetry, real permanent history or public IPC endpoint was installed. Next qualify sustained/burst streaming, persisted health/gap markers, orderly service ownership and restart, authenticated local IPC and UI resource measurements.
+
+
+## Sustained streaming and durable health recovery
+
+The recovery-aware timeline schema (v3; no installed v1/v2 live history to migrate) stores finalized second eligibility separately from observed bytes. The worker writes observed byte/event totals provisionally; an explicit health confirmation upgrades only eligible seconds within the active epoch. The collector queries its own trace every five seconds and confirms finalized coverage after the reorder allowance, with a final health checkpoint after stopping and draining the trace. Startup and shutdown edges are partial based on actual trace start/stop brackets. The UI must not treat pending or missing coverage as complete zero traffic.
+
+Late evidence, detected ETW or ingress loss, clock gaps and collector errors can create durable bounded gap records. A gap removes unconfirmed eligibility and invalidates previously confirmed coverage; recent fine flags allow exact subtraction across tiers, while older overlapping coarse buckets are conservatively incomplete if the fine flags have expired. Observed bytes are never fabricated or erased by the invalidation. Identical gap retries are idempotent. An actual fixture child exited abruptly without closing its database or marking its writer clean; exclusive recovery reopened committed values, retained the confirmed seconds, left the provisional seconds incomplete, and recorded the unclean restart. A 600-second pending-health cap and 4,096 fault-record cap bound the metadata. The diagnostic still discards its scratch history when its test fails; production must handle failure to persist a fault, reconcile health after a service restart, and define access/lifecycle ownership before keeping permanent real history.
+
+The paced workload used two independent loopback child processes with identical executable names and separate verified Unicode paths. Each exchanged and checked 4,026,531,840 payload bytes in each direction in 60.09 seconds (536.0 Mbit/s each direction), with no network/disk payload outside the localhost test. Both app totals matched exactly. Both sides are counted by the collector (loopback totals are not internet billing or NIC wire bytes). Traffic generation ran in separate children, so the collector CPU measurement excludes their work.
+
+| Metric | 15s controlled regression | 60s paced load | 120s ordinary |
+|---|---:|---:|---:|
+| Decoded and stored events | 1,612 | 18,305 | 4,404 |
+| Captured/stored bytes | Exact | Exact | Exact |
+| Verified executable path coverage | 100% | 100% | 100% |
+| Observed / confirmed complete seconds | 17 / 15 | 64 / 61 | 121 / 119 |
+| Health checkpoints | 4 | 13 | 24 |
+| Reported ETW, ingress, late or metadata loss | 0 | 0 | 0 |
+| Peak collector + writer working set | 26.23 MiB | 25.99 MiB | 25.39 MiB |
+| Final working set | 20.41 MiB | 20.32 MiB | 19.61 MiB |
+| Avg CPU (fraction of 16-logical-processor host) | 0.104% | 0.022% | 0.018% |
+| Queries during capture / worst latency | 3 / 0.3 ms | 12 / 0.4 ms | 23 / 0.5 ms |
+
+All 55 workspace tests and Clippy passed. This validates the stated bounded workload and recovery-aware storage model, not hours-long endurance, sustained external link saturation, high connection-cardinality or a whole installed product. The durable service, secured local interface, destination-level data and filtering still need qualification. All three scratch databases and test executable copies were removed after their runs.

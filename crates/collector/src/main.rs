@@ -151,6 +151,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let args: Vec<String> = std::env::args().collect();
     let command = args.get(1).map(String::as_str);
+    if command == Some("load-server") {
+        let blocks: u64 = args
+            .get(2)
+            .ok_or_else(|| io::Error::other("Missing blocks"))?
+            .parse()?;
+        return Ok(traffic::load_server(blocks)?);
+    }
+    if command == Some("load-client") {
+        let port: u16 = args
+            .get(2)
+            .ok_or_else(|| io::Error::other("Missing port"))?
+            .parse()?;
+        let blocks: u64 = args
+            .get(3)
+            .ok_or_else(|| io::Error::other("Missing blocks"))?
+            .parse()?;
+        let rate: u64 = args
+            .get(4)
+            .ok_or_else(|| io::Error::other("Missing rate"))?
+            .parse()?;
+        return Ok(traffic::load_client(port, blocks, rate)?);
+    }
+    if command == Some("load-fixture") {
+        let exe = std::env::current_exe()?;
+        let seconds: u64 = args.get(2).map(String::as_str).unwrap_or("2").parse()?;
+        let rate: u64 = args.get(3).map(String::as_str).unwrap_or("32").parse()?;
+        traffic::run_load(
+            &exe,
+            &exe,
+            seconds,
+            rate,
+            &std::sync::atomic::AtomicBool::new(false),
+        )?;
+        return Ok(());
+    }
     if command == Some("traffic-client") {
         let protocol = args
             .get(2)
@@ -224,6 +259,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             );
             clean && plausible
+        }
+        Some("stream-load") => {
+            let seconds: u64 = args.get(2).map(String::as_str).unwrap_or("60").parse()?;
+            let rate: u64 = args.get(3).map(String::as_str).unwrap_or("64").parse()?;
+            let clean = stream::run_load(seconds, rate)?;
+            metrics::print(start.elapsed())?;
+            println!(
+                "Sustained streaming collector/history comparison: {}",
+                if clean { "PASS" } else { "NOT QUALIFIED" }
+            );
+            clean
         }
         Some("stream-test") | Some("stream-capture") => {
             let controlled = command == Some("stream-test");

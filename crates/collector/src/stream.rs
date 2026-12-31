@@ -10,6 +10,7 @@ use fluorite_history::{
     AppId,
     timeline::{
         AppSecond, Policy, Second, Timeline, TimelineBatch, TimelineCommit,
+        health::{Gap, Reason},
         worker::{QueueError, Receipt, Worker},
     },
 };
@@ -80,7 +81,19 @@ pub(crate) enum Event {
     Net(Network),
     Classic(Transition),
     Modern(Transition),
-    End(i64),
+    Begin {
+        before: i64,
+        after: i64,
+    },
+    Health {
+        at: i64,
+        healthy: bool,
+    },
+    End {
+        at: i64,
+        complete_before: i64,
+        healthy: bool,
+    },
 }
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct IngressSummary {
@@ -93,6 +106,7 @@ pub(crate) struct Ingress {
     tx: SyncSender<Event>,
     map: DeviceMap,
     summary: IngressSummary,
+    unhealthy: Arc<AtomicBool>,
 }
 impl Ingress {
     pub(crate) fn new(tx: SyncSender<Event>) -> Self {
@@ -100,6 +114,7 @@ impl Ingress {
             tx,
             map: DeviceMap::load(),
             summary: IngressSummary::default(),
+            unhealthy: Arc::new(AtomicBool::new(false)),
         }
     }
     pub(crate) fn network(&mut self, n: Network) {
@@ -107,36 +122,87 @@ impl Ingress {
             self.tx.try_send(Event::Net(n))
         {
             self.summary.dropped.add(n);
+            self.unhealthy.store(true, Ordering::Release);
         }
     }
     fn send_meta(&mut self, e: Event) {
         if self.tx.try_send(e).is_err() {
             self.summary.metadata_dropped += 1;
+            self.unhealthy.store(true, Ordering::Release);
         }
     }
     pub(crate) fn classic(&mut self, record: &EVENT_RECORD) {
         match crate::process_etw::decode(record) {
             Ok(Some(e)) => self.send_meta(Event::Classic(e)),
             Ok(None) => {}
-            Err(_) => self.summary.metadata_errors += 1,
+            Err(_) => {
+                self.summary.metadata_errors += 1;
+                self.unhealthy.store(true, Ordering::Release);
+            }
         }
     }
     pub(crate) fn modern(&mut self, record: &EVENT_RECORD) {
         match identity::decode_modern(record, &self.map) {
             Ok(Some(e)) => self.send_meta(Event::Modern(e)),
             Ok(None) => {}
-            Err(_) => self.summary.metadata_errors += 1,
+            Err(_) => {
+                self.summary.metadata_errors += 1;
+                self.unhealthy.store(true, Ordering::Release);
+            }
         }
     }
-    pub(crate) fn finish(mut self, end: i64) -> IngressSummary {
-        // Only the controller calls this after the callback thread has
-        // exited. A blocking terminal marker is safe here, never in ETW.
-        if self.tx.send(Event::End(end)).is_err() {
-            self.summary.metadata_dropped += 1
+    pub(crate) fn unsupported(&mut self) {
+        self.summary.unsupported += 1;
+        self.unhealthy.store(true, Ordering::Release);
+    }
+    pub(crate) fn health_signal(&self) -> HealthSignal {
+        HealthSignal {
+            tx: self.tx.clone(),
+            unhealthy: Arc::clone(&self.unhealthy),
+        }
+    }
+    pub(crate) fn finish(
+        mut self,
+        end: i64,
+        complete_before: i64,
+        session_healthy: bool,
+    ) -> IngressSummary {
+        let healthy = session_healthy && !self.unhealthy.load(Ordering::Acquire);
+        if self
+            .tx
+            .send(Event::End {
+                at: end,
+                complete_before,
+                healthy,
+            })
+            .is_err()
+        {
+            self.summary.metadata_dropped += 1;
         }
         self.summary
     }
 }
+pub(crate) struct HealthSignal {
+    tx: SyncSender<Event>,
+    unhealthy: Arc<AtomicBool>,
+}
+impl HealthSignal {
+    pub(crate) fn begin(&self, before: i64, after: i64) -> io::Result<()> {
+        self.tx
+            .send(Event::Begin { before, after })
+            .map_err(|_| io::Error::other("Streaming aggregator unavailable at start"))
+    }
+    pub(crate) fn checkpoint(&self, at: i64, session_healthy: bool) {
+        if !session_healthy {
+            self.unhealthy.store(true, Ordering::Release);
+        }
+        let healthy = !self.unhealthy.load(Ordering::Acquire);
+        if self.tx.try_send(Event::Health { at, healthy }).is_err() {
+            self.unhealthy.store(true, Ordering::Release);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Counts {
     known: Totals,
@@ -146,6 +212,7 @@ struct Counts {
     metadata_late: u64,
     capacity_errors: u64,
     seconds: u64,
+    eligible_complete: u64,
     max_pending: usize,
     max_classic: usize,
     max_modern: usize,
@@ -153,6 +220,7 @@ struct Counts {
 struct Model {
     clock: Clock,
     first: i64,
+    complete_from: i64,
     next: i64,
     pending: BTreeMap<i64, Vec<Network>>,
     pending_count: usize,
@@ -167,6 +235,7 @@ impl Model {
         Self {
             clock,
             first,
+            complete_from: first + 1,
             next: first,
             pending: BTreeMap::new(),
             pending_count: 0,
@@ -283,10 +352,13 @@ impl Model {
                 .collect::<io::Result<Vec<_>>>()?;
             result.push(Second {
                 at: second,
-                complete: second != self.first && Some(second) != end,
+                complete: second >= self.complete_from && end.is_none_or(|t| second < t),
                 apps: samples,
             });
             self.counts.seconds += 1;
+            if result.last().is_some_and(|s| s.complete) {
+                self.counts.eligible_complete += 1;
+            }
         }
         self.next = until;
         self.compact();
@@ -346,6 +418,9 @@ struct History {
     buffer: Vec<Second>,
     rows: usize,
     committed: u64,
+    confirmed: u64,
+    health_checks: u64,
+    last_confirmed: i64,
     queries: u64,
     max_query_ms: f64,
 }
@@ -362,6 +437,9 @@ impl History {
             buffer: vec![],
             rows: 0,
             committed: 0,
+            confirmed: 0,
+            health_checks: 0,
+            last_confirmed: 0,
             queries: 0,
             max_query_ms: 0.,
         })
@@ -401,7 +479,8 @@ impl History {
             id,
             now,
             std::mem::take(&mut self.buffer),
-        )?;
+        )?
+        .provisional();
         self.rows = 0;
         while self.pending.len() >= 4 {
             self.receive()?
@@ -444,16 +523,53 @@ impl History {
         self.max_query_ms = self.max_query_ms.max(t.elapsed().as_secs_f64() * 1000.);
         Ok(())
     }
-    fn finish(mut self) -> Result<(u64, u64, f64)> {
+    fn ready(&mut self) -> Result<()> {
         self.flush()?;
         while !self.pending.is_empty() {
             self.receive()?;
         }
+        Ok(())
+    }
+    fn confirm(&mut self, through: i64) -> Result<()> {
+        if through <= self.last_confirmed || self.sequence == 0 && self.buffer.is_empty() {
+            return Ok(());
+        }
+        self.ready()?;
+        self.confirmed += self.worker.confirm_health(through)?;
+        self.health_checks += 1;
+        self.last_confirmed = through;
+        Ok(())
+    }
+    fn fault(&mut self, reason: Reason, start: i64, end: i64, dropped: Totals) -> Result<()> {
+        self.ready()?;
+        let mut token = [0; 16];
+        token[..8].copy_from_slice(&self.sequence.to_le_bytes());
+        token[8..].copy_from_slice(&start.to_le_bytes());
+        self.worker.record_gap(Gap {
+            token,
+            reason,
+            start,
+            end: end.max(start + 1),
+            dropped_events: dropped.events,
+            dropped_sent: dropped.sent,
+            dropped_received: dropped.received,
+        })?;
+        Ok(())
+    }
+    fn finish(mut self, through: i64) -> Result<(u64, u64, u64, u64, f64)> {
+        self.ready()?;
+        self.confirm(through)?;
         let done = self.worker.shutdown()?;
         if !done.clean || !done.checkpoint_complete {
             return Err(io::Error::other("Timeline shutdown incomplete").into());
         }
-        Ok((self.committed, self.queries, self.max_query_ms))
+        Ok((
+            self.committed,
+            self.confirmed,
+            self.health_checks,
+            self.queries,
+            self.max_query_ms,
+        ))
     }
 }
 struct StreamReport {
@@ -461,6 +577,8 @@ struct StreamReport {
     first: i64,
     end: i64,
     committed: u64,
+    confirmed: u64,
+    health_checks: u64,
     queries: u64,
     max_query_ms: f64,
 }
@@ -469,27 +587,88 @@ fn aggregate(rx: Receiver<Event>, path: PathBuf, clock: Clock) -> Result<StreamR
     let mut history = History::new(path)?;
     let mut last_poll = Instant::now();
     let mut last_graph = Instant::now();
-    let end = loop {
+    let mut begun = false;
+    let (end, complete_before, healthy) = loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(Event::Net(n)) => model.net(n)?,
-            Ok(Event::Classic(e)) => model.metadata(e, false, true)?,
-            Ok(Event::Modern(e)) => model.metadata(e, true, true)?,
-            Ok(Event::End(at)) => break clock.second(at),
+            Ok(Event::Begin { before, after }) => {
+                if begun {
+                    return Err(io::Error::other("Repeated capture start").into());
+                }
+                begun = true;
+                model.first = clock.second(before);
+                model.next = model.first;
+                model.complete_from = clock.second(after) + 1;
+                history.last_confirmed = model.first;
+            }
+            Ok(Event::Net(n)) => {
+                if let Err(e) = model.net(n) {
+                    let mut dropped = Totals::default();
+                    dropped.add(n);
+                    let start = clock.second(n.time);
+                    let reason = if start < model.next {
+                        Reason::LateEvent
+                    } else {
+                        Reason::IngressPressure
+                    };
+                    history.fault(reason, start, model.next.max(start + 1), dropped)?;
+                    return Err(e.into());
+                }
+            }
+            Ok(event @ (Event::Classic(_) | Event::Modern(_))) => {
+                let (e, modern) = match event {
+                    Event::Classic(e) => (e, false),
+                    Event::Modern(e) => (e, true),
+                    _ => unreachable!(),
+                };
+                let start = clock.second(e.time);
+                if let Err(error) = model.metadata(e, modern, true) {
+                    let reason = if start < model.next {
+                        Reason::LateEvent
+                    } else {
+                        Reason::IngressPressure
+                    };
+                    history.fault(reason, start, model.next.max(start + 1), Totals::default())?;
+                    return Err(error.into());
+                }
+            }
+            Ok(Event::Health { at, healthy }) => {
+                if !healthy {
+                    history.fault(
+                        Reason::EtwLoss,
+                        history.last_confirmed,
+                        clock.second(at) + 1,
+                        Totals::default(),
+                    )?;
+                    return Err(io::Error::other("Capture health checkpoint reported loss").into());
+                }
+                let until = clock.second(at) - LAG;
+                history.add(model.finalize(until, None)?)?;
+                history.confirm(until.min(model.next))?;
+            }
+            Ok(Event::End {
+                at,
+                complete_before,
+                healthy,
+            }) => break (clock.second(at), clock.second(complete_before), healthy),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return Err(io::Error::other("Capture ended without terminal marker").into());
             }
         }
-        if last_poll.elapsed() >= Duration::from_millis(200) {
+        if begun && last_poll.elapsed() >= Duration::from_millis(200) {
             last_poll = Instant::now();
             if !clock.stable()? {
+                history.fault(
+                    Reason::ClockGap,
+                    history.last_confirmed,
+                    clock.second(identity::qpc()?) + 1,
+                    Totals::default(),
+                )?;
                 return Err(
                     io::Error::other("UTC clock correction; capture window unqualified").into(),
                 );
             }
             let until = clock.second(identity::qpc()?) - LAG;
-            // Allow buffered events to arrive before committing. If an event
-            // later crosses the finalized boundary, reject this scratch run.
             history.add(model.finalize(until, None)?)?;
             if last_graph.elapsed() >= Duration::from_secs(5) && history.sequence > 0 {
                 last_graph = Instant::now();
@@ -497,16 +676,27 @@ fn aggregate(rx: Receiver<Event>, path: PathBuf, clock: Clock) -> Result<StreamR
             }
         }
     };
-    history.add(model.finalize(end + 1, Some(end))?)?;
+    history.add(model.finalize(end + 1, Some(complete_before))?)?;
     if !model.pending.is_empty() {
         return Err(io::Error::other("Event later than end marker").into());
     }
-    let (committed, queries, max_query_ms) = history.finish()?;
+    if !healthy {
+        history.fault(
+            Reason::EtwLoss,
+            history.last_confirmed,
+            end + 1,
+            Totals::default(),
+        )?;
+        return Err(io::Error::other("Final capture health reported loss").into());
+    }
+    let (committed, confirmed, health_checks, queries, max_query_ms) = history.finish(end + 1)?;
     Ok(StreamReport {
         counts: model.counts,
         first: model.first,
         end: end + 1,
         committed,
+        confirmed,
+        health_checks,
         queries,
         max_query_ms,
     })
@@ -543,6 +733,7 @@ fn verify_store(
     r: &StreamReport,
     capture: &crate::etw::Capture,
     fixture: Option<&identity::Fixture>,
+    load_bytes: Option<u64>,
 ) -> Result<bool> {
     let db = Timeline::open(path, Policy::default())?;
     let graph = db.graph(r.first, r.end, 1, None)?;
@@ -599,7 +790,10 @@ fn verify_store(
     let mut case_ok = true;
     if let Some(fixture) = fixture {
         let paths = fixture.expected()?;
-        for (path, expected) in [(&paths[0], 2 * 1048576u64), (&paths[1], 2 * 65536u64)] {
+        for (path, expected) in [
+            (&paths[0], load_bytes.unwrap_or(2 * 1048576)),
+            (&paths[1], load_bytes.unwrap_or(2 * 65536)),
+        ] {
             let app = AppId::verified(path)?;
             let graph = db.graph(r.first, r.end, 1, Some(&app))?;
             let tx = graph.points.iter().map(|p| p.sent).sum::<u64>();
@@ -611,25 +805,33 @@ fn verify_store(
                 if ok { "MATCH" } else { "DIFFERENCE" }
             );
         }
-        let path = std::env::current_exe()?;
-        let app = AppId::verified(
-            &identity::normalize_dos(
-                path.to_str()
-                    .ok_or_else(|| io::Error::other("Non-Unicode current executable"))?,
-            )
-            .ok_or_else(|| io::Error::other("Invalid executable path"))?,
-        )?;
-        let graph = db.graph(r.first, r.end, 1, Some(&app))?;
-        let expected = 2 * (1048576u64 + 65536);
-        let tx = graph.points.iter().map(|p| p.sent).sum::<u64>();
-        let rx = graph.points.iter().map(|p| p.received).sum::<u64>();
-        let ok = tx == expected && rx == expected;
-        case_ok &= ok;
-        println!(
-            "Startup-process history: expected each direction {expected}, stored {tx}/{rx}: {}",
-            if ok { "MATCH" } else { "DIFFERENCE" }
-        );
+        if load_bytes.is_none() {
+            let path = std::env::current_exe()?;
+            let app = AppId::verified(
+                &identity::normalize_dos(
+                    path.to_str()
+                        .ok_or_else(|| io::Error::other("Non-Unicode current executable"))?,
+                )
+                .ok_or_else(|| io::Error::other("Invalid executable path"))?,
+            )?;
+            let graph = db.graph(r.first, r.end, 1, Some(&app))?;
+            let expected = 2 * (1048576u64 + 65536);
+            let tx = graph.points.iter().map(|p| p.sent).sum::<u64>();
+            let rx = graph.points.iter().map(|p| p.received).sum::<u64>();
+            let ok = tx == expected && rx == expected;
+            case_ok &= ok;
+            println!(
+                "Startup-process history: expected each direction {expected}, stored {tx}/{rx}: {}",
+                if ok { "MATCH" } else { "DIFFERENCE" }
+            );
+        }
     }
+    println!(
+        "Health checkpoints {}; confirmed complete seconds {}; durable fault count {}",
+        r.health_checks,
+        r.confirmed,
+        db.faults(1)?.len()
+    );
     let ingress = capture
         .streaming
         .ok_or_else(|| io::Error::other("No ingress summary"))?;
@@ -638,7 +840,9 @@ fn verify_store(
         && case_ok
         && observed == r.committed
         && r.committed == r.counts.seconds
-        && complete == r.committed.saturating_sub(2)
+        && complete == r.confirmed
+        && complete == r.counts.eligible_complete
+        && r.confirmed > 0
         && r.counts.late.events == 0
         && r.counts.metadata_late == 0
         && r.counts.capacity_errors == 0
@@ -662,6 +866,15 @@ fn verify_store(
 }
 /// No persistent service, firewall changes, or exported traffic data.
 pub fn run(seconds: u64, controlled: bool) -> Result<bool> {
+    run_inner(seconds, controlled, None)
+}
+pub fn run_load(seconds: u64, rate: u64) -> Result<bool> {
+    if !(10..=120).contains(&seconds) || !(1..=128).contains(&rate) {
+        return Err(io::Error::other("Invalid streaming load parameters").into());
+    }
+    run_inner(seconds, true, Some(rate))
+}
+fn run_inner(seconds: u64, controlled: bool, load_rate: Option<u64>) -> Result<bool> {
     if !(10..=180).contains(&seconds) {
         return Err(io::Error::other("Streaming test duration must be 10-180 seconds").into());
     }
@@ -686,10 +899,17 @@ pub fn run(seconds: u64, controlled: bool) -> Result<bool> {
         result
     });
     let captured = crate::etw::capture_stream(Ingress::new(tx), || {
+        let mut duration = seconds;
         if let Some(f) = &fixture {
-            crate::traffic::run_with_executables(f.paths())?;
+            if let Some(rate) = load_rate {
+                let paths = f.paths();
+                crate::traffic::run_load(paths[0], paths[1], seconds, rate, &failed)?;
+                duration = 2;
+            } else {
+                crate::traffic::run_with_executables(f.paths())?;
+            }
         }
-        let deadline = Instant::now() + Duration::from_secs(seconds);
+        let deadline = Instant::now() + Duration::from_secs(duration);
         while Instant::now() < deadline {
             if failed.load(Ordering::Acquire) {
                 return Err(io::Error::other("Streaming aggregator stopped"));
@@ -704,7 +924,13 @@ pub fn run(seconds: u64, controlled: bool) -> Result<bool> {
         .map_err(io::Error::other);
     let report = aggregated?;
     let (capture, ()) = captured?;
-    verify_store(&path, &report, &capture, fixture.as_ref())
+    verify_store(
+        &path,
+        &report,
+        &capture,
+        fixture.as_ref(),
+        load_rate.map(|rate| rate * seconds * 1048576),
+    )
 }
 
 #[cfg(test)]

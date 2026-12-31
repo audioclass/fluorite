@@ -75,10 +75,14 @@ Do not interrupt the test by killing it; allow its bounded run to finish.
 ```powershell
 .\target\release\fluorite-collector.exe identity-test
 .\target\release\fluorite-collector.exe stream-test 15
-.\target\release\fluorite-collector.exe stream-capture 90
+.\target\release\fluorite-collector.exe stream-load 60 64
+.\target\release\fluorite-collector.exe stream-capture 120
 ```
 
 The live pipeline remains a validation diagnostic, not an installed daily
 driver. If event loss, a late event, clock correction or capacity exhaustion
-occurs, the test fails and its scratch history is discarded; production
-needs durable gap markers and recovery before retained live data is safe.
+occurs, the test fails and its scratch history is discarded. Observed
+bytes are written provisionally until ETW health checks confirm their
+coverage; durable gap and abrupt-epoch recovery are also validated on
+scratch databases. Production service ownership, restart, access control,
+and UI remain to be qualified.
