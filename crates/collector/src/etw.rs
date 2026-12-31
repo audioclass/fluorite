@@ -125,7 +125,10 @@ fn recovery_handle(expected: &GUID, p: &EVENT_TRACE_PROPERTIES) -> io::Result<CO
     let handle = unsafe { p.Wnode.Anonymous1.HistoricalContext };
     if !same_guid(expected, &p.Wnode.Guid)
         || handle == 0
-        || p.LogFileMode != (EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE)
+        || p.LogFileMode
+            != (EVENT_TRACE_REAL_TIME_MODE
+                | EVENT_TRACE_SYSTEM_LOGGER_MODE
+                | EVENT_TRACE_STOP_ON_HYBRID_SHUTDOWN)
         || p.EnableFlags != (EVENT_TRACE_FLAG_NETWORK_TCPIP | EVENT_TRACE_FLAG_PROCESS)
         || p.LogFileNameOffset != 0
     {
@@ -134,7 +137,9 @@ fn recovery_handle(expected: &GUID, p: &EVENT_TRACE_PROPERTIES) -> io::Result<CO
             same_guid(expected, &p.Wnode.Guid),
             handle != 0,
             p.LogFileMode,
-            EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE,
+            EVENT_TRACE_REAL_TIME_MODE
+                | EVENT_TRACE_SYSTEM_LOGGER_MODE
+                | EVENT_TRACE_STOP_ON_HYBRID_SHUTDOWN,
             p.EnableFlags,
             EVENT_TRACE_FLAG_NETWORK_TCPIP | EVENT_TRACE_FLAG_PROCESS,
             p.LogFileNameOffset
@@ -221,6 +226,9 @@ impl Session {
             .map(|dir| TraceLease::prepare(dir, &guid))
             .transpose()?;
         let mut props = Properties::new(&name, guid, audit);
+        if service_dir.is_some() {
+            props.header.LogFileMode |= EVENT_TRACE_STOP_ON_HYBRID_SHUTDOWN;
+        }
         let mut handle = CONTROLTRACE_HANDLE { Value: 0 };
         // SAFETY: properties owns enough storage for the NUL-terminated name.
         let status = unsafe { StartTraceW(&mut handle, name.as_ptr(), &mut props.header) };
@@ -679,7 +687,13 @@ mod lease_tests {
         let name = service_logger(&guid);
         let mut p = Properties::new(&name, guid, true);
         p.header.Wnode.Anonymous1.HistoricalContext = 42;
+        p.header.LogFileMode |= EVENT_TRACE_STOP_ON_HYBRID_SHUTDOWN;
         assert_eq!(recovery_handle(&guid, &p.header).unwrap().Value, 42);
+        p.header.LogFileMode ^=
+            EVENT_TRACE_STOP_ON_HYBRID_SHUTDOWN | EVENT_TRACE_PERSIST_ON_HYBRID_SHUTDOWN;
+        assert!(recovery_handle(&guid, &p.header).is_err());
+        p.header.LogFileMode ^=
+            EVENT_TRACE_STOP_ON_HYBRID_SHUTDOWN | EVENT_TRACE_PERSIST_ON_HYBRID_SHUTDOWN;
         p.header.Wnode.Guid = GUID::from_u128(1);
         assert!(recovery_handle(&guid, &p.header).is_err());
         p.header.Wnode.Guid = guid;
