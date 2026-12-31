@@ -9,6 +9,7 @@ mod geo_map;
 mod gl_probe;
 mod live_tail;
 mod overview;
+mod profile_editor;
 mod protect;
 mod window_chrome;
 use eframe::egui::{self, Color32, FontId, RichText, Stroke, Vec2};
@@ -181,6 +182,7 @@ struct Fluorite {
     protect: Option<protect::ProtectView>,
     connections: Option<connections::ConnectionsView>,
     advanced_rules: bool,
+    profile_editor: Option<profile_editor::ProfileEditor>,
     detail: Option<app_detail::AppDetail>,
     app_table: Option<app_overview::AppTable>,
     settings: Option<SettingsView>,
@@ -390,6 +392,7 @@ impl Fluorite {
             protect: None,
             connections: None,
             advanced_rules: false,
+            profile_editor: None,
             detail: None,
             app_table: None,
             settings: None,
@@ -656,6 +659,22 @@ impl Fluorite {
     fn app_navigation(&mut self, ctx: &egui::Context, nav: protect::Navigation) {
         match nav {
             protect::Navigation::None => {}
+            protect::Navigation::Profiles {
+                path,
+                direction,
+                desired,
+                exact,
+            } => {
+                if !self.demo {
+                    self.profile_editor = Some(profile_editor::ProfileEditor::new(
+                        ctx.clone(),
+                        path,
+                        direction,
+                        desired,
+                        exact,
+                    ));
+                }
+            }
             protect::Navigation::Details(path, title) => self.open_detail(ctx, path, title),
             protect::Navigation::Rules(path) => {
                 let fw = self
@@ -910,13 +929,24 @@ impl Fluorite {
                             protect.refresh_policy();
                         }
                     }
-                    self.firewall
-                        .get_or_insert_with(|| FirewallView::new(demo))
-                        .ui(ui);
+                    let fw = self.firewall.get_or_insert_with(|| FirewallView::new(demo));
+                    fw.ui(ui);
+                    if let Some(row) = fw.profile_request.take() {
+                        self.app_navigation(
+                            ui.ctx(),
+                            protect::Navigation::Profiles {
+                                path: row.app,
+                                direction: row.direction,
+                                desired: None,
+                                exact: Some(row.id),
+                            },
+                        );
+                    }
                 } else {
                     let view = self
                         .protect
                         .get_or_insert_with(|| protect::ProtectView::new(ui.ctx().clone(), demo));
+                    view.set_window(self.range, self.scope);
                     let nav = view.ui(ui);
                     self.app_navigation(ui.ctx(), nav);
                 }
@@ -1450,6 +1480,20 @@ impl eframe::App for Fluorite {
                         });
                 }
             });
+        if let Some(editor) = &mut self.profile_editor {
+            let (done, refresh) = editor.ui(ui.ctx());
+            if done {
+                self.profile_editor = None;
+            }
+            if refresh {
+                if let Some(view) = &mut self.protect {
+                    view.refresh_policy();
+                }
+                if let Some(fw) = &mut self.firewall {
+                    fw.refresh();
+                }
+            }
+        }
         window_chrome::resize_edges(ui.ctx());
     }
 }
@@ -1587,6 +1631,7 @@ struct FirewallView {
     rows: Vec<model::RuleRow>,
     filter: String,
     selected: Option<model::RuleRow>,
+    profile_request: Option<model::RuleRow>,
     review: Option<model::RuleReview>,
     status: Option<model::RuleStatus>,
     jobs: Option<SyncSender<FirewallJob>>,
@@ -1633,6 +1678,7 @@ impl FirewallView {
             rows: Vec::new(),
             filter: String::new(),
             selected: None,
+            profile_request: None,
             review: None,
             status: None,
             jobs,
@@ -1911,13 +1957,16 @@ impl FirewallView {
                             let enable=review.enabled==2;
                             ui.label(muted("The reviewed local Windows Firewall rule will be modified directly."));
                             if ui.add_enabled(!self.busy,egui::Button::new(if enable{"Enable this rule"}else{"Disable this rule"})).clicked(){
-                                self.submit(FirewallJob::Edit{id:row.id,token:review.version,enabled:enable});
+                                self.submit(FirewallJob::Edit{id:row.id.clone(),token:review.version,enabled:enable});
+                            }
+                            if ui.add_enabled(!self.busy,egui::Button::new("Change network profiles…")).clicked(){
+                                self.profile_request=Some(row.clone());
                             }
                         }
                     }else{ui.label(muted("Waiting for exact rule review."));}
                 }else{ui.label(muted("Read-only: effective, protected or unsupported rule scope."));}
             });
-            if !open {
+            if !open || self.profile_request.is_some() {
                 self.selected = None;
                 self.review = None;
                 self.status = None;

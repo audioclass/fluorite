@@ -78,6 +78,7 @@ fn run(h: SERVICE_STATUS_HANDLE, c: &Config) -> io::Result<()> {
     firewall::probe()?;
     let cache = crate::firewall_policy::PolicyCache::new(c.install.clone())?;
     let mut bulk = crate::firewall_policy::BulkProofJob::default();
+    let mut profile_edit = crate::firewall_policy::ProfileEditJob::default();
     let mut rules = crate::firewall_policy::RuleCache::default();
     pipe::firewall_serve(
         PIPE,
@@ -90,6 +91,25 @@ fn run(h: SERVICE_STATUS_HANDLE, c: &Config) -> io::Result<()> {
             Ok(())
         },
         |kind, body| {
+            // All other native mutations are serialized with the asynchronous
+            // profile edit. Never block the pipe waiting for native completion.
+            if kind == 30 {
+                return profile_edit.poll(body);
+            }
+            if kind == 29 {
+                bulk.invalidate();
+                rules.clear();
+                return profile_edit.start(body, &cache, &STOP);
+            }
+            // Avoid returning a legacy inventory or proof captured mid-edit,
+            // including a paged snapshot that could outlive the mutation.
+            // The cache-only read remains responsive and returns Pending.
+            if profile_edit.busy() && !matches!(kind, 26 | 27) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Profile edit active; refresh actual state",
+                ));
+            }
             // Cached generations are independent of legacy inventory paging.
             // A write guard stops publication until the native edit is done.
             let _cache_mutation = if matches!(kind, 2 | 3 | 6 | 7 | 17 | 18 | 19 | 20) {
@@ -103,7 +123,7 @@ fn run(h: SERVICE_STATUS_HANDLE, c: &Config) -> io::Result<()> {
             } else {
                 None
             };
-            if kind == 5 {
+            if matches!(kind, 5 | 28) {
                 cache.invalidate();
             }
             if kind == 26 {
@@ -115,7 +135,7 @@ fn run(h: SERVICE_STATUS_HANDLE, c: &Config) -> io::Result<()> {
             bulk.expire();
             // Any policy mutation, or a new inventory/review generation, makes
             // an outstanding proof snapshot stale. Never return it afterward.
-            if matches!(kind, 2 | 3 | 5 | 6 | 7 | 12 | 14 | 17 | 18 | 19 | 20) {
+            if matches!(kind, 2 | 3 | 5 | 6 | 7 | 12 | 14 | 17 | 18 | 19 | 20 | 28) {
                 bulk.invalidate();
             }
             #[cfg(feature = "lab-wfp")]
@@ -175,6 +195,9 @@ fn run(h: SERVICE_STATUS_HANDLE, c: &Config) -> io::Result<()> {
             }
             if kind == 6 || kind == 7 {
                 return crate::firewall_policy::parse_toggle(body, kind == 6);
+            }
+            if kind == 28 {
+                return crate::firewall_policy::parse_profile_review(body);
             }
             if (16..=20).contains(&kind) {
                 return Ok(vec![firewall::apply_direction(&c.install, kind, body)?]);

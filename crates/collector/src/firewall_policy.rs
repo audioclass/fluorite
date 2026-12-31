@@ -336,6 +336,9 @@ impl Session {
         time_check(deadline)
     }
     fn review(&self, id: &str, deadline: Instant) -> io::Result<Review> {
+        self.review_mode(id, deadline, false)
+    }
+    fn review_mode(&self, id: &str, deadline: Instant, profile_edit: bool) -> io::Result<Review> {
         if !valid_id(id) {
             return Err(io::Error::other("Unsupported exact rule identifier"));
         }
@@ -371,12 +374,42 @@ impl Session {
             return Err(io::Error::other("Unsupported rule direction or action"));
         }
         let label = string(row, w!("DisplayName"))?;
+        let profiles = if profile_edit {
+            let group = nullable_string(row, w!("RuleGroup"))?;
+            if managed_profile_rule(id, &label, &group) {
+                return Err(io::Error::other("Managed rule profiles are read-only"));
+            }
+            let raw = number(row, w!("Profiles"))?;
+            canonical_profiles(raw)?;
+            Some(raw)
+        } else {
+            None
+        };
         let filters = self.rows(&format!("ASSOCIATORS OF {{{rel}}}"), 32, deadline)?;
         let mut scopes = Vec::new();
         let mut path = None;
+        let mut seen = HashSet::new();
         for filter in filters {
             let class = string(&filter, w!("__CLASS"))?;
+            if profile_edit {
+                // Profile associations are the only associations intentionally
+                // affected by a profile edit; verify all seven filter classes.
+                if class == "MSFT_NetFirewallProfile" {
+                    continue;
+                }
+                if !profile_filter_class(&class)
+                    || !seen.insert(class.clone())
+                    || string(&filter, w!("InstanceID"))? != id
+                {
+                    return Err(io::Error::other(
+                        "Unsupported or ambiguous filter association",
+                    ));
+                }
+            }
             if class == "MSFT_NetApplicationFilter" {
+                if profile_edit && !nullable_string(&filter, w!("Package"))?.is_empty() {
+                    return Err(io::Error::other("Package rule profiles are read-only"));
+                }
                 if string(&filter, w!("InstanceID"))? != id || path.is_some() {
                     return Err(io::Error::other("Ambiguous application scope"));
                 }
@@ -389,42 +422,21 @@ impl Session {
             }
             scopes.push(scope);
         }
+        if profile_edit && seen.len() != 7 {
+            return Err(io::Error::other("Incomplete rule filter associations"));
+        }
         let path =
             path.ok_or_else(|| io::Error::other("Rule does not identify a supported application"))?;
         let text = unsafe { row.GetObjectText(0) }.map_err(err)?.to_string();
         if text.len() > 65536 {
             return Err(io::Error::other("Too large rule"));
         }
-        // Exclude only the exact enabled field for post-edit scope comparison.
-        // The version token separately includes the state, so stale clicks fail.
-        if text
-            .lines()
-            .filter(|s| s.trim_start().starts_with("Enabled ="))
-            .count()
-            != 1
-        {
-            return Err(io::Error::other("Cannot identify exact enabled field"));
-        }
-        let lines = text
-            .lines()
-            .filter(|s| !s.trim_start().starts_with("Enabled ="))
-            .collect::<Vec<_>>();
-        scopes.sort_unstable();
-        use sha2::{Digest, Sha256};
-        let mut hash = Sha256::new();
-        for line in lines {
-            hash.update((line.len() as u64).to_le_bytes());
-            hash.update(line.as_bytes());
-        }
-        for scope in scopes {
-            hash.update((scope.len() as u64).to_le_bytes());
-            hash.update(scope.as_bytes());
-        }
-        let scope: [u8; 32] = hash.finalize().into();
-        let mut version = Sha256::new();
-        version.update(scope);
-        version.update(enabled.to_le_bytes());
+        // Preserve Enabled when reviewing a profile edit. Never reuse the
+        // legacy toggle token across these different mutation operations.
+        let (scope, version) = review_fingerprint(&text, scopes, enabled, profiles)?;
         Ok(Review {
+            profiles,
+            row: row.clone(),
             rel,
             enabled,
             direction,
@@ -432,11 +444,56 @@ impl Session {
             label,
             path,
             scope,
-            version: version.finalize().into(),
+            version,
         })
     }
 }
+fn review_fingerprint(
+    text: &str,
+    mut scopes: Vec<String>,
+    enabled: u32,
+    profiles: Option<u32>,
+) -> io::Result<([u8; 32], [u8; 32])> {
+    let excluded_field = if profiles.is_some() {
+        "Profiles ="
+    } else {
+        "Enabled ="
+    };
+    if text
+        .lines()
+        .filter(|s| s.trim_start().starts_with(excluded_field))
+        .count()
+        != 1
+    {
+        return Err(io::Error::other("Cannot identify exact editable field"));
+    }
+    scopes.sort_unstable();
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for line in text
+        .lines()
+        .filter(|s| !s.trim_start().starts_with(excluded_field))
+    {
+        hash.update((line.len() as u64).to_le_bytes());
+        hash.update(line.as_bytes());
+    }
+    for scope in scopes {
+        hash.update((scope.len() as u64).to_le_bytes());
+        hash.update(scope.as_bytes());
+    }
+    let scope: [u8; 32] = hash.finalize().into();
+    let mut version = Sha256::new();
+    version.update(scope);
+    version.update(enabled.to_le_bytes());
+    if let Some(raw) = profiles {
+        version.update(b"profile-edit-v1");
+        version.update(raw.to_le_bytes());
+    }
+    Ok((scope, version.finalize().into()))
+}
 struct Review {
+    profiles: Option<u32>,
+    row: IWbemClassObject,
     rel: String,
     enabled: u32,
     direction: u32,
@@ -511,6 +568,335 @@ pub fn exact_toggle(id: &str, version: &str, enable: bool) -> io::Result<Vec<u8>
     }
     Ok(after.reply())
 }
+fn canonical_profiles(raw: u32) -> io::Result<u32> {
+    match raw {
+        0 => Ok(7), // CIM Any, not COM NET_FW_PROFILE2_ALL.
+        1..=7 => Ok(raw),
+        _ => Err(io::Error::other("Unsupported native profile scope")),
+    }
+}
+fn managed_profile_rule(id: &str, label: &str, group: &str) -> bool {
+    [id, label, group]
+        .iter()
+        .any(|value| value.to_ascii_lowercase().starts_with("fluorite-managed-"))
+}
+fn profile_filter_class(class: &str) -> bool {
+    matches!(
+        class,
+        "MSFT_NetApplicationFilter"
+            | "MSFT_NetProtocolPortFilter"
+            | "MSFT_NetAddressFilter"
+            | "MSFT_NetServiceFilter"
+            | "MSFT_NetInterfaceFilter"
+            | "MSFT_NetInterfaceTypeFilter"
+            | "MSFT_NetNetworkLayerSecurityFilter"
+    )
+}
+impl Review {
+    fn profile_reply(&self) -> io::Result<Vec<u8>> {
+        let raw = self
+            .profiles
+            .ok_or_else(|| io::Error::other("Missing profile scope"))?;
+        let mut reply = self.reply();
+        reply.extend(format!("profiles={raw}\n").as_bytes());
+        Ok(reply)
+    }
+    fn validate_profile_edit(
+        &self,
+        version: &str,
+        expected: u32,
+        desired: u32,
+    ) -> io::Result<bool> {
+        validate_profile_edit_state(self.profiles, &self.version, version, expected, desired)
+    }
+}
+
+fn validate_profile_edit_state(
+    current: Option<u32>,
+    hash: &[u8; 32],
+    version: &str,
+    expected: u32,
+    desired: u32,
+) -> io::Result<bool> {
+    if !(1..=7).contains(&desired) {
+        return Err(io::Error::other("Select at least one supported profile"));
+    }
+    if current != Some(expected) || version != hex(hash) {
+        return Err(io::Error::other("Rule changed since review; refresh"));
+    }
+    Ok(canonical_profiles(expected)? == desired)
+}
+
+// Request a provider-supported atomic partial update of exactly Profiles. No
+// fallback to an ordinary full-instance write is permitted.
+fn profile_put_context(ctx: &IWbemContext) -> io::Result<IWbemContext> {
+    use windows::Win32::System::{
+        Ole::{SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement},
+        Variant::VT_ARRAY,
+    };
+    let ctx = unsafe { ctx.Clone() }.map_err(err)?;
+    for flag in [
+        "__PUT_EXTENSIONS",
+        "__PUT_EXT_CLIENT_REQUEST",
+        "__PUT_EXT_ATOMIC",
+    ] {
+        let flag: Vec<u16> = flag.encode_utf16().chain([0]).collect();
+        unsafe { ctx.SetValue(PCWSTR(flag.as_ptr()), 0, &VARIANT::from(true)) }.map_err(err)?;
+    }
+    let arr = unsafe { SafeArrayCreateVector(VT_BSTR, 0, 1) };
+    if arr.is_null() {
+        return Err(io::Error::other(
+            "Could not allocate profile property selector",
+        ));
+    }
+    let name = BSTR::from("Profiles");
+    // SafeArrayPutElement copies a BSTR (pass its value, not a pointer to it).
+    if let Err(e) = unsafe { SafeArrayPutElement(arr, &0, name.as_ptr().cast()) } {
+        let _ = unsafe { SafeArrayDestroy(arr) };
+        return Err(err(e));
+    }
+    let mut v = VARIANT::default();
+    // VARIANT owns the array once it is assigned. SetValue copies the VARIANT.
+    unsafe {
+        let inner = &mut *v.Anonymous.Anonymous;
+        inner.vt = windows::Win32::System::Variant::VARENUM(VT_ARRAY.0 | VT_BSTR.0);
+        inner.Anonymous.parray = arr;
+    }
+    unsafe { ctx.SetValue(w!("__PUT_EXT_PROPERTIES"), 0, &v) }.map_err(err)?;
+    Ok(ctx)
+}
+pub fn parse_profile_review(body: &[u8]) -> io::Result<Vec<u8>> {
+    let id = std::str::from_utf8(body).map_err(|_| io::Error::other("Invalid rule ID"))?;
+    let session = Session::local()?;
+    session
+        .review_mode(id, Instant::now() + Duration::from_secs(2), true)?
+        .profile_reply()
+}
+fn profile_edit_selector(body: &[u8]) -> io::Result<(&str, &str, u32, u32)> {
+    let invalid = || io::Error::other("Invalid profile edit selector");
+    let s = std::str::from_utf8(body).map_err(|_| invalid())?;
+    let mut parts = s.split('\n');
+    let id = parts.next().ok_or_else(invalid)?;
+    let token = parts.next().ok_or_else(invalid)?;
+    let expected = parts
+        .next()
+        .ok_or_else(invalid)?
+        .parse::<u32>()
+        .map_err(|_| invalid())?;
+    let desired = parts
+        .next()
+        .ok_or_else(invalid)?
+        .parse::<u32>()
+        .map_err(|_| invalid())?;
+    if parts.next().is_some()
+        || !valid_id(id)
+        || token.len() != 64
+        || !token.bytes().all(|b| b.is_ascii_hexdigit())
+        || expected > 7
+        || !(1..=7).contains(&desired)
+    {
+        return Err(invalid());
+    }
+    Ok((id, token, expected, desired))
+}
+enum ProfileEditError {
+    Rejected(io::Error),
+    Indeterminate(io::Error),
+}
+impl From<io::Error> for ProfileEditError {
+    fn from(e: io::Error) -> Self {
+        Self::Rejected(e)
+    }
+}
+fn execute_profile_edit(
+    body: &[u8],
+    deadline: Instant,
+    stopping: &std::sync::atomic::AtomicBool,
+) -> Result<Vec<u8>, ProfileEditError> {
+    use windows::Win32::System::{
+        Variant::{VT_I4, VT_UI2},
+        Wmi::WBEM_FLAG_UPDATE_ONLY,
+    };
+    let (id, token, expected, desired) = profile_edit_selector(body)?;
+    let session = Session::local()?;
+    time_check(deadline)?;
+    let before = session.review_mode(id, deadline, true)?;
+    if before.validate_profile_edit(token, expected, desired)? {
+        return Ok(before.profile_reply()?);
+    }
+    let ctx = profile_put_context(&session.ctx)?;
+    let row = unsafe { before.row.Clone() }.map_err(err)?;
+    let variant = match prop(&row, w!("Profiles"))?.vt() {
+        VT_I4 => VARIANT::from(desired as i32),
+        VT_UI2 => VARIANT::from(desired as u16),
+        _ => return Err(io::Error::other("Unsupported native profile property type").into()),
+    };
+    unsafe { row.Put(w!("Profiles"), 0, &variant, 0) }.map_err(err)?;
+    time_check(deadline)?;
+    if stopping.load(Ordering::Acquire) {
+        return Err(io::Error::other("Broker stopping; profile edit not applied").into());
+    }
+    // From here the operation may have reached Windows even on error. The
+    // operator must refresh rather than automatically repeat an uncertain edit.
+    unsafe {
+        session.services.PutInstance(
+            &row,
+            WBEM_GENERIC_FLAG_TYPE(WBEM_FLAG_UPDATE_ONLY.0),
+            &ctx,
+            None,
+        )
+    }
+    .map_err(|e| {
+        ProfileEditError::Indeterminate(io::Error::other(format!(
+            "Profile update unverified; refresh actual state: {}",
+            err(e)
+        )))
+    })?;
+    let after = session.review_mode(id, deadline, true).map_err(|_| {
+        ProfileEditError::Indeterminate(io::Error::other(
+            "Profile update unverified; refresh actual state",
+        ))
+    })?;
+    if after.profiles.and_then(|raw| canonical_profiles(raw).ok()) != Some(desired)
+        || after.scope != before.scope
+    {
+        return Err(ProfileEditError::Indeterminate(io::Error::other(
+            "Profile update or scope readback disagrees; refresh actual state",
+        )));
+    }
+    after
+        .profile_reply()
+        .map_err(ProfileEditError::Indeterminate)
+}
+
+// A single mutation job, independently authenticated by the broker's normal
+// operator ACL. Never release its serialization slot while native code may be
+// running, even if the client disappears or the result deadline passes.
+const PROFILE_EDIT_BUDGET: Duration = Duration::from_secs(14);
+const PROFILE_REPLY_LIFETIME: Duration = Duration::from_secs(30);
+struct ProfileEditTask {
+    token: [u8; 16],
+    expires: Instant,
+    receiver: std::sync::mpsc::Receiver<Result<Vec<u8>, ProfileEditError>>,
+    result: Option<Result<Vec<u8>, ProfileEditError>>,
+}
+#[derive(Default)]
+pub(crate) struct ProfileEditJob {
+    task: Option<ProfileEditTask>,
+}
+impl ProfileEditJob {
+    fn collect(&mut self) {
+        if let Some(task) = &mut self.task {
+            if task.result.is_none() {
+                match task.receiver.try_recv() {
+                    Ok(result) => task.result = Some(result),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        task.result = Some(Err(ProfileEditError::Indeterminate(io::Error::other(
+                            "Profile edit worker ended; refresh actual state",
+                        ))))
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            if task.result.is_some() && Instant::now() >= task.expires {
+                self.task = None;
+            }
+        }
+    }
+    pub(crate) fn busy(&mut self) -> bool {
+        self.collect();
+        self.task.is_some()
+    }
+    pub(crate) fn start(
+        &mut self,
+        body: &[u8],
+        cache: &PolicyCache,
+        stopping: &'static std::sync::atomic::AtomicBool,
+    ) -> io::Result<Vec<u8>> {
+        profile_edit_selector(body)?;
+        if self.busy() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Profile edit already active; refresh actual state",
+            ));
+        }
+        let token = bulk_token()?;
+        let body = body.to_vec();
+        let started = Instant::now();
+        // Invalidate synchronously before acknowledging or scheduling work.
+        let guard = cache.mutation();
+        self.start_with(token, started + PROFILE_REPLY_LIFETIME, move || {
+            let result = execute_profile_edit(&body, started + PROFILE_EDIT_BUDGET, stopping);
+            drop(guard);
+            result
+        })
+    }
+    fn start_with(
+        &mut self,
+        token: [u8; 16],
+        expires: Instant,
+        work: impl FnOnce() -> Result<Vec<u8>, ProfileEditError> + Send + 'static,
+    ) -> io::Result<Vec<u8>> {
+        if token == [0; 16] || expires <= Instant::now() || self.busy() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Profile edit already active or invalid",
+            ));
+        }
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("firewall-profile-edit".into())
+            .spawn(move || {
+                let result = work();
+                let _ = sender.send(result);
+            })?;
+        self.task = Some(ProfileEditTask {
+            token,
+            expires,
+            receiver,
+            result: None,
+        });
+        Ok(token.to_vec())
+    }
+    pub(crate) fn poll(&mut self, body: &[u8]) -> io::Result<Vec<u8>> {
+        let token: [u8; 16] = body
+            .try_into()
+            .map_err(|_| io::Error::other("Invalid profile edit poll token"))?;
+        self.collect();
+        let task = self.task.as_mut().ok_or_else(|| {
+            io::Error::other("Profile edit token missing or expired; refresh actual state")
+        })?;
+        if task.token != token {
+            return Err(io::Error::other(
+                "Profile edit token mismatch; refresh actual state",
+            ));
+        }
+        let mut out = vec![0];
+        out.extend(token);
+        let Some(result) = task.result.take() else {
+            return Ok(out);
+        };
+        self.task = None;
+        match result {
+            Ok(reply) => {
+                out[0] = 1;
+                out.extend(reply);
+            }
+            Err(e) => {
+                let (status, error) = match e {
+                    ProfileEditError::Rejected(error) => (2, error),
+                    ProfileEditError::Indeterminate(error) => (3, error),
+                };
+                out[0] = status;
+                // Bounded diagnostics without exposing paths or credentials.
+                let message = error.to_string();
+                let message: String = message.chars().take(400).collect();
+                out.extend(message.as_bytes());
+            }
+        }
+        Ok(out)
+    }
+}
 pub fn parse_review(body: &[u8]) -> io::Result<Vec<u8>> {
     let id = std::str::from_utf8(body).map_err(|_| io::Error::other("Invalid rule ID"))?;
     exact_review(id)
@@ -528,6 +914,219 @@ pub fn parse_toggle(body: &[u8], enable: bool) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn profile_masks_and_exact_stale_token() {
+        assert_eq!(canonical_profiles(0).unwrap(), 7);
+        for mask in 1..=7 {
+            assert_eq!(canonical_profiles(mask).unwrap(), mask);
+        }
+        for mask in [8, 255, 0x7fffffff, u32::MAX] {
+            assert!(canonical_profiles(mask).is_err());
+        }
+        let hash = [0x12; 32];
+        let token = hex(&hash);
+        assert!(validate_profile_edit_state(Some(0), &hash, &token, 0, 7).unwrap());
+        assert!(!validate_profile_edit_state(Some(2), &hash, &token, 2, 7).unwrap());
+        assert!(validate_profile_edit_state(Some(0), &hash, &token, 7, 2).is_err());
+        assert!(validate_profile_edit_state(Some(2), &hash, &hex(&[3; 32]), 2, 4).is_err());
+        assert!(validate_profile_edit_state(Some(2), &hash, &token, 2, 0).is_err());
+        for invalid in [
+            format!("bad'id\n{token}\n2\n4"),
+            format!("fixture\n{token}\n2\n0"),
+            format!("fixture\n{token}\n8\n4"),
+            format!("fixture\n{token}\n2\n8"),
+            format!("fixture\n{token}\n2\n4\nextra"),
+            "fixture".into(),
+        ] {
+            assert!(profile_edit_selector(invalid.as_bytes()).is_err());
+        }
+        let valid = format!("fixture\n{token}\n2\n4");
+        assert_eq!(
+            profile_edit_selector(valid.as_bytes()).unwrap(),
+            ("fixture", token.as_str(), 2, 4)
+        );
+    }
+    #[test]
+    fn profile_fingerprint_changes_only_excluded_field() {
+        let rule = "Enabled = 1;\nProfiles = 2;\nAction = 2;\n";
+        let filters = vec!["RemotePort = Any;".to_owned(), "LocalPort = 53;".to_owned()];
+        let (scope, version) = review_fingerprint(rule, filters.clone(), 1, Some(2)).unwrap();
+        let (changed, new_version) = review_fingerprint(
+            &rule.replace("Profiles = 2", "Profiles = 4"),
+            filters.clone(),
+            1,
+            Some(4),
+        )
+        .unwrap();
+        assert_eq!(scope, changed);
+        assert_ne!(version, new_version);
+        assert_ne!(
+            scope,
+            review_fingerprint(
+                &rule.replace("Enabled = 1", "Enabled = 2"),
+                filters.clone(),
+                2,
+                Some(2)
+            )
+            .unwrap()
+            .0
+        );
+        assert_ne!(
+            scope,
+            review_fingerprint(
+                &rule.replace("Action = 2", "Action = 4"),
+                filters.clone(),
+                1,
+                Some(2)
+            )
+            .unwrap()
+            .0
+        );
+        assert_ne!(
+            scope,
+            review_fingerprint(rule, vec!["LocalPort = 54;".into()], 1, Some(2))
+                .unwrap()
+                .0
+        );
+        assert_ne!(
+            version,
+            review_fingerprint(rule, filters.clone(), 1, None)
+                .unwrap()
+                .1
+        );
+        assert!(review_fingerprint("Enabled = 1;", filters.clone(), 1, Some(2)).is_err());
+        assert!(review_fingerprint(&format!("{rule}Profiles = 4;"), filters, 1, Some(2)).is_err());
+        assert!(managed_profile_rule("abc", "Fluorite-Managed-foo", ""));
+        assert!(managed_profile_rule(
+            "abc",
+            "ordinary",
+            "fluorite-managed-group"
+        ));
+        assert!(managed_profile_rule("fluorite-managed-id", "ordinary", ""));
+        assert!(!managed_profile_rule("abc", "ordinary", "group"));
+        assert!(!profile_filter_class("UnknownFilter"));
+        assert!(!profile_filter_class("MSFT_NetFirewallProfile"));
+    }
+    #[test]
+    fn profile_job_token_and_one_shot_result() {
+        let mut job = ProfileEditJob::default();
+        let token = [4; 16];
+        let (release, wait) = std::sync::mpsc::channel();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert_eq!(
+            job.start_with(token, deadline, move || {
+                wait.recv().unwrap();
+                Ok(vec![42])
+            })
+            .unwrap(),
+            token
+        );
+        assert!(job.busy());
+        assert!(job.start_with([5; 16], deadline, || Ok(vec![])).is_err());
+        assert!(job.poll(&[5; 16]).is_err());
+        assert!(job.poll(&[4; 15]).is_err());
+        assert_eq!(job.poll(&token).unwrap(), [&[0][..], &token].concat());
+        release.send(()).unwrap();
+        loop {
+            let b = job.poll(&token).unwrap();
+            if b[0] == 1 {
+                assert_eq!(b, [&[1][..], &token, &[42]].concat());
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(!job.busy());
+        assert!(job.poll(&token).is_err());
+    }
+    #[test]
+    fn profile_job_expiration_never_releases_running_mutator() {
+        let mut job = ProfileEditJob::default();
+        let (release, wait) = std::sync::mpsc::channel();
+        job.start_with(
+            [1; 16],
+            Instant::now() + Duration::from_millis(20),
+            move || {
+                wait.recv().unwrap();
+                Err(ProfileEditError::Indeterminate(io::Error::other(
+                    "uncertain",
+                )))
+            },
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(job.busy()); // Still running even after result expiry.
+        assert!(
+            job.start_with([2; 16], Instant::now() + Duration::from_secs(1), || Ok(
+                vec![]
+            ))
+            .is_err()
+        );
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while job.busy() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(job.poll(&[1; 16]).is_err());
+        job.start_with([2; 16], deadline, || {
+            Err(ProfileEditError::Rejected(io::Error::other("stale")))
+        })
+        .unwrap();
+        loop {
+            let b = job.poll(&[2; 16]).unwrap();
+            if b[0] != 0 {
+                assert_eq!(b[0], 2);
+                assert_eq!(&b[17..], b"stale");
+                break;
+            }
+            assert!(Instant::now() < deadline);
+        }
+    }
+    #[test]
+    fn profile_partial_context_selects_only_profiles() {
+        let _apartment = Apartment::new().unwrap();
+        let ctx: IWbemContext =
+            unsafe { CoCreateInstance(&WbemContext, None, CLSCTX_INPROC_SERVER) }.unwrap();
+        unsafe { ctx.SetValue(w!("PolicyStore"), 0, &VARIANT::from("PersistentStore")) }.unwrap();
+        let scoped = profile_put_context(&ctx).unwrap();
+        for flag in [
+            w!("__PUT_EXTENSIONS"),
+            w!("__PUT_EXT_CLIENT_REQUEST"),
+            w!("__PUT_EXT_ATOMIC"),
+        ] {
+            let v = unsafe { scoped.GetValue(flag, 0) }.unwrap();
+            assert!(bool::try_from(&v).unwrap());
+            assert!(unsafe { ctx.GetValue(flag, 0) }.is_err());
+        }
+        let v = unsafe { scoped.GetValue(w!("__PUT_EXT_PROPERTIES"), 0) }.unwrap();
+        let fields = unsafe { array_values::<BSTR>(&v, &[VT_BSTR.0]) }.unwrap();
+        assert_eq!(
+            fields.iter().map(|b| b.to_string()).collect::<Vec<_>>(),
+            ["Profiles"]
+        );
+        let v = unsafe { scoped.GetValue(w!("PolicyStore"), 0) }.unwrap();
+        assert_eq!(BSTR::try_from(&v).unwrap().to_string(), "PersistentStore");
+    }
+    #[test]
+    #[ignore = "read-only native provider review; supply FLUORITE_PROFILE_TEST_ID"]
+    fn native_profile_review_read_only() {
+        let id = std::env::var("FLUORITE_PROFILE_TEST_ID").unwrap();
+        let session = Session::local().unwrap();
+        let started = Instant::now();
+        let before = session
+            .review_mode(&id, Instant::now() + Duration::from_secs(3), true)
+            .unwrap();
+        let after = session
+            .review_mode(&id, Instant::now() + Duration::from_secs(3), true)
+            .unwrap();
+        assert_eq!(before.version, after.version);
+        assert_eq!(before.scope, after.scope);
+        println!(
+            "profile review stable, two reads elapsed_ms={}",
+            started.elapsed().as_millis()
+        );
+    }
     #[test]
     fn ids_reject_query_and_wildcard_syntax() {
         for id in ["", "a'b", "a*", "x\\y", "x\nz", "a b", "a?b", "a;b"] {

@@ -1000,6 +1000,214 @@ pub fn set_rule(id: &str, token: &str, enabled: bool) -> io::Result<RuleReview> 
 }
 
 #[derive(Clone, Debug)]
+pub struct RuleProfileReview {
+    pub enabled: u32,
+    pub direction: u32,
+    pub action: u32,
+    pub label: String,
+    pub path: String,
+    /// Native CIM profile bits; 0 represents Any.
+    pub profiles: u32,
+    pub version: String,
+}
+fn decode_profile_review(b: &[u8]) -> io::Result<RuleProfileReview> {
+    let s = std::str::from_utf8(b).map_err(|_| fail())?;
+    let (base, profiles) = s
+        .trim_end_matches('\n')
+        .rsplit_once("\nprofiles=")
+        .ok_or_else(fail)?;
+    let profiles = profiles.parse::<u32>().map_err(|_| fail())?;
+    if profiles > 7 {
+        return Err(fail());
+    }
+    let r = decode_review(base.as_bytes())?;
+    Ok(RuleProfileReview {
+        enabled: r.enabled,
+        direction: r.direction,
+        action: r.action,
+        label: r.label,
+        path: r.path,
+        profiles,
+        version: r.version,
+    })
+}
+#[cfg(test)]
+#[test]
+fn profile_review_wire_strict() {
+    let token = "12".repeat(32);
+    let base = format!(
+        "state=1 direction=2 action=4\nlabel=Fixture\npath=C:\\fixture.exe\nversion={token}\n"
+    );
+    for mask in 0..=7 {
+        let r = decode_profile_review(format!("{base}profiles={mask}\n").as_bytes()).unwrap();
+        assert_eq!(r.profiles, mask);
+        assert_eq!(r.version, token);
+        assert_eq!(r.path, "C:\\fixture.exe");
+    }
+    for malformed in [
+        base.clone(),
+        format!("{base}profiles=8\n"),
+        format!("{base}profiles=2\nextra=x\n"),
+        format!("{base}profiles=bogus\n"),
+        format!("{base}profiles=2\nprofiles=4\n"),
+    ] {
+        assert!(decode_profile_review(malformed.as_bytes()).is_err());
+    }
+}
+pub fn review_profile_rule(id: &str) -> io::Result<RuleProfileReview> {
+    decode_profile_review(&request(Endpoint::Firewall, 28, id.as_bytes())?)
+}
+/// Change only the profile mask of the exact reviewed local Windows rule.
+/// The desired UI mask must be nonzero. On error, refresh actual state before retry.
+pub fn set_rule_profiles(
+    id: &str,
+    token: &str,
+    current_raw_mask: u32,
+    desired_mask: u32,
+) -> io::Result<RuleProfileReview> {
+    if current_raw_mask > 7 || !(1..=7).contains(&desired_mask) {
+        return Err(fail());
+    }
+    profile_edit_with(
+        format!("{id}\n{token}\n{current_raw_mask}\n{desired_mask}").as_bytes(),
+        |kind, b| request(Endpoint::Firewall, kind, b),
+        std::time::Duration::from_secs(20),
+    )
+}
+fn profile_edit_with(
+    body: &[u8],
+    send: impl Fn(u8, &[u8]) -> io::Result<Vec<u8>>,
+    budget: std::time::Duration,
+) -> io::Result<RuleProfileReview> {
+    let deadline = std::time::Instant::now() + budget;
+    let uncertain =
+        || io::Error::other("Profile edit outcome unverified; refresh actual state before retry");
+    // Never fall back to a write or repeat start, even if the response is lost.
+    let start = send(29, body).map_err(|e| {
+        io::Error::other(format!(
+            "Profile edit not confirmed; refresh actual state: {e}"
+        ))
+    })?;
+    let token: [u8; 16] = start.as_slice().try_into().map_err(|_| uncertain())?;
+    if token == [0; 16] {
+        return Err(uncertain());
+    }
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(uncertain());
+        }
+        let result = send(30, &token).map_err(|e| {
+            io::Error::other(format!(
+                "Profile edit outcome unverified; refresh actual state: {e}"
+            ))
+        })?;
+        if result.get(1..17) != Some(token.as_slice()) {
+            return Err(uncertain());
+        }
+        match result.first() {
+            Some(0) if result.len() == 17 => std::thread::sleep(
+                std::time::Duration::from_millis(100)
+                    .min(deadline.saturating_duration_since(std::time::Instant::now())),
+            ),
+            Some(1) => return decode_profile_review(&result[17..]).map_err(|_| uncertain()),
+            Some(status @ (2 | 3)) if (18..=1617).contains(&result.len()) => {
+                let message = std::str::from_utf8(&result[17..]).map_err(|_| uncertain())?;
+                return Err(io::Error::other(if *status == 2 {
+                    format!("Profile edit rejected: {message}")
+                } else {
+                    format!("Profile edit outcome unverified; refresh actual state: {message}")
+                }));
+            }
+            _ => return Err(uncertain()),
+        }
+    }
+}
+#[cfg(test)]
+#[test]
+fn profile_edit_poll_is_token_bound_and_never_retries_write() {
+    use std::{cell::Cell, time::Duration};
+    let token = [9; 16];
+    let called = Cell::new(0);
+    let reply = format!(
+        "state=1 direction=2 action=4\nlabel=fixture\npath=C:\\fixture.exe\nversion={}\nprofiles=4\n",
+        "1".repeat(64)
+    );
+    let result = profile_edit_with(
+        b"request",
+        |kind, b| {
+            let n = called.get();
+            called.set(n + 1);
+            match n {
+                0 => {
+                    assert_eq!(kind, 29);
+                    assert_eq!(b, b"request");
+                    Ok(token.to_vec())
+                }
+                1 => {
+                    assert_eq!(kind, 30);
+                    assert_eq!(b, &token);
+                    Ok([&[0][..], &token].concat())
+                }
+                _ => {
+                    assert_eq!(kind, 30);
+                    assert_eq!(b, &token);
+                    Ok([&[1][..], &token, reply.as_bytes()].concat())
+                }
+            }
+        },
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    assert_eq!(result.profiles, 4);
+    for (status, expected) in [(2, "rejected"), (3, "unverified")] {
+        let err = profile_edit_with(
+            b"request",
+            |kind, _| match kind {
+                29 => Ok(token.to_vec()),
+                30 => Ok([&[status][..], &token, b"fixture diagnostic"].concat()),
+                _ => panic!(),
+            },
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains(expected));
+    }
+    let attempts = Cell::new(0);
+    assert!(
+        profile_edit_with(
+            b"request",
+            |kind, _| {
+                if kind == 29 {
+                    attempts.set(attempts.get() + 1);
+                    Ok(token.to_vec())
+                } else {
+                    Ok([&[1][..], &[8; 16], reply.as_bytes()].concat())
+                }
+            },
+            Duration::from_secs(1)
+        )
+        .is_err()
+    );
+    assert_eq!(attempts.get(), 1);
+    attempts.set(0);
+    assert!(
+        profile_edit_with(
+            b"request",
+            |kind, _| {
+                if kind == 29 {
+                    attempts.set(attempts.get() + 1);
+                    Ok(token.to_vec())
+                } else {
+                    Ok([&[0][..], &token].concat())
+                }
+            },
+            Duration::from_millis(10)
+        )
+        .is_err()
+    );
+    assert_eq!(attempts.get(), 1);
+}
+#[derive(Clone, Debug)]
 pub struct RuleStatus {
     pub label: String,
     pub reason: String,

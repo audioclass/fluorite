@@ -223,6 +223,8 @@ struct Request {
     mode: RequestMode,
     visible: Option<Vec<String>>,
     sort: AppSort,
+    range: Range,
+    scope: TrafficScope,
     action: Option<(String, AppAction)>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -604,6 +606,8 @@ enum ReplyData {
 }
 struct WorkerReply {
     mode: RequestMode,
+    range: Range,
+    scope: TrafficScope,
     data: Result<ReplyData, String>,
     action_completed: bool,
     action_error: Option<String>,
@@ -1541,9 +1545,12 @@ fn worker(
                     return Err("Traffic collector is not available".into());
                 }
                 let end = end.ok_or("Awaiting finalized traffic")?;
+                let (length, step) = req.range.values();
+                let aligned = end - end.rem_euclid(step);
                 let list =
-                    model::apps(end.saturating_sub(300), end, 1).map_err(|e| e.to_string())?;
-                let recent = model::apps(end.saturating_sub(40), end, 1).ok();
+                    model::apps_scoped(aligned.saturating_sub(length), aligned, step, req.scope)
+                        .map_err(|e| e.to_string())?;
+                let recent = model::apps_scoped(end.saturating_sub(40), end, 1, req.scope).ok();
                 let mut apps: Vec<_> = list
                     .rows
                     .into_iter()
@@ -1570,6 +1577,29 @@ fn worker(
                         })
                     })
                     .collect();
+                // Long-range history is aligned to its resolution. Preserve apps
+                // observed in the current live tail, without counting that traffic
+                // toward the selected historical window or claiming a measured zero.
+                if let Some(recent) = &recent {
+                    let recent_paths: HashMap<_, _> = recent
+                        .rows
+                        .iter()
+                        .filter_map(|r| {
+                            if let AppSelector::Path(path) = r.selector() {
+                                Some((path.to_ascii_lowercase(), path))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    let empty = HashMap::new();
+                    add_rule_only_apps(
+                        &mut apps,
+                        &recent_paths,
+                        policy.unwrap_or(&empty),
+                        Some(recent),
+                    );
+                }
                 if let (Some(rules), Some(paths)) = (policy, rule_paths) {
                     add_rule_only_apps(&mut apps, paths, rules, recent.as_ref());
                 }
@@ -1617,6 +1647,8 @@ fn worker(
             if out
                 .send(WorkerReply {
                     mode: req.mode,
+                    range: req.range,
+                    scope: req.scope,
                     data: fetch(),
                     action_completed: req.action.is_some(),
                     action_error,
@@ -1673,6 +1705,12 @@ pub enum Navigation {
     None,
     Rules(Option<String>),
     Details(String, String),
+    Profiles {
+        path: String,
+        direction: u32,
+        desired: Option<u32>,
+        exact: Option<String>,
+    },
 }
 pub struct ProtectView {
     policy: Option<SharedPolicy>,
@@ -1689,6 +1727,8 @@ pub struct ProtectView {
     quick_next: Instant,
     quick_error: Option<String>,
     sort: AppSort,
+    range: Range,
+    scope: TrafficScope,
     search: String,
     activity_filter: Option<RecentActivity>,
     visible: Vec<String>,
@@ -1758,6 +1798,8 @@ impl ProtectView {
             quick_next: Instant::now(),
             quick_error: None,
             sort: AppSort::default(),
+            range: Range::Live,
+            scope: TrafficScope::Network,
             search: String::new(),
             activity_filter: None,
             visible: Vec::new(),
@@ -1768,6 +1810,29 @@ impl ProtectView {
             demo,
         }
     }
+    pub fn set_window(&mut self, range: Range, scope: TrafficScope) {
+        if (self.range, self.scope) == (range, scope) {
+            return;
+        }
+        self.range = range;
+        self.scope = scope;
+        self.next = Instant::now();
+        self.error = None;
+        if self.demo {
+            let rows = demo_snapshot(range, &AppSelector::All).apps.rows;
+            if let Some(data) = &mut self.data {
+                for app in &mut data.apps {
+                    if let Some(row) = rows.iter().find(|r| r.key == app.row.key) {
+                        app.row.traffic = row.traffic;
+                    }
+                }
+            }
+        } else {
+            // Do not present previous-window totals as the newly selected range.
+            self.data = None;
+        }
+    }
+
     pub fn refresh_policy(&mut self) {
         self.force_policy = true;
         self.next = Instant::now();
@@ -1803,6 +1868,10 @@ impl ProtectView {
                 }
             } else {
                 self.waiting = false;
+            }
+            if v.mode == RequestMode::Catalog && (v.range, v.scope) != (self.range, self.scope) {
+                self.next = Instant::now();
+                continue;
             }
             match v.data {
                 Ok(ReplyData::Catalog(mut d)) => {
@@ -1918,6 +1987,8 @@ impl ProtectView {
                     mode,
                     visible,
                     sort: self.sort,
+                    range: self.range,
+                    scope: self.scope,
                     action: None,
                 })
                 .is_ok();
@@ -1963,6 +2034,8 @@ impl ProtectView {
                 mode,
                 visible: Some(visible),
                 sort: self.sort,
+                range: self.range,
+                scope: self.scope,
                 action: Some(action),
             })
             .is_ok()
@@ -2040,6 +2113,7 @@ impl ProtectView {
         let enabled = valid && !self.action_waiting && !self.demo;
         let mut requested = None;
         let mut advanced = false;
+        let mut profile_edit = None;
         ui.push_id(("quick-directions", path), |ui| {
             let mut row = |ui: &mut egui::Ui, index: usize| {
                 ui.label(muted(if index == 0 { "Inbound" } else { "Outbound" }).size(12.0));
@@ -2062,6 +2136,9 @@ impl ProtectView {
                     match choice {
                         DirectionChoice::Operation(op) => requested = Some((path.to_owned(), op)),
                         DirectionChoice::Advanced => advanced = true,
+                        DirectionChoice::Profiles(mask) => {
+                            profile_edit = Some(((index + 1) as u32, mask))
+                        }
                     }
                 }
             };
@@ -2085,6 +2162,17 @@ impl ProtectView {
             if stacked {
                 ui.close();
             }
+        }
+        if let Some((direction, desired)) = profile_edit {
+            if stacked {
+                ui.close();
+            }
+            return Navigation::Profiles {
+                path: path.to_owned(),
+                direction,
+                desired,
+                exact: None,
+            };
         }
         if advanced {
             if stacked {
@@ -2112,6 +2200,7 @@ impl ProtectView {
         let enabled = valid && !self.action_waiting && !self.demo;
         let mut requested = None;
         let mut advanced = false;
+        let mut profile_edit = None;
         ui.push_id(("quick-control", path), |ui| {
             let response = egui::ComboBox::from_id_salt("aggregate")
                 .selected_text(RichText::new(caption).color(color).strong().size(12.0))
@@ -2157,6 +2246,20 @@ impl ProtectView {
                             requested = Some(AppAction::Direction(op));
                             ui.close();
                         }
+                        if !rule.owned && !matches!(label,DirectionLabel::Blocked|DirectionLabel::Loading|DirectionLabel::Unknown) {
+                            // Keep the compact aggregate menu from doubling in height.
+                            if matches!(label,DirectionLabel::ProfileLimited(_))
+                                && ui.add_enabled(enabled,egui::Button::new("Allowed (all profiles)")).clicked(){
+                                profile_edit=Some(((i+1) as u32,Some(7)));ui.close();
+                            }
+                            ui.add_enabled_ui(enabled,|ui|{
+                                ui.menu_button("Network profiles…",|ui|{
+                                    if let Some(mask)=profile_choices(ui,enabled){
+                                        profile_edit=Some(((i+1) as u32,mask));ui.close();
+                                    }
+                                });
+                            });
+                        }
                         ui.separator();
                     }
                     if ui.add_enabled(can_block_both(enabled,[inward,outward]),egui::Button::new(BLOCK_BOTH_LABEL))
@@ -2179,6 +2282,14 @@ impl ProtectView {
         if let Some(op) = requested {
             self.submit_action(ui, RequestMode::Quick, (path.to_owned(), op));
         }
+        if let Some((direction, desired)) = profile_edit {
+            return Navigation::Profiles {
+                path: path.to_owned(),
+                direction,
+                desired,
+                exact: None,
+            };
+        }
         if advanced {
             Navigation::Rules(Some(path.to_owned()))
         } else {
@@ -2195,10 +2306,13 @@ impl ProtectView {
             let eligible = data
                 .apps
                 .iter()
-                .filter(|a| a.traffic_listed && a.row.traffic != [0; 3])
+                .filter(|a| {
+                    a.activity == RecentActivity::Observed
+                        || (a.traffic_listed && a.row.traffic != [0; 3])
+                })
                 .map(|a| a.row.key.clone());
             let visible: Vec<_> = self.visible.iter().map(|p| format!("app:{p}")).collect();
-            sparks.poll(TrafficScope::All, Range::Live, eligible, &visible);
+            sparks.poll(self.scope, Range::Live, eligible, &visible);
         }
         let mut nav = Navigation::None;
         self.show_action_notice(ui);
@@ -2220,12 +2334,13 @@ impl ProtectView {
         let mut chosen = None;
         let mut requested = None;
         let mut advanced = None;
+        let mut profile_edit = None;
         let busy = self.action_waiting;
         panel().show(ui,|ui|{
             ui.horizontal_wrapped(|ui|{
                 ui.label(text("Applications").size(19.0).strong());
                 let failed=self.data.as_ref().is_some_and(|d|!d.policy_ok && d.apps.iter().any(|a|a.rules.iter().any(|r|r.indeterminate)));
-                ui.label(if failed {RichText::new("Rules unavailable").color(AMBER).size(12.0)} else {muted("Traffic in last 5 minutes").size(12.0)});
+                ui.label(if failed {RichText::new("Rules unavailable").color(AMBER).size(12.0)} else {muted(format!("Traffic · {}", self.range.label())).size(12.0)});
                 let before = self.sort;
                 egui::ComboBox::from_id_salt("firewall-sort")
                     .selected_text(format!("Sort: {}", self.sort.label()))
@@ -2260,7 +2375,7 @@ impl ProtectView {
                     let mut cell=cell_ui(ui,i,rect);
                     let color=match i {5=>MINT,6=>LILAC,_=>MUTED};
                     cell_label(&mut cell,RichText::new(heading).color(color).size(10.5).strong())
-                        .on_hover_text(match i {4=>"Last 40 seconds of activity.",5|6=>"Measured bytes in the last five minutes, including localhost.",_=>heading});
+                        .on_hover_text(match i {4=>"Last 40 seconds of activity.",5|6=>"Measured bytes in the selected timeframe and traffic scope.",_=>heading});
                 }
                 ui.separator();
                 let mut visible = Vec::new();
@@ -2302,6 +2417,7 @@ impl ProtectView {
                                         match choice {
                                             DirectionChoice::Operation(op)=>requested=Some((a.path.clone(),op)),
                                             DirectionChoice::Advanced=>advanced=Some(a.path.clone()),
+                                            DirectionChoice::Profiles(mask)=>profile_edit=Some((a.path.clone(),(i+1) as u32,mask)),
                                         }
                                     }
                                 }
@@ -2311,7 +2427,7 @@ impl ProtectView {
                                     let mut cell=cell_ui(ui,index,rects[index]);
                                     let value=if a.traffic_listed {size(num)}else{"-".into()};
                                     cell_label(&mut cell,RichText::new(&value).size(11.5).color(if a.traffic_listed {color}else{MUTED}))
-                                        .on_hover_text(if a.traffic_listed {format!("{num} bytes measured")}else{"No recent sample".to_owned()});
+                                        .on_hover_text(if a.traffic_listed {format!("{num} bytes measured")}else{"No measured traffic in this window".to_owned()});
                                 }
                             });
                         }
@@ -2330,6 +2446,14 @@ impl ProtectView {
         }
         if let Some(path) = advanced {
             nav = Navigation::Rules(Some(path));
+        }
+        if let Some((path, direction, desired)) = profile_edit {
+            nav = Navigation::Profiles {
+                path,
+                direction,
+                desired,
+                exact: None,
+            };
         }
         if let Some((path, title)) = chosen {
             nav = Navigation::Details(path, title);
@@ -2367,6 +2491,40 @@ const BLOCK_BOTH_HELP: &str = "Add fluorite's exact inbound and outbound block r
 enum DirectionChoice {
     Operation(AppAction),
     Advanced,
+    Profiles(Option<u32>),
+}
+fn profile_choices(ui: &mut egui::Ui, enabled: bool) -> Option<Option<u32>> {
+    for (label, mask, help) in [
+        (
+            "Allowed (all profiles)",
+            Some(7),
+            "Apply the selected existing allow rule(s) to all network profiles; other Windows rules still apply.",
+        ),
+        (
+            "Private only",
+            Some(2),
+            "Limit the selected existing allow rule(s) to Private. Other permissions and Windows defaults are unchanged.",
+        ),
+        (
+            "Public only",
+            Some(4),
+            "Limit the selected existing allow rule(s) to Public. Other permissions and Windows defaults are unchanged.",
+        ),
+        (
+            "Custom profiles…",
+            None,
+            "Review exact allow rules and choose Domain, Private and/or Public.",
+        ),
+    ] {
+        if ui
+            .add_enabled(enabled, egui::Button::new(label))
+            .on_hover_text(help)
+            .clicked()
+        {
+            return Some(mask);
+        }
+    }
+    None
 }
 fn direction_menu(
     ui: &mut egui::Ui,
@@ -2418,6 +2576,9 @@ fn direction_menu(
                     } else {
                         if ui.button("Block").on_hover_text("Block this application's selected direction on all profiles.").clicked() {
                             choice = Some(DirectionChoice::Operation(AppAction::Direction(block))); ui.close();
+                        }
+                        if let Some(mask)=profile_choices(ui,enabled){
+                            choice=Some(DirectionChoice::Profiles(mask));ui.close();
                         }
                         if matches!(label, DirectionLabel::ProfileLimited(_) | DirectionLabel::Restricted | DirectionLabel::Conditional | DirectionLabel::WindowsDefault) && ui.button("Review existing permissions").clicked() {
                             choice = Some(DirectionChoice::Advanced); ui.close();
@@ -3979,4 +4140,60 @@ fn firewall_catalog_renders_while_native_inventory_is_stalled() {
         shared.lock().unwrap().snapshot.is_none(),
         "explicit external edit/review refresh invalidates the previous proof snapshot"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn firewall_range_changes_totals_but_keeps_live_activity() {
+    let ctx = egui::Context::default();
+    let mut view = ProtectView::new(ctx, true);
+    let before = view.data.as_ref().unwrap().apps[0].row.traffic;
+    let activity = view.data.as_ref().unwrap().apps[0].activity;
+    view.set_window(Range::Day, TrafficScope::Network);
+    let expected = demo_snapshot(Range::Day, &AppSelector::All).apps.rows;
+    let apps = &view.data.as_ref().unwrap().apps;
+    assert_ne!(apps[0].row.traffic, before);
+    for app in apps {
+        assert_eq!(
+            app.row.traffic,
+            expected
+                .iter()
+                .find(|r| r.key == app.row.key)
+                .unwrap()
+                .traffic
+        );
+        assert_eq!(app.activity, activity);
+    }
+    assert_eq!(view.range, Range::Day);
+    view.set_window(Range::Live, TrafficScope::Network);
+    assert_eq!(view.data.as_ref().unwrap().apps[0].row.traffic, before);
+}
+
+#[cfg(test)]
+#[test]
+fn firewall_discards_old_window_reply_after_range_change() {
+    let ctx = egui::Context::default();
+    let mut view = ProtectView::new(ctx, true);
+    view.demo = false;
+    let (tx, rx) = mpsc::sync_channel(1);
+    view.rx = Some(rx);
+    view.waiting = true;
+    view.set_window(Range::Day, TrafficScope::Network);
+    tx.send(WorkerReply {
+        mode: RequestMode::Catalog,
+        range: Range::Live,
+        scope: TrafficScope::Network,
+        data: Ok(ReplyData::Catalog(Response {
+            apps: Vec::new(),
+            policy_ok: false,
+            profile: None,
+        })),
+        action_completed: false,
+        action_error: None,
+    })
+    .unwrap();
+    view.poll_replies();
+    assert!(view.data.is_none());
+    assert!(!view.waiting);
+    assert!(view.next <= Instant::now());
 }

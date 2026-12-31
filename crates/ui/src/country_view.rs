@@ -234,13 +234,7 @@ impl CountryView {
                 if self.error.is_some(){ui.label(RichText::new("Last available").color(AMBER));}
                 if self.demo{ui.label(RichText::new("Demo data").color(AMBER));}
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                    ui.menu_button("Sources",|ui|{
-                        ui.label(muted(geo::data_source()));
-                        ui.hyperlink_to("DB-IP","https://db-ip.com/");
-                        ui.hyperlink_to("Natural Earth (public domain)","https://www.naturalearthdata.com/about/terms-of-use/");
-                        ui.hyperlink_to("flag-icons (MIT)","https://github.com/lipis/flag-icons");
-                        egui::ScrollArea::vertical().max_height(180.).show(ui,|ui|{ui.label(include_str!("../assets/geo-map/LICENSE.flag-icons"));});
-                    });
+                    connections::sources_button(ui);
                 });
             });
             if data.unclassified!=[0;3]{

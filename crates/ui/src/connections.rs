@@ -76,6 +76,29 @@ pub(super) fn location_cell(ui: &mut egui::Ui, location: Option<&geo::Location>)
     .inner
     .on_hover_text(note);
 }
+pub(super) fn sources_button(ui: &mut egui::Ui) {
+    ui.menu_button("Sources", |ui| {
+        ui.label(muted(geo::data_source()));
+        if let Some(version) = geo::data_version() {
+            ui.label(muted(format!("Country data: {version} · modified format")));
+        } else {
+            ui.label(muted("Offline country data not included in this build."));
+        }
+        ui.hyperlink_to("DB-IP", "https://db-ip.com/");
+        ui.hyperlink_to("GeoNames", "https://www.geonames.org/");
+        ui.hyperlink_to("CC BY 4.0", "https://creativecommons.org/licenses/by/4.0/");
+        ui.hyperlink_to(
+            "Natural Earth (public domain)",
+            "https://www.naturalearthdata.com/about/terms-of-use/",
+        );
+        ui.hyperlink_to("flag-icons (MIT)", "https://github.com/lipis/flag-icons");
+        egui::ScrollArea::vertical()
+            .max_height(180.)
+            .show(ui, |ui| {
+                ui.label(include_str!("../assets/geo-map/LICENSE.flag-icons"));
+            });
+    });
+}
 pub(super) fn hostname_cell(ui: &mut egui::Ui, name: &PeerName) {
     match name {
         PeerName::Observed(n) => {
@@ -454,6 +477,9 @@ impl ConnectionsView {
                 } else {
                     ("WAITING", MUTED)
                 };
+                if !self.map_mode {
+                    sources_button(ui);
+                }
                 if !self.map_mode || self.demo {
                     ui.label(RichText::new(badge).color(color).size(12.0).strong());
                 }
@@ -544,8 +570,7 @@ impl ConnectionsView {
             return;
         };
         let peers = &s.peers;
-        let seconds = peers.end - peers.start;
-        let age = unix_now().saturating_sub(peers.end).max(0);
+
         let groups = listed_protocols(peers);
         ui.horizontal_wrapped(|ui| {
             ui.label(muted("Recent endpoints").size(11.));
@@ -656,7 +681,14 @@ impl ConnectionsView {
             } else {
                 egui::ScrollArea::vertical()
                     .id_salt("peer-table")
-                    .max_height((ui.clip_rect().bottom() - ui.cursor().top() - 122.).max(60.))
+                    .max_height(
+                        (ui.clip_rect().bottom()
+                            - ui.cursor().top()
+                            - 42.
+                            - if peers.other != [0; 3] { 26. } else { 0. }
+                            - if self.error.is_some() { 20. } else { 0. })
+                        .max(60.),
+                    )
                     .show_rows(ui, 24.0, self.indices.len(), |ui, range| {
                         for index in range {
                             let row_index = self.indices[index];
@@ -701,36 +733,6 @@ impl ConnectionsView {
                 RichText::new(format!("Last available data · {error}"))
                     .color(AMBER)
                     .size(12.0),
-            );
-        }
-        ui.label(
-            muted(if self.demo {
-                format!("Illustrative data / {seconds}s recorded")
-            } else {
-                format!("{seconds}s retained / updated {age}s ago")
-            })
-            .size(11.0),
-        );
-        if let Some(version) = geo::data_version() {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(muted(format!("Country estimates • {version}")).size(10.));
-                ui.hyperlink_to("DB-IP", "https://db-ip.com/")
-                    .on_hover_text(geo::data_source());
-                ui.hyperlink_to("GeoNames", "https://www.geonames.org/");
-                ui.hyperlink_to("CC BY 4.0", "https://creativecommons.org/licenses/by/4.0/");
-                ui.label(muted("Modified format").size(10.));
-            });
-        } else {
-            ui.label(muted("Offline country data not included in this build.").size(10.));
-        }
-        if peers.complete < seconds as u64 {
-            ui.label(
-                RichText::new(format!(
-                    "Partial coverage: {}% verified",
-                    100 * peers.complete / seconds as u64
-                ))
-                .color(AMBER)
-                .size(11.0),
             );
         }
     }
