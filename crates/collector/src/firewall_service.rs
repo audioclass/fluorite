@@ -108,6 +108,9 @@ fn run(h: SERVICE_STATUS_HANDLE, c: &Config) -> io::Result<()> {
                 }
                 _ => rules.clear(),
             }
+            if kind == 15 {
+                return crate::firewall_policy::scope_status(body);
+            }
             if kind == 4 {
                 if !body.is_empty() {
                     return Err(io::Error::other("Invalid policy probe request"));

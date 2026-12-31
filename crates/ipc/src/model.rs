@@ -460,3 +460,32 @@ pub fn set_rule(id: &str, token: &str, enabled: bool) -> io::Result<RuleReview> 
         format!("{id}\n{token}").as_bytes(),
     )?)
 }
+
+#[derive(Clone, Debug)]
+pub struct RuleStatus {
+    pub label: String,
+    pub reason: String,
+    pub conflicts: Vec<String>,
+}
+pub fn rule_status(id: &str, source: &str) -> io::Result<RuleStatus> {
+    let b = request(Endpoint::Firewall, 15, format!("{id}\n{source}").as_bytes())?;
+    let s = std::str::from_utf8(&b).map_err(|_| fail())?;
+    let mut lines = s.lines();
+    let label = lines.next().ok_or_else(fail)?;
+    if !matches!(
+        label,
+        "Active" | "Disabled" | "Superseded" | "Partially overridden" | "Unknown / conditional"
+    ) {
+        return Err(fail());
+    }
+    let reason = lines.next().ok_or_else(fail)?.to_owned();
+    let conflicts = lines.map(str::to_owned).collect::<Vec<_>>();
+    if conflicts.len() > 12 || reason.len() > 4096 {
+        return Err(fail());
+    }
+    Ok(RuleStatus {
+        label: label.into(),
+        reason,
+        conflicts,
+    })
+}

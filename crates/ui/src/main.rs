@@ -773,9 +773,23 @@ fn main() -> eframe::Result<()> {
     )
 }
 
+fn profile_names(mask: u32) -> String {
+    if mask == 0 {
+        return "All profiles".into();
+    }
+    if mask > 7 {
+        return "Unknown profile".into();
+    }
+    [(1, "Domain"), (2, "Private"), (4, "Public")]
+        .into_iter()
+        .filter(|(n, _)| mask & n != 0)
+        .map(|(_, s)| s)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 enum FirewallJob {
     List(model::PolicyStore),
-    Review(String),
+    Review(model::RuleRow),
     Edit {
         id: String,
         token: String,
@@ -784,7 +798,10 @@ enum FirewallJob {
 }
 enum FirewallResult {
     Rows(Vec<model::RuleRow>),
-    Reviewed(model::RuleReview),
+    Reviewed(
+        Option<Result<model::RuleReview, String>>,
+        Result<model::RuleStatus, String>,
+    ),
     Edited(model::RuleReview),
 }
 struct FirewallView {
@@ -793,6 +810,7 @@ struct FirewallView {
     filter: String,
     selected: Option<model::RuleRow>,
     review: Option<model::RuleReview>,
+    status: Option<model::RuleStatus>,
     jobs: Option<SyncSender<FirewallJob>>,
     replies: Option<Receiver<Result<FirewallResult, String>>>,
     busy: bool,
@@ -812,8 +830,13 @@ impl FirewallView {
                         FirewallJob::List(store) => {
                             model::firewall_rules(store).map(FirewallResult::Rows)
                         }
-                        FirewallJob::Review(id) => {
-                            model::review_rule(&id).map(FirewallResult::Reviewed)
+                        FirewallJob::Review(row) => {
+                            let review = row
+                                .editable
+                                .then(|| model::review_rule(&row.id).map_err(|e| e.to_string()));
+                            let status =
+                                model::rule_status(&row.id, &row.source).map_err(|e| e.to_string());
+                            Ok(FirewallResult::Reviewed(review, status))
                         }
                         FirewallJob::Edit { id, token, enabled } => {
                             model::set_rule(&id, &token, enabled).map(FirewallResult::Edited)
@@ -833,6 +856,7 @@ impl FirewallView {
             filter: String::new(),
             selected: None,
             review: None,
+            status: None,
             jobs,
             replies,
             busy: false,
@@ -894,9 +918,25 @@ impl FirewallView {
             match reply {
                 Ok(FirewallResult::Rows(rows)) => {
                     self.rows = rows;
+                    self.selected = None;
+                    self.review = None;
+                    self.status = None;
                     self.message = None;
                 }
-                Ok(FirewallResult::Reviewed(review)) => self.review = Some(review),
+                Ok(FirewallResult::Reviewed(review, status)) => {
+                    self.review = review.and_then(|r| match r {
+                        Ok(r) => Some(r),
+                        Err(e) => {
+                            self.message = Some(e);
+                            None
+                        }
+                    });
+                    self.status = Some(status.unwrap_or_else(|e| model::RuleStatus {
+                        label: "Unknown / conditional".into(),
+                        reason: format!("Effective comparison unavailable: {e}"),
+                        conflicts: Vec::new(),
+                    }));
+                }
                 Ok(FirewallResult::Edited(review)) => {
                     if let Some(s) = &mut self.selected {
                         s.enabled = review.enabled;
@@ -906,9 +946,14 @@ impl FirewallView {
                     }
                     self.message = Some("Windows Firewall rule updated and read back.".into());
                     self.review = Some(review);
+                    self.status = None;
+                    if let Some(row) = self.selected.clone() {
+                        self.submit(FirewallJob::Review(row));
+                    }
                 }
                 Err(e) => {
                     self.message = Some(e);
+                    self.status = None;
                     self.review = None;
                 }
             }
@@ -916,9 +961,10 @@ impl FirewallView {
     }
     fn choose(&mut self, row: model::RuleRow) {
         self.review = None;
+        self.status = None;
         self.selected = Some(row.clone());
-        if row.editable && !self.demo {
-            self.submit(FirewallJob::Review(row.id));
+        if !self.demo {
+            self.submit(FirewallJob::Review(row));
         }
     }
     fn ui(&mut self, ui: &mut egui::Ui) {
@@ -943,6 +989,7 @@ impl FirewallView {
                 self.store = new_store;
                 self.rows.clear();
                 self.selected = None;
+                self.status = None;
                 self.review = None;
                 self.refresh();
             }
@@ -1062,12 +1109,21 @@ impl FirewallView {
                 ui.label(text(&row.name).size(18.0).strong());
                 ui.label(muted(format!("Rule ID: {}",row.id)));ui.label(muted(format!("Origin: {}",row.source)));
                 if !row.app.is_empty(){ui.label(text(&row.app));}
-                ui.label(muted(format!("Profile mask: {} | {} | {}",row.profiles,if row.direction==1{"Inbound"}else{"Outbound"},if row.action==4{"Block"}else{"Allow"})));
+                ui.label(muted(format!("{} | {} | {}",profile_names(row.profiles),if row.direction==1{"Inbound"}else{"Outbound"},if row.action==4{"Block"}else{"Allow"})));
                 ui.horizontal(|ui|{
                     ui.label(muted("Effective status:"));
-                    ui.label(RichText::new(if row.enabled==2{"Disabled"}else{"Unknown / conditional"}).color(if row.enabled==2{MUTED}else{AMBER}).strong());
+                    let label=self.status.as_ref().map(|s|s.label.as_str()).unwrap_or(if row.enabled==2{"Disabled"}else if self.busy{"Checking..."}else{"Unknown / conditional"});
+                    ui.label(RichText::new(label).color(match label{"Disabled"=>MUTED,"Active"=>MINT,_=>AMBER}).strong());
                 });
-                if row.enabled==1{ui.label(muted("Enabled is administrative state, not proof every connection is permitted. Exact scope/precedence analysis is a separate check."));}
+                if let Some(status)=&self.status{
+                    ui.label(muted(&status.reason));
+                    if !status.conflicts.is_empty(){
+                        ui.label(text("Overlapping Windows Firewall rules").strong());
+                        for conflict in &status.conflicts{ui.label(muted(conflict));}
+                    }
+                }else if row.enabled==1{
+                    ui.label(muted("Enabled is administrative state, not proof every connection is permitted."));
+                }
                 if self.demo{ui.label(muted("Demo only: does not change firewall rules."));}
                 else if row.editable{
                     if let Some(review)=self.review.clone(){

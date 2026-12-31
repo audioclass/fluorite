@@ -11,6 +11,8 @@ mod firewall;
 #[cfg(windows)]
 mod firewall_policy;
 #[cfg(windows)]
+mod firewall_scope;
+#[cfg(windows)]
 mod firewall_service;
 #[cfg(windows)]
 mod identity;
@@ -229,6 +231,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err(io::Error::other("Expected one lab scope operation").into());
         }
         return Ok(firewall_service::wfp_lab_test(&args[2])?);
+    }
+    if command == Some("firewall-rule-status-test") {
+        if args.len() != 4 {
+            return Err(io::Error::other("Expected rule ID and origin").into());
+        }
+        let result = fluorite_ipc::model::rule_status(&args[2], &args[3])?;
+        println!("{}: {}", result.label, result.reason);
+        for line in result.conflicts {
+            println!("{line}");
+        }
+        return Ok(());
     }
     if command == Some("firewall-rule-test") {
         if args.len() == 4 && args[2] == "review" {

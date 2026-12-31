@@ -674,3 +674,330 @@ impl RuleCache {
         Ok(b)
     }
 }
+
+// Provider arrays are copied out using SafeArrayGetElement, never borrowed
+// after the owning VARIANT is released. Bounds/types are checked first.
+unsafe fn array_values<T: Default>(v: &VARIANT, allowed: &[u16]) -> io::Result<Vec<T>> {
+    use windows::Win32::System::{Ole::*, Variant::VT_ARRAY};
+    if matches!(v.vt(), VT_EMPTY | VT_NULL) {
+        return Ok(Vec::new());
+    }
+    if !allowed.iter().any(|t| v.vt().0 == (VT_ARRAY.0 | t)) {
+        return Err(io::Error::other("Unsupported provider array type"));
+    }
+    let a = unsafe { v.Anonymous.Anonymous.Anonymous.parray };
+    if a.is_null() || unsafe { SafeArrayGetDim(a) } != 1 {
+        return Err(io::Error::other("Unsupported provider array dimensions"));
+    }
+    let lo = unsafe { SafeArrayGetLBound(a, 1) }.map_err(err)?;
+    let hi = unsafe { SafeArrayGetUBound(a, 1) }.map_err(err)?;
+    if i64::from(hi) - i64::from(lo) > 511 {
+        return Err(io::Error::other("Provider array too large"));
+    }
+    let mut out = Vec::new();
+    for i in lo..=hi {
+        let mut x = T::default();
+        unsafe { SafeArrayGetElement(a, &i, (&mut x as *mut T).cast()) }.map_err(err)?;
+        out.push(x);
+    }
+    Ok(out)
+}
+fn strings(row: &IWbemClassObject, name: PCWSTR) -> io::Result<Vec<String>> {
+    let v = prop(row, name)?;
+    let values = unsafe { array_values::<BSTR>(&v, &[VT_BSTR.0]) }?;
+    values
+        .into_iter()
+        .map(|x| {
+            let s = x.to_string();
+            if s.len() > 4096 || s.contains('\0') {
+                Err(io::Error::other("Invalid provider array string"))
+            } else {
+                Ok(s)
+            }
+        })
+        .collect()
+}
+fn enforcement(row: &IWbemClassObject) -> io::Result<bool> {
+    use windows::Win32::System::Variant::{VT_ARRAY, VT_I2, VT_I4, VT_UI2, VT_UI4};
+    let v = prop(row, w!("EnforcementStatus"))?;
+    match v.vt().0 ^ VT_ARRAY.0 {
+        x if x == VT_I4.0 || x == VT_UI4.0 => Ok(unsafe { array_values::<u32>(&v, &[x]) }? == [1]),
+        x if x == VT_UI2.0 || x == VT_I2.0 => Ok(unsafe { array_values::<u16>(&v, &[x]) }? == [1]),
+        _ => Ok(false),
+    }
+}
+fn false_or_empty(row: &IWbemClassObject, name: PCWSTR) -> io::Result<bool> {
+    let v = prop(row, name)?;
+    Ok(matches!(v.vt(), VT_EMPTY | VT_NULL) || !bool::try_from(&v).map_err(err)?)
+}
+fn unrestricted(s: &str) -> bool {
+    s.is_empty() || s.eq_ignore_ascii_case("Any")
+}
+fn unrestricted_array(v: &[String]) -> bool {
+    v.is_empty() || (v.len() == 1 && v[0].eq_ignore_ascii_case("Any"))
+}
+fn inspect_scope(
+    session: &Session,
+    row: &IWbemClassObject,
+    deadline: Instant,
+) -> io::Result<crate::firewall_scope::Scope> {
+    use crate::firewall_scope as scope;
+    let id = string(row, w!("InstanceID"))?;
+    let rel = string(row, w!("__RELPATH"))?;
+    let mut result = scope::Scope {
+        app: scope::Application::Unknown,
+        direction: number(row, w!("Direction"))?,
+        profiles: scope::profiles(number(row, w!("Profiles"))?),
+        protocol: None,
+        local_ports: None,
+        remote_ports: None,
+        local_addr: None,
+        remote_addr: None,
+        simple: false,
+    };
+    let mut simple = number(row, w!("EdgeTraversalPolicy"))? == 0
+        && false_or_empty(row, w!("LocalOnlyMapping"))?
+        && false_or_empty(row, w!("LooseSourceMapping"))?;
+    let mut seen = HashSet::new();
+    for f in session.rows(&format!("ASSOCIATORS OF {{{rel}}}"), 32, deadline)? {
+        let class = string(&f, w!("__CLASS"))?;
+        if class == "MSFT_NetFirewallProfile" {
+            continue;
+        }
+        if string(&f, w!("InstanceID"))? != id || !seen.insert(class.clone()) {
+            return Err(io::Error::other("Ambiguous scope association"));
+        }
+        simple &= false_or_empty(&f, w!("IsNegated")).unwrap_or(false);
+        match class.as_str() {
+            "MSFT_NetApplicationFilter" => {
+                let app = nullable_string(&f, w!("AppPath"))?;
+                simple &= unrestricted(&nullable_string(&f, w!("Package"))?);
+                result.app = if unrestricted(&app) {
+                    scope::Application::Any
+                } else if crate::firewall::path(&app).is_ok() {
+                    scope::Application::Exact(app)
+                } else {
+                    scope::Application::Unknown
+                };
+            }
+            "MSFT_NetProtocolPortFilter" => {
+                result.protocol = scope::protocol(&nullable_string(&f, w!("Protocol"))?);
+                let local = strings(&f, w!("LocalPort"))?;
+                let remote = strings(&f, w!("RemotePort"))?;
+                result.local_ports = scope::ports(&local);
+                result.remote_ports = scope::ports(&remote);
+                simple &= number(&f, w!("DynamicTransport"))? == 0
+                    && unrestricted_array(&strings(&f, w!("IcmpType"))?)
+                    && (result.protocol != Some(256)
+                        || (unrestricted_array(&local) && unrestricted_array(&remote)));
+            }
+            "MSFT_NetAddressFilter" => {
+                result.local_addr = scope::addresses(&strings(&f, w!("LocalAddress"))?);
+                result.remote_addr = scope::addresses(&strings(&f, w!("RemoteAddress"))?);
+            }
+            "MSFT_NetServiceFilter" => {
+                simple &= unrestricted(&nullable_string(&f, w!("ServiceName"))?)
+            }
+            "MSFT_NetInterfaceFilter" => {
+                simple &= unrestricted_array(&strings(&f, w!("InterfaceAlias"))?)
+            }
+            "MSFT_NetInterfaceTypeFilter" => simple &= number(&f, w!("InterfaceType"))? == 0,
+            "MSFT_NetNetworkLayerSecurityFilter" => {
+                simple &= number(&f, w!("Authentication"))? == 0
+                    && number(&f, w!("Encryption"))? == 0
+                    && false_or_empty(&f, w!("OverrideBlockRules"))?
+                    && unrestricted(&nullable_string(&f, w!("LocalUsers"))?)
+                    && unrestricted(&nullable_string(&f, w!("RemoteUsers"))?)
+                    && unrestricted(&nullable_string(&f, w!("RemoteMachines"))?);
+            }
+            _ => simple = false,
+        }
+    }
+    result.simple = simple && seen.len() == 7;
+    Ok(result)
+}
+fn clean(s: &str) -> String {
+    s.replace(['\n', '\r', '\t'], " ")
+}
+fn status_reply(status: &str, reason: &str, conflicts: &[String]) -> Vec<u8> {
+    let mut lines = vec![status.to_owned(), clean(reason)];
+    lines.extend(conflicts.iter().take(12).map(|s| clean(s)));
+    lines.join("\n").into_bytes()
+}
+pub fn scope_status(body: &[u8]) -> io::Result<Vec<u8>> {
+    use crate::firewall_scope::{Application, Overlap};
+    let selector = std::str::from_utf8(body).map_err(|_| io::Error::other("Invalid rule ID"))?;
+    let (id, expected_source) = selector
+        .split_once('\n')
+        .ok_or_else(|| io::Error::other("Missing policy origin"))?;
+    if !valid_id(id) || expected_source.len() > 700 || expected_source.contains(['\r', '\n', '\0'])
+    {
+        return Err(io::Error::other("Unsupported exact rule identifier"));
+    }
+    let unknown = |reason: &str| Ok(status_reply("Unknown / conditional", reason, &[]));
+    let session = Session::store("ActiveStore", true)?;
+    let deadline = Instant::now() + Duration::from_millis(3000);
+    let selected = session.rows(
+        &format!("SELECT * FROM MSFT_NetFirewallRule WHERE InstanceID='{id}'"),
+        1,
+        deadline,
+    )?;
+    let Some(row) = selected.first() else {
+        return unknown("No matching effective-store rule; local policy may be excluded.");
+    };
+    if nullable_string(row, w!("PolicyStoreSource"))? != expected_source {
+        return unknown(
+            "Effective policy origin differs from the selected rule; do not infer its precedence.",
+        );
+    }
+    if number(row, w!("Enabled"))? == 2 {
+        return Ok(status_reply(
+            "Disabled",
+            "Windows reports the effective rule disabled.",
+            &[],
+        ));
+    }
+    if !enforcement(row).unwrap_or(false) {
+        return unknown(
+            "Windows does not report full current enforcement. The rule may be profile-specific, excluded, or optimized out.",
+        );
+    }
+    if number(row, w!("Action"))? == 4 {
+        return Ok(status_reply(
+            "Active",
+            "Windows reports full current enforcement of this block rule. This is not a per-connection verdict.",
+            &[],
+        ));
+    }
+    if number(row, w!("Action"))? != 2 {
+        return unknown("Unsupported rule action.");
+    }
+    let selected = match inspect_scope(&session, row, deadline) {
+        Ok(s)
+            if s.simple
+                && !matches!(s.app, Application::Unknown)
+                && s.compare(&s) == Overlap::Covered =>
+        {
+            s
+        }
+        _ => return unknown("Rule scope has predicates that cannot yet be compared reliably."),
+    };
+    // Pre-filter only exact, distinct app paths without a package. Other
+    // scope classes stay candidates; never infer a full result from their absence.
+    let apps = session.rows(
+        "SELECT InstanceID,AppPath,Package FROM MSFT_NetApplicationFilter",
+        MAX_RULES,
+        deadline,
+    )?;
+    let mut paths = HashMap::<String, Option<(String, String)>>::new();
+    for a in apps {
+        let key = string(&a, w!("InstanceID"))?;
+        let value = (
+            nullable_string(&a, w!("AppPath"))?,
+            nullable_string(&a, w!("Package"))?,
+        );
+        paths
+            .entry(key)
+            .and_modify(|v| *v = None)
+            .or_insert(Some(value));
+    }
+    let candidates = session.rows(
+        "SELECT * FROM MSFT_NetFirewallRule WHERE Enabled=1 AND Action=4",
+        MAX_RULES,
+        deadline,
+    )?;
+    let mut uncertain = false;
+    let mut partial = false;
+    let mut conflicts = Vec::new();
+    let mut inspected = 0;
+    for b in candidates {
+        let bid = string(&b, w!("InstanceID"))?;
+        if number(&b, w!("Direction"))? != selected.direction {
+            continue;
+        }
+        let profiles = crate::firewall_scope::profiles(number(&b, w!("Profiles"))?);
+        if let (Some(a), Some(b)) = (selected.profiles, profiles)
+            && a & b == 0
+        {
+            continue;
+        }
+        if let Application::Exact(ref a) = selected.app
+            && let Some(Some((b, package))) = paths.get(&bid)
+            && unrestricted(package)
+            && crate::firewall::path(b).is_ok()
+            && !a.eq_ignore_ascii_case(b)
+        {
+            continue;
+        }
+        // Only fully enforced denies can support a proven inference.
+        if !enforcement(&b).unwrap_or(false) {
+            uncertain = true;
+            continue;
+        }
+        if inspected >= 24 || Instant::now() >= deadline {
+            uncertain = true;
+            break;
+        }
+        inspected += 1;
+        let bs = match inspect_scope(&session, &b, deadline) {
+            Ok(s) => s,
+            Err(_) => {
+                uncertain = true;
+                continue;
+            }
+        };
+        let relation = selected.compare(&bs);
+        if matches!(relation, Overlap::Covered | Overlap::Partial) {
+            let label = nullable_string(&b, w!("DisplayName"))?;
+            let source = nullable_string(&b, w!("PolicyStoreSource"))?;
+            let info = format!(
+                "{label} | {source} | ID {bid} | {}",
+                if relation == Overlap::Covered {
+                    "covers all compared scope"
+                } else {
+                    "overlaps part of compared scope"
+                }
+            );
+            conflicts.push(format!(
+                "{info} | block scope: {} | allow scope: {}",
+                bs.describe(),
+                selected.describe()
+            ));
+        }
+        match relation {
+            Overlap::Covered => {
+                return Ok(status_reply(
+                    "Superseded",
+                    "Inferred: one fully enforced Windows block covers the entire compared allow scope. A matching explicit block takes precedence; this is not an observed connection decision.",
+                    &conflicts,
+                ));
+            }
+            Overlap::Partial => partial = true,
+            Overlap::Unknown => uncertain = true,
+            Overlap::Disjoint => {}
+        }
+    }
+    if partial && !uncertain && conflicts.len() == 1 {
+        Ok(status_reply(
+            "Partially overridden",
+            "Inferred: the matching explicit block covers part, not all, of the allow scope. Remaining traffic can still be subject to other policy.",
+            &conflicts,
+        ))
+    } else if partial {
+        Ok(status_reply(
+            "Unknown / conditional",
+            "A partial overlap is known; additional rules or predicates prevent a reliable complete-coverage conclusion.",
+            &conflicts,
+        ))
+    } else if uncertain {
+        unknown(
+            "Potential overlapping block rules could not all be compared; no coverage claim can be made.",
+        )
+    } else {
+        Ok(status_reply(
+            "Active",
+            "Windows reports full current enforcement; no overlapping block was found within the supported comparison. Other providers or connection-specific policy may still apply.",
+            &[],
+        ))
+    }
+}
