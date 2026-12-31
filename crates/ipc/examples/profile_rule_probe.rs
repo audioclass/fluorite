@@ -6,8 +6,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // This distinct operation only reads an exact rule, including non-fixture
     // rules. Every mutation remains guarded by the disposable fixture prefix.
     if args.len() == 2 && args[0] == "--read-only" {
+        let rows = model::firewall_rules(model::PolicyStore::Local)?;
+        let row = rows
+            .iter()
+            .find(|r| r.id == args[1])
+            .ok_or("Exact local rule missing from inventory")?;
+        if !row.editable {
+            return Err("Exact local rule not marked editable".into());
+        }
         let start = std::time::Instant::now();
         let r = model::review_profile_rule(&args[1])?;
+        if row.profiles != r.profiles
+            || row.direction != r.direction
+            || !row.app.eq_ignore_ascii_case(&r.path)
+        {
+            return Err("Inventory and exact review disagree".into());
+        }
         println!(
             "Read-only review: direction={} action={} enabled={} profiles={} elapsed_ms={}",
             r.direction,
@@ -18,7 +32,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
-    if args.len() < 2 || !args[1].starts_with("fluorite-profile-lab-20261231-") {
+    let consent_fixture = args.get(1).is_some_and(|id| [
+        r"TCP Query User{11111111-2211-4311-8111-111111111111}C:\Users\LabAdmin\fluorite-consent fixture\app.exe",
+        r"UDP Query User{22222222-2211-4311-8111-222222222222}C:\Users\LabAdmin\fluorite-consent fixture\app.exe",
+    ].contains(&id.as_str()));
+    if args.len() < 2
+        || (!args[1].starts_with("fluorite-profile-lab-20261231-") && !consent_fixture)
+    {
         return Err("explicit disposable fixture rule ID required".into());
     }
     let id = &args[1];

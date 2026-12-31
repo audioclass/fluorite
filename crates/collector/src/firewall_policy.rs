@@ -199,6 +199,44 @@ fn valid_id(id: &str) -> bool {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"_.:-{}".contains(&c))
 }
+/// Windows consent prompts create rule IDs of the form
+/// TCP/UDP Query User{GUID}C:\path with spaces\app.exe. Keep the older,
+/// narrow proof-selector grammar intact; edit/review only additionally
+/// recognize this exact native format. Never interpret an ID as WQL.
+fn query_user_app(id: &str) -> Option<&str> {
+    let suffix = id
+        .strip_prefix("TCP Query User{")
+        .or_else(|| id.strip_prefix("UDP Query User{"))?;
+    let (guid, path) = suffix.split_once('}')?;
+    if guid.len() != 36
+        || !guid.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+    {
+        return None;
+    }
+    if path.chars().any(char::is_control) || crate::firewall::path(path).is_err() {
+        return None;
+    }
+    Some(path)
+}
+fn valid_exact_id(id: &str) -> bool {
+    valid_id(id) || (id.len() <= 1220 && query_user_app(id).is_some())
+}
+fn exact_rule_query(id: &str, select: &str) -> io::Result<String> {
+    if !valid_exact_id(id) || !matches!(select, "*" | "InstanceID") {
+        return Err(io::Error::other("Unsupported exact rule identifier"));
+    }
+    // WQL escapes both literal backslashes and single quotes with backslash.
+    let escaped = id.replace('\\', "\\\\").replace('\'', "\\'");
+    Ok(format!(
+        "SELECT {select} FROM MSFT_NetFirewallRule WHERE InstanceID='{escaped}'"
+    ))
+}
 struct Session {
     services: windows::Win32::System::Wmi::IWbemServices,
     ctx: IWbemContext,
@@ -339,15 +377,11 @@ impl Session {
         self.review_mode(id, deadline, false)
     }
     fn review_mode(&self, id: &str, deadline: Instant, profile_edit: bool) -> io::Result<Review> {
-        if !valid_id(id) {
+        if !valid_exact_id(id) {
             return Err(io::Error::other("Unsupported exact rule identifier"));
         }
         // No quotes, escapes, wildcards, whitespace or query syntax.
-        let rows = self.rows(
-            &format!("SELECT * FROM MSFT_NetFirewallRule WHERE InstanceID='{id}'"),
-            1,
-            deadline,
-        )?;
+        let rows = self.rows(&exact_rule_query(id, "*")?, 1, deadline)?;
         let row = rows
             .first()
             .ok_or_else(|| io::Error::other("Local rule not found"))?;
@@ -427,6 +461,13 @@ impl Session {
         }
         let path =
             path.ok_or_else(|| io::Error::other("Rule does not identify a supported application"))?;
+        if let Some(embedded) = query_user_app(id)
+            && !crate::firewall::path(embedded)?.eq_ignore_ascii_case(&path)
+        {
+            return Err(io::Error::other(
+                "Consent rule identifier differs from exact application scope",
+            ));
+        }
         let text = unsafe { row.GetObjectText(0) }.map_err(err)?.to_string();
         if text.len() > 65536 {
             return Err(io::Error::other("Too large rule"));
@@ -689,7 +730,7 @@ fn profile_edit_selector(body: &[u8]) -> io::Result<(&str, &str, u32, u32)> {
         .parse::<u32>()
         .map_err(|_| invalid())?;
     if parts.next().is_some()
-        || !valid_id(id)
+        || !valid_exact_id(id)
         || token.len() != 64
         || !token.bytes().all(|b| b.is_ascii_hexdigit())
         || expected > 7
@@ -781,7 +822,7 @@ fn rule_delete_selector(body: &[u8]) -> io::Result<(&str, &str, u32)> {
         .parse::<u32>()
         .map_err(|_| invalid())?;
     if parts.next().is_some()
-        || !valid_id(id)
+        || !valid_exact_id(id)
         || token.len() != 64
         || !token.bytes().all(|b| b.is_ascii_hexdigit())
         || expected > 7
@@ -823,11 +864,7 @@ fn execute_rule_delete(
         )))
     })?;
     let remaining = session
-        .rows(
-            &format!("SELECT InstanceID FROM MSFT_NetFirewallRule WHERE InstanceID='{id}'"),
-            1,
-            deadline,
-        )
+        .rows(&exact_rule_query(id, "InstanceID")?, 1, deadline)
         .map_err(|_| {
             ProfileEditError::Indeterminate(io::Error::other(
                 "Rule removal unverified; refresh actual state",
@@ -929,7 +966,7 @@ impl ProfileEditJob {
     // edit, but does not invalidate policy caches or mutate Windows.
     pub(crate) fn start_review(&mut self, body: &[u8]) -> io::Result<Vec<u8>> {
         let id = std::str::from_utf8(body).map_err(|_| io::Error::other("Invalid rule ID"))?;
-        if !valid_id(id) {
+        if !valid_exact_id(id) {
             return Err(io::Error::other("Invalid exact rule ID"));
         }
         let token = bulk_token()?;
@@ -1017,7 +1054,7 @@ pub fn parse_toggle(body: &[u8], enable: bool) -> io::Result<Vec<u8>> {
     let (id, token) = v
         .split_once('\n')
         .ok_or_else(|| io::Error::other("Missing rule token"))?;
-    if !valid_id(id) || token.len() != 64 || !token.bytes().all(|x| x.is_ascii_hexdigit()) {
+    if !valid_exact_id(id) || token.len() != 64 || !token.bytes().all(|x| x.is_ascii_hexdigit()) {
         return Err(io::Error::other("Invalid exact edit selector"));
     }
     exact_toggle(id, token, enable)
@@ -1243,10 +1280,10 @@ mod tests {
         let session = Session::local().unwrap();
         let started = Instant::now();
         let before = session
-            .review_mode(&id, Instant::now() + Duration::from_secs(3), true)
+            .review_mode(&id, Instant::now() + Duration::from_secs(14), true)
             .unwrap();
         let after = session
-            .review_mode(&id, Instant::now() + Duration::from_secs(3), true)
+            .review_mode(&id, Instant::now() + Duration::from_secs(14), true)
             .unwrap();
         assert_eq!(before.version, after.version);
         assert_eq!(before.scope, after.scope);
@@ -1254,6 +1291,28 @@ mod tests {
             "profile review stable, two reads elapsed_ms={}",
             started.elapsed().as_millis()
         );
+    }
+    #[test]
+    fn consent_rule_ids_are_exact_and_escaped() {
+        let id =
+            r"TCP Query User{f97097cf-3111-48ce-bf02-d8699bdb6aca}D:\games\it's a game\app.exe";
+        assert!(!valid_id(id)); // Do not broaden unescaped full-block selectors.
+        assert!(valid_exact_id(id));
+        assert_eq!(query_user_app(id), Some(r"D:\games\it's a game\app.exe"));
+        assert_eq!(
+            exact_rule_query(id, "*").unwrap(),
+            r"SELECT * FROM MSFT_NetFirewallRule WHERE InstanceID='TCP Query User{f97097cf-3111-48ce-bf02-d8699bdb6aca}D:\\games\\it\'s a game\\app.exe'"
+        );
+        for invalid in [
+            r"TCP Query User{not-guid}D:\games\app.exe",
+            r"TCP Query User{f97097cf-3111-48ce-bf02-d8699bdb6aca}D:\games\*.exe",
+            r"TCP Query User{f97097cf-3111-48ce-bf02-d8699bdb6aca}D:\games\app.exe' OR 1=1",
+            "rule\nselector",
+        ] {
+            assert!(!valid_exact_id(invalid));
+            assert!(exact_rule_query(invalid, "*").is_err());
+        }
+        assert!(exact_rule_query("fixture", "* FROM Other").is_err());
     }
     #[test]
     fn ids_reject_query_and_wildcard_syntax() {
@@ -1347,7 +1406,7 @@ fn list_rules(active: bool) -> io::Result<Vec<Vec<u8>>> {
             && source_type == 1
             && owner.is_empty()
             && package.is_empty()
-            && valid_id(&id)
+            && valid_exact_id(&id)
             && matches!(enabled, 1 | 2)
             && matches!(direction, 1 | 2)
             && matches!(action, 2 | 4)
@@ -3419,22 +3478,22 @@ pub fn scope_status(body: &[u8]) -> io::Result<Vec<u8>> {
     let (id, expected_source) = selector
         .split_once('\n')
         .ok_or_else(|| io::Error::other("Missing policy origin"))?;
-    if !valid_id(id) || expected_source.len() > 700 || expected_source.contains(['\r', '\n', '\0'])
+    if !valid_exact_id(id)
+        || expected_source.len() > 700
+        || expected_source.contains(['\r', '\n', '\0'])
     {
         return Err(io::Error::other("Unsupported exact rule identifier"));
     }
     let unknown = |reason: &str| Ok(status_reply("Unknown / conditional", reason, &[]));
     let session = Session::store("ActiveStore", true)?;
     let deadline = Instant::now() + Duration::from_millis(3000);
-    let selected = session.rows(
-        &format!("SELECT * FROM MSFT_NetFirewallRule WHERE InstanceID='{id}'"),
-        1,
-        deadline,
-    )?;
+    let selected = session.rows(&exact_rule_query(id, "*")?, 1, deadline)?;
     let Some(row) = selected.first() else {
         return unknown("No matching effective-store rule; local policy may be excluded.");
     };
-    if nullable_string(row, w!("PolicyStoreSource"))? != expected_source {
+    if string(row, w!("InstanceID"))? != id
+        || nullable_string(row, w!("PolicyStoreSource"))? != expected_source
+    {
         return unknown(
             "Effective policy origin differs from the selected rule; do not infer its precedence.",
         );

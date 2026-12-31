@@ -418,7 +418,7 @@ impl ProfileEditor {
                 }});
                 if ui.add_enabled(!self.busy&&!self.selected.is_empty(),egui::Button::new("Load selected rules")).clicked(){self.begin_review();}
             }else if self.busy{ui.horizontal(|ui|{ui.spinner();ui.label(muted("Reading exact local rules…"));});}
-            else{ui.label(muted("No editable rule matches this selection. Managed or package rules cannot be changed here."));}
+            else{ui.label(muted("No matching editable local rule. Managed, package, or unsupported rules are read-only; use Advanced Windows rules to inspect them."));}
             if self.busy{ui.horizontal(|ui|{ui.spinner();ui.label(muted(if self.reviewed.is_some() {if self.remove {"Removing and verifying rules…"}else{"Applying and verifying changes…"}} else {"Checking existing Windows rules…"}));});}
             if let Some(e)=&self.message{ui.label(RichText::new(e).color(AMBER));}
             ui.separator();ui.horizontal(|ui|{
