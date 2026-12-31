@@ -42,14 +42,9 @@ impl Summary {
         if self.observed == 0 {
             return Some("No history for this range".into());
         }
-        (self.complete < self.elapsed).then(|| {
-            let coverage = 100.0 * self.complete as f64 / self.elapsed as f64;
-            if coverage >= 99.95 {
-                "Partial history · nearly complete".to_owned()
-            } else {
-                format!("Partial history · {coverage:.1}% verified")
-            }
-        })
+        // The chart draws missing/unverified bins as gaps. Repeating
+        // partial coverage percentages above the graph adds noise.
+        (self.complete == 0).then(|| "No verified history for this range".to_owned())
     }
 }
 
@@ -285,9 +280,10 @@ mod tests {
         assert_eq!((s.tx, s.rx, s.total()), (15, 135, 150));
         assert_eq!((s.complete, s.observed, s.elapsed), (1, 2, 3));
         assert_eq!(s.download_fraction(), Some(0.9));
+        assert!(s.coverage_note().is_none());
         assert_eq!(
-            s.coverage_note().as_deref(),
-            Some("Partial history · 33.3% verified")
+            Summary { complete: 0, ..s }.coverage_note().as_deref(),
+            Some("No verified history for this range")
         );
         assert_eq!(Summary { tx: 0, rx: 0, ..s }.download_fraction(), None);
         assert!(Summary { complete: 3, ..s }.coverage_note().is_none());

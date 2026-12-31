@@ -111,6 +111,9 @@ fn run(h: SERVICE_STATUS_HANDLE, c: &Config) -> io::Result<()> {
             if kind == 21 {
                 return crate::firewall_policy::full_block_proofs(body);
             }
+            if kind == 22 {
+                return crate::firewall_policy::full_block_results(body);
+            }
             if kind == 15 {
                 return crate::firewall_policy::scope_status(body);
             }

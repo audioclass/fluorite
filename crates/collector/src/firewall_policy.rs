@@ -734,15 +734,18 @@ fn full_enforcement_values<T: Copy + Into<u32>>(values: &[T]) -> bool {
 fn full_block_enforcement(row: &IWbemClassObject) -> io::Result<bool> {
     use windows::Win32::System::Variant::{VT_ARRAY, VT_I2, VT_I4, VT_UI2, VT_UI4};
     let v = prop(row, w!("EnforcementStatus"))?;
-    match v.vt().0 ^ VT_ARRAY.0 {
-        x if x == VT_I4.0 || x == VT_UI4.0 => Ok(full_enforcement_values(&unsafe {
-            array_values::<u32>(&v, &[x])
-        }?)),
-        x if x == VT_UI2.0 || x == VT_I2.0 => Ok(full_enforcement_values(&unsafe {
-            array_values::<u16>(&v, &[x])
-        }?)),
-        _ => Ok(false),
+    let values = match v.vt().0 ^ VT_ARRAY.0 {
+        x if x == VT_I4.0 || x == VT_UI4.0 => unsafe { array_values::<u32>(&v, &[x]) }?,
+        x if x == VT_UI2.0 || x == VT_I2.0 => unsafe { array_values::<u16>(&v, &[x]) }?
+            .into_iter()
+            .map(u32::from)
+            .collect(),
+        _ => return Err(io::Error::other("Unrecognized enforcement status type")),
+    };
+    if values.is_empty() {
+        return Err(io::Error::other("Enforcement status absent"));
     }
+    Ok(full_enforcement_values(&values))
 }
 fn false_or_empty(row: &IWbemClassObject, name: PCWSTR) -> io::Result<bool> {
     let v = prop(row, name)?;
@@ -834,7 +837,7 @@ fn inspect_scope(
     result.simple = simple && seen.len() == 7;
     Ok(result)
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct FullBlockSelector {
     id: String,
     source: String,
@@ -889,13 +892,21 @@ fn parse_full_block_selectors(body: &[u8]) -> io::Result<Vec<FullBlockSelector>>
     }
     Ok(selectors)
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+enum FullProof {
+    NotFull = 0,
+    Proven = 1,
+    Indeterminate = 2,
+}
 fn full_block_proof(
     session: &Session,
     selector: &FullBlockSelector,
     deadline: Instant,
-) -> io::Result<bool> {
+) -> io::Result<FullProof> {
+    use crate::firewall_scope::Overlap;
     if crate::firewall::path(&selector.app).is_err() {
-        return Ok(false);
+        return Ok(FullProof::Indeterminate);
     }
     let rows = session.rows(
         &format!(
@@ -906,34 +917,127 @@ fn full_block_proof(
         deadline,
     )?;
     let Some(row) = rows.first() else {
-        return Ok(false);
+        return Ok(FullProof::NotFull);
     };
     if string(row, w!("InstanceID"))? != selector.id
         || nullable_string(row, w!("PolicyStoreSource"))? != selector.source
         || number(row, w!("PolicyStoreSourceType"))? != selector.source_type
-        || number(row, w!("Enabled"))? != 1
+    {
+        return Ok(FullProof::Indeterminate);
+    }
+    if number(row, w!("Enabled"))? != 1
         || number(row, w!("Action"))? != 4
         || number(row, w!("Direction"))? != selector.direction
         || !full_block_enforcement(row)?
     {
-        return Ok(false);
+        return Ok(FullProof::NotFull);
     }
     let scope = inspect_scope(session, row, deadline)?;
-    Ok(scope.full_app_block(&selector.app, selector.direction))
+    Ok(
+        match scope.app_block_coverage(&selector.app, selector.direction) {
+            Overlap::Covered => FullProof::Proven,
+            Overlap::Partial | Overlap::Disjoint => FullProof::NotFull,
+            Overlap::Unknown => FullProof::Indeterminate,
+        },
+    )
+}
+// Independent MTA provider sessions avoid serializing slow ASSOCIATORS queries.
+// Two process-wide permits also bound work if a provider ignores its deadline.
+// After the reply deadline, an uncancellable native lookup can still be active,
+// but it cannot publish stale results or spawn another worker until it returns.
+use std::sync::atomic::{AtomicUsize, Ordering};
+static PROOF_SLOTS: AtomicUsize = AtomicUsize::new(0);
+struct ProofPermit(&'static AtomicUsize);
+impl ProofPermit {
+    fn acquire(slots: &'static AtomicUsize) -> Option<Self> {
+        let mut n = slots.load(Ordering::Acquire);
+        loop {
+            if n >= 2 {
+                return None;
+            }
+            match slots.compare_exchange_weak(n, n + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Self(slots)),
+                Err(actual) => n = actual,
+            }
+        }
+    }
+}
+impl Drop for ProofPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+fn bounded_probe(
+    selectors: &[FullBlockSelector],
+    deadline: Instant,
+    slots: &'static AtomicUsize,
+    query: impl Fn(&FullBlockSelector, Instant) -> FullProof + Send + Copy + 'static,
+) -> Vec<FullProof> {
+    let mut result = vec![FullProof::Indeterminate; selectors.len()];
+    for (batch, out) in selectors.chunks(2).zip(result.chunks_mut(2)) {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut started = 0;
+        for (idx, selector) in batch.iter().enumerate() {
+            let Some(permit) = ProofPermit::acquire(slots) else {
+                continue;
+            };
+            let (selector, send) = (selector.clone(), send.clone());
+            if std::thread::Builder::new()
+                .name("firewall-proof".into())
+                .spawn(move || {
+                    let value = if Instant::now() < deadline {
+                        query(&selector, deadline)
+                    } else {
+                        FullProof::Indeterminate
+                    };
+                    // Publish only within the original request's time window.
+                    drop(permit);
+                    if Instant::now() < deadline {
+                        let _ = send.send((idx, value));
+                    }
+                })
+                .is_ok()
+            {
+                started += 1;
+            }
+        }
+        drop(send);
+        for _ in 0..started {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match receive.recv_timeout(remaining) {
+                Ok((idx, value)) if Instant::now() < deadline => out[idx] = value,
+                _ => break,
+            }
+        }
+        // Do not repeatedly attempt to spawn while prior COM calls are stuck.
+        if started == 0 {
+            break;
+        }
+    }
+    result
+}
+fn probe_selectors(selectors: &[FullBlockSelector], deadline: Instant) -> Vec<FullProof> {
+    bounded_probe(selectors, deadline, &PROOF_SLOTS, |s, deadline| {
+        Session::store("ActiveStore", true)
+            .and_then(|session| full_block_proof(&session, s, deadline))
+            .unwrap_or(FullProof::Indeterminate)
+    })
 }
 pub fn full_block_proofs(body: &[u8]) -> io::Result<Vec<u8>> {
+    Ok(full_block_results(body)?
+        .into_iter()
+        .map(|proof| u8::from(proof == FullProof::Proven as u8))
+        .collect())
+}
+pub fn full_block_results(body: &[u8]) -> io::Result<Vec<u8>> {
     let selectors = parse_full_block_selectors(body)?;
-    let deadline = Instant::now() + Duration::from_millis(3000);
-    let session = Session::store("ActiveStore", true)?;
-    // Any absent, changed, ambiguous, unsupported, or timed-out proof is false.
-    Ok(selectors
-        .iter()
-        .map(|s| {
-            u8::from(
-                Instant::now() < deadline
-                    && full_block_proof(&session, s, deadline).unwrap_or(false),
-            )
-        })
+    let deadline = Instant::now() + Duration::from_millis(3250);
+    Ok(probe_selectors(&selectors, deadline)
+        .into_iter()
+        .map(|p| p as u8)
         .collect())
 }
 #[cfg(test)]
@@ -946,6 +1050,51 @@ mod full_block_tests {
             encode_string(&mut b, s).unwrap();
         }
         b
+    }
+    #[test]
+    fn native_proof_timeout_leaves_only_two_slots_and_no_stale_reply() {
+        static SLOTS: AtomicUsize = AtomicUsize::new(0);
+        let selector = parse_full_block_selectors(&request(
+            "test-rule",
+            "PersistentStore",
+            1,
+            r"C:\test.exe",
+            2,
+        ))
+        .unwrap()
+        .remove(0);
+        let selectors = vec![selector; 8];
+        let time = Instant::now();
+        let result = bounded_probe(
+            &selectors,
+            time + Duration::from_millis(60),
+            &SLOTS,
+            |_, _| {
+                std::thread::sleep(Duration::from_millis(250));
+                FullProof::Proven
+            },
+        );
+        assert_eq!(result, vec![FullProof::Indeterminate; 8]);
+        assert!(time.elapsed() < Duration::from_millis(200));
+        assert_eq!(SLOTS.load(Ordering::Acquire), 2);
+        let second = bounded_probe(
+            &selectors,
+            Instant::now() + Duration::from_millis(60),
+            &SLOTS,
+            |_, _| panic!("saturated slot launched"),
+        );
+        assert_eq!(second, vec![FullProof::Indeterminate; 8]);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(SLOTS.load(Ordering::Acquire), 0);
+        assert_eq!(
+            bounded_probe(
+                &selectors,
+                Instant::now() + Duration::from_secs(1),
+                &SLOTS,
+                |_, _| FullProof::Proven
+            ),
+            vec![FullProof::Proven; 8]
+        );
     }
     #[test]
     fn enforcement_requires_active_and_no_other_codes() {
@@ -990,6 +1139,127 @@ mod full_block_tests {
             eight.extend(&b[1..]);
         }
         assert_eq!(parse_full_block_selectors(&eight).unwrap().len(), 8);
+    }
+    #[test]
+    #[ignore = "Read-only native provider scope timing; explicit fixture required"]
+    fn native_proof_profile_read_only() {
+        let value = |name| std::env::var(name).expect("fixture variable missing");
+        let id = value("FLUORITE_PROOF_ID");
+        let second = value("FLUORITE_PROOF_SECOND_ID");
+        let source = value("FLUORITE_PROOF_SOURCE");
+        let source_type = value("FLUORITE_PROOF_SOURCE_TYPE").parse().unwrap();
+        let app = value("FLUORITE_PROOF_APP");
+        let direction = value("FLUORITE_PROOF_DIRECTION").parse().unwrap();
+        let a = request(&id, &source, source_type, &app, direction);
+        let b = request(&second, &source, source_type, &app, 3 - direction);
+        let mut both = vec![2];
+        both.extend(&a[1..]);
+        both.extend(&b[1..]);
+        let selectors = parse_full_block_selectors(&both).unwrap();
+        for _ in 0..3 {
+            let start = Instant::now();
+            let session = Session::store("ActiveStore", true).unwrap();
+            println!("session_ms={}", start.elapsed().as_millis());
+            let deadline = Instant::now() + Duration::from_secs(15);
+            for selector in &selectors {
+                let q = Instant::now();
+                let rows = session
+                    .rows(
+                        &format!(
+                            "SELECT * FROM MSFT_NetFirewallRule WHERE InstanceID='{}'",
+                            selector.id
+                        ),
+                        1,
+                        deadline,
+                    )
+                    .unwrap();
+                println!("rule_ms={}", q.elapsed().as_millis());
+                let s = Instant::now();
+                let scope = inspect_scope(&session, &rows[0], deadline).unwrap();
+                assert_eq!(
+                    scope.app_block_coverage(&selector.app, selector.direction),
+                    crate::firewall_scope::Overlap::Covered
+                );
+                println!("assoc_ms={}", s.elapsed().as_millis());
+            }
+            let q = Instant::now();
+            let query = format!(
+                "SELECT * FROM MSFT_NetFirewallRule WHERE InstanceID='{}' OR InstanceID='{}'",
+                id, second
+            );
+            match session.rows(&query, 2, deadline) {
+                Ok(rows) => println!(
+                    "batch_rule_ms={} count={}",
+                    q.elapsed().as_millis(),
+                    rows.len()
+                ),
+                Err(_) => println!("batch_rule_unsupported_ms={}", q.elapsed().as_millis()),
+            }
+            let q = Instant::now();
+            let parallel = std::thread::scope(|threads| {
+                selectors
+                    .iter()
+                    .map(|selector| {
+                        threads.spawn(move || {
+                            let started = Instant::now();
+                            let session = Session::store("ActiveStore", true).unwrap();
+                            let result = full_block_proof(
+                                &session,
+                                selector,
+                                Instant::now() + Duration::from_secs(10),
+                            );
+                            (
+                                started.elapsed().as_millis(),
+                                result.unwrap_or(FullProof::Indeterminate),
+                            )
+                        })
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .map(|t| t.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            println!(
+                "parallel_ms={} per_rule={:?}",
+                q.elapsed().as_millis(),
+                parallel
+            );
+            let q = Instant::now();
+            let proofs = full_block_proofs(&both).unwrap();
+            println!(
+                "legacy_batch_ms={} proofs={:?}",
+                q.elapsed().as_millis(),
+                proofs
+            );
+        }
+    }
+    #[test]
+    #[ignore = "Read-only paired proof qualification, explicit fixture required"]
+    fn native_pair_proof_read_only() {
+        let value = |name| std::env::var(name).expect("fixture variable missing");
+        let id = value("FLUORITE_PROOF_ID");
+        let second = value("FLUORITE_PROOF_SECOND_ID");
+        let source = value("FLUORITE_PROOF_SOURCE");
+        let source_type = value("FLUORITE_PROOF_SOURCE_TYPE").parse().unwrap();
+        let app = value("FLUORITE_PROOF_APP");
+        let direction = value("FLUORITE_PROOF_DIRECTION").parse().unwrap();
+        let first = request(&id, &source, source_type, &app, direction);
+        let second = request(&second, &source, source_type, &app, 3 - direction);
+        let mut both = vec![2];
+        both.extend(&first[1..]);
+        both.extend(&second[1..]);
+        for _ in 0..3 {
+            let t = Instant::now();
+            let result = full_block_results(&both).unwrap();
+            println!(
+                "paired_tri_state_ms={} result={result:?}",
+                t.elapsed().as_millis()
+            );
+            assert_eq!(result, [1, 1]);
+        }
+        let t = Instant::now();
+        assert_eq!(full_block_proofs(&both).unwrap(), [1, 1]);
+        println!("paired_legacy_ms={}", t.elapsed().as_millis());
     }
     #[test]
     #[ignore = "Read-only live native policy proof, requires explicit fixture environment"]

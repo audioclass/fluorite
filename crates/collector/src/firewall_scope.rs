@@ -204,10 +204,13 @@ pub struct Scope {
     pub simple: bool,
 }
 impl Scope {
-    /// Proof of an unrestricted, exact application-direction block.
-    pub fn full_app_block(&self, path: &str, direction: u32) -> bool {
-        if !matches!(&self.app, Application::Exact(a) if a.eq_ignore_ascii_case(path)) {
-            return false;
+    /// Coverage of an unrestricted, exact application-direction block.
+    pub fn app_block_coverage(&self, path: &str, direction: u32) -> Overlap {
+        match &self.app {
+            Application::Unknown => return Overlap::Unknown,
+            Application::Any => return Overlap::Partial,
+            Application::Exact(a) if !a.eq_ignore_ascii_case(path) => return Overlap::Disjoint,
+            Application::Exact(_) => {}
         }
         let target = Self {
             app: Application::Exact(path.into()),
@@ -220,7 +223,7 @@ impl Scope {
             remote_addr: addresses(&[]),
             simple: true,
         };
-        target.compare(self) == Overlap::Covered
+        target.compare(self)
     }
     pub fn compare(&self, block: &Self) -> Overlap {
         let direction = match (self.direction, block.direction) {
@@ -376,36 +379,37 @@ mod tests {
     }
     #[test]
     fn full_app_block_requires_every_predicate() {
+        let fully = |s: &Scope, path, dir| s.app_block_coverage(path, dir) == Overlap::Covered;
         let path = r"C:\app.exe";
         let mut full = scope();
         full.protocol = protocol("Any");
-        assert!(full.full_app_block(path, 2));
-        assert!(!full.full_app_block(path, 1));
-        assert!(!full.full_app_block(r"C:\other.exe", 2));
+        assert!(fully(&full, path, 2));
+        assert!(!fully(&full, path, 1));
+        assert!(!fully(&full, r"C:\other.exe", 2));
         let mut narrower = full.clone();
         narrower.profiles = profiles(2);
-        assert!(!narrower.full_app_block(path, 2));
+        assert!(!fully(&narrower, path, 2));
         narrower = full.clone();
         narrower.protocol = protocol("TCP");
-        assert!(!narrower.full_app_block(path, 2));
+        assert!(!fully(&narrower, path, 2));
         narrower = full.clone();
         narrower.remote_ports = ports(&values(&["443"]));
-        assert!(!narrower.full_app_block(path, 2));
+        assert!(!fully(&narrower, path, 2));
         narrower = full.clone();
         narrower.local_addr = addresses(&values(&["LocalSubnet"]));
-        assert!(!narrower.full_app_block(path, 2));
+        assert!(!fully(&narrower, path, 2));
         narrower = full.clone();
         narrower.remote_addr = addresses(&values(&["192.0.2.0/24"]));
-        assert!(!narrower.full_app_block(path, 2));
+        assert!(!fully(&narrower, path, 2));
         narrower = full.clone();
         // Non-any service/package/interface/security or unknown predicate.
         narrower.simple = false;
-        assert!(!narrower.full_app_block(path, 2));
+        assert!(!fully(&narrower, path, 2));
         narrower = full.clone();
         narrower.app = Application::Any;
-        assert!(!narrower.full_app_block(path, 2));
+        assert!(!fully(&narrower, path, 2));
         narrower.app = Application::Unknown;
-        assert!(!narrower.full_app_block(path, 2));
+        assert!(!fully(&narrower, path, 2));
     }
     #[test]
     fn complete_and_partial() {

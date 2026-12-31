@@ -724,30 +724,67 @@ fn decode_full_block_proofs(b: &[u8], count: usize) -> io::Result<Vec<bool>> {
     }
     Ok(b.iter().map(|v| *v == 1).collect())
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FullBlockProof {
+    NotFull,
+    Proven,
+    Indeterminate,
+}
+fn decode_full_block_results(b: &[u8], count: usize) -> io::Result<Vec<FullBlockProof>> {
+    if b.len() != count {
+        return Err(fail());
+    }
+    b.iter()
+        .map(|v| match v {
+            0 => Ok(FullBlockProof::NotFull),
+            1 => Ok(FullBlockProof::Proven),
+            2 => Ok(FullBlockProof::Indeterminate),
+            _ => Err(fail()),
+        })
+        .collect()
+}
 /// Positional proofs of a currently enforced, unrestricted exact application
 /// block in the requested direction. False means no proof, not an allow verdict.
 /// At most eight rows; split frames to stay within the existing transport cap.
 pub fn full_block_proofs(rows: &[RuleRow]) -> io::Result<Vec<bool>> {
-    if rows.len() > 8 {
-        return Err(fail());
-    }
     full_block_proofs_with(rows, |b| request(Endpoint::Firewall, 21, b))
+}
+/// Tri-state exact-provider proof, distinguishing an indeterminate result from
+/// a known non-full block. Never implies an allow verdict.
+pub fn full_block_results(rows: &[RuleRow]) -> io::Result<Vec<FullBlockProof>> {
+    full_block_results_with(rows, |b| request(Endpoint::Firewall, 22, b))
 }
 fn full_block_proofs_with(
     rows: &[RuleRow],
     send: impl Fn(&[u8]) -> io::Result<Vec<u8>>,
 ) -> io::Result<Vec<bool>> {
+    batch_full_block(rows, send, false, decode_full_block_proofs)
+}
+fn full_block_results_with(
+    rows: &[RuleRow],
+    send: impl Fn(&[u8]) -> io::Result<Vec<u8>>,
+) -> io::Result<Vec<FullBlockProof>> {
+    batch_full_block(
+        rows,
+        send,
+        FullBlockProof::Indeterminate,
+        decode_full_block_results,
+    )
+}
+fn batch_full_block<T: Copy>(
+    rows: &[RuleRow],
+    send: impl Fn(&[u8]) -> io::Result<Vec<u8>>,
+    fallback: T,
+    decode: impl Fn(&[u8], usize) -> io::Result<Vec<T>>,
+) -> io::Result<Vec<T>> {
     if rows.len() > 8 {
         return Err(fail());
     }
-    let mut result = vec![false; rows.len()];
+    let mut result = vec![fallback; rows.len()];
     let mut b = vec![0u8];
     let mut indices = Vec::new();
-    let flush = |b: &[u8], indices: &[usize], result: &mut [bool]| -> io::Result<()> {
-        for (&idx, proof) in indices
-            .iter()
-            .zip(decode_full_block_proofs(&send(b)?, indices.len())?)
-        {
+    let flush = |b: &[u8], indices: &[usize], result: &mut [T]| -> io::Result<()> {
+        for (&idx, proof) in indices.iter().zip(decode(&send(b)?, indices.len())?) {
             result[idx] = proof;
         }
         Ok(())
@@ -770,7 +807,6 @@ fn full_block_proofs_with(
     }
     Ok(result)
 }
-
 #[cfg(test)]
 mod full_block_tests {
     use super::*;
@@ -812,6 +848,24 @@ mod full_block_tests {
             full_block_proofs_with(&vec![sample(); 9], |_| panic!("over limit must not send"))
                 .is_err()
         );
+    }
+    #[test]
+    fn tri_state_proofs_are_strict_and_invalid_is_indeterminate() {
+        use FullBlockProof::*;
+        assert_eq!(
+            decode_full_block_results(&[0, 1, 2], 3).unwrap(),
+            [NotFull, Proven, Indeterminate]
+        );
+        assert!(decode_full_block_results(&[3], 1).is_err());
+        assert!(decode_full_block_results(&[1], 2).is_err());
+        let mut bad = sample();
+        bad.id = "bad'".into();
+        let got = full_block_results_with(&[sample(), bad, sample()], |b| {
+            assert_eq!(b[0], 2);
+            Ok(vec![1, 0])
+        })
+        .unwrap();
+        assert_eq!(got, [Proven, Indeterminate, NotFull]);
     }
     #[test]
     fn decoding_is_positional_and_strict() {

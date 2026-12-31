@@ -2,6 +2,7 @@ use super::*;
 use std::collections::HashMap;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path};
+use std::sync::{Arc, Mutex};
 use windows_sys::Win32::{
     Graphics::Gdi::*,
     Storage::FileSystem::*,
@@ -223,7 +224,6 @@ struct Request {
     visible: Option<Vec<String>>,
     sort: AppSort,
     action: Option<(String, model::DirectionalOperation)>,
-    force_policy: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RecentActivity {
@@ -273,6 +273,8 @@ struct DirectionRules {
     owned_candidate: bool,
     owned: bool,
     external_full: bool,
+    loading: bool,
+    indeterminate: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DirectionLabel {
@@ -280,11 +282,14 @@ enum DirectionLabel {
     Blocked,
     Custom,
     WindowsDefault,
+    Loading,
     Unknown,
 }
 impl DirectionRules {
     fn label(self, valid: bool, policy: Option<ProfilePolicy>, index: usize) -> DirectionLabel {
-        if !valid {
+        if self.loading {
+            DirectionLabel::Loading
+        } else if !valid || self.indeterminate {
             DirectionLabel::Unknown
         } else if (self.external_full || self.owned && self.owned_candidate)
             && policy.is_some_and(|p| p.all_enabled)
@@ -317,6 +322,7 @@ impl DirectionLabel {
             Self::Blocked => "Blocked",
             Self::Custom => "Custom",
             Self::WindowsDefault => "Windows default",
+            Self::Loading => "Loading",
             Self::Unknown => "Unknown",
         }
     }
@@ -342,7 +348,8 @@ impl DirectionLabel {
             Self::WindowsDefault => {
                 "No enabled exact-app rules in this direction. Windows default and general rules apply."
             }
-            Self::Unknown => "Windows rule inventory is unavailable.",
+            Self::Loading => "Checking current Windows rules.",
+            Self::Unknown => "Windows rule scope could not be verified.",
         }
     }
 }
@@ -375,62 +382,6 @@ fn summary_rules(rules: &[model::RuleRow]) -> HashMap<String, [DirectionRules; 2
         }
     }
     summary
-}
-// The compact effective inventory alone cannot say whether a deny covers
-// every port/address/profile. Only a positive read-only broker proof permits
-// the red Blocked label for someone else's rule. Ownership remains separate.
-const BLOCK_PROOF_BATCH: usize = 4;
-#[derive(Default)]
-struct ExternalBlockProofs {
-    pending: Vec<model::RuleRow>,
-}
-impl ExternalBlockProofs {
-    fn reset(&mut self, rules: &[model::RuleRow]) {
-        let paths = exact_rule_paths(rules);
-        self.pending = rules
-            .iter()
-            .filter(|r| {
-                r.enabled == 1
-                    && r.action == 4
-                    && matches!(r.direction, 1 | 2)
-                    && matches!(r.profiles, 0 | 7 | 2147483647)
-                    && r.package.is_empty()
-                    && paths.contains_key(&r.app.to_ascii_lowercase())
-            })
-            .cloned()
-            .collect();
-        self.pending.sort_unstable_by(|a, b| a.id.cmp(&b.id));
-    }
-    fn qualify(
-        &mut self,
-        visible: &[String],
-        summary: &mut HashMap<String, [DirectionRules; 2]>,
-        verify: impl FnOnce(&[model::RuleRow]) -> Option<Vec<bool>>,
-    ) {
-        self.pending.retain(|r| {
-            !summary
-                .get(&r.app.to_ascii_lowercase())
-                .is_some_and(|s| s[(r.direction - 1) as usize].external_full)
-        });
-        if self.pending.is_empty() {
-            return;
-        }
-        // Search/visible apps take priority. At most four native scope proofs
-        // per foreground refresh; never retry an uncertain result in a tight loop.
-        self.pending
-            .sort_by_key(|r| !visible.iter().any(|p| p.eq_ignore_ascii_case(&r.app)));
-        let batch = self
-            .pending
-            .drain(..self.pending.len().min(BLOCK_PROOF_BATCH))
-            .collect::<Vec<_>>();
-        if let Some(proofs) = verify(&batch).filter(|p| p.len() == batch.len()) {
-            for (r, verified) in batch.iter().zip(proofs) {
-                if verified && let Some(e) = summary.get_mut(&r.app.to_ascii_lowercase()) {
-                    e[(r.direction - 1) as usize].external_full = true;
-                }
-            }
-        }
-    }
 }
 #[derive(Clone, Copy, Debug)]
 struct ProfilePolicy {
@@ -504,13 +455,8 @@ struct App {
 }
 struct Response {
     apps: Vec<App>,
-    unlisted: [u64; 3],
-    unknown: [u64; 3],
-    observed: u64,
-    complete: u64,
     policy_ok: bool,
     profile: Option<ProfilePolicy>,
-    end: i64,
 }
 struct QuickResponse {
     // Exact requested paths, not just apps with recent traffic or rules.
@@ -719,58 +665,311 @@ fn quick_rules(
         })
         .collect()
 }
-fn worker(ctx: egui::Context) -> (SyncSender<Request>, Receiver<WorkerReply>) {
+// Native policy can take several seconds per selector. Never put this work on
+// the traffic/history lane. The latest demand wins, and the worker publishes
+// every individual result. It is idle when no policy UI is listening.
+const INVENTORY_FRESH: Duration = Duration::from_secs(15);
+const PROOF_FRESH: Duration = Duration::from_secs(45);
+const RETRY_PROOF: Duration = Duration::from_secs(8);
+#[derive(Clone)]
+struct PolicySnapshot {
+    summary: HashMap<String, [DirectionRules; 2]>,
+    paths: HashMap<String, String>,
+    profile: Option<ProfilePolicy>,
+    fetched: Instant,
+    ok: bool,
+}
+#[derive(Default)]
+struct PolicySlot {
+    wanted: Vec<String>,
+    touched: Option<Instant>,
+    revision: u64,
+    blocked: bool,
+    snapshot: Option<Arc<PolicySnapshot>>,
+}
+type SharedPolicy = Arc<Mutex<PolicySlot>>;
+#[derive(Clone, Copy)]
+struct TimedProof<T> {
+    value: T,
+    at: Instant,
+}
+fn proof_candidate(r: &model::RuleRow) -> bool {
+    r.enabled == 1
+        && r.action == 4
+        && matches!(r.direction, 1 | 2)
+        && matches!(r.profiles, 0 | 7 | 2147483647)
+        && r.package.is_empty()
+        && !quick_paths(std::slice::from_ref(&r.app)).is_empty()
+}
+fn rule_key(r: &model::RuleRow) -> String {
+    format!("{r:?}")
+}
+fn retain_current_proofs(
+    rows: &[model::RuleRow],
+    proofs: &mut HashMap<String, TimedProof<model::FullBlockProof>>,
+) {
+    let keys: std::collections::HashSet<_> = rows.iter().map(rule_key).collect();
+    proofs.retain(|k, _| keys.contains(k));
+}
+fn visible_priority<'a>(
+    rows: &'a [model::RuleRow],
+    wanted: &[String],
+    proofs: &HashMap<String, TimedProof<model::FullBlockProof>>,
+) -> Vec<&'a model::RuleRow> {
+    let mut visible: Vec<_> = rows
+        .iter()
+        .filter(|r| proof_candidate(r) && wanted.iter().any(|p| p.eq_ignore_ascii_case(&r.app)))
+        .collect();
+    visible.sort_by_key(|r| proofs.get(&rule_key(r)).map(|p| p.at));
+    visible
+}
+fn proof_state<T: Copy>(proof: Option<&TimedProof<T>>) -> Option<T> {
+    proof
+        .filter(|p| p.at.elapsed() < PROOF_FRESH)
+        .map(|p| p.value)
+}
+fn policy_summary(
+    rows: &[model::RuleRow],
+    proofs: &HashMap<String, TimedProof<model::FullBlockProof>>,
+    owners: &HashMap<String, TimedProof<Option<model::DirectionalBlock>>>,
+) -> HashMap<String, [DirectionRules; 2]> {
+    use model::FullBlockProof::*;
+    let mut summary = summary_rules(rows);
+    for row in rows.iter().filter(|r| proof_candidate(r)) {
+        let Some(entry) = summary.get_mut(&row.app.to_ascii_lowercase()) else {
+            continue;
+        };
+        let d = &mut entry[(row.direction - 1) as usize];
+        match proof_state(proofs.get(&rule_key(row))) {
+            Some(Proven) => d.external_full = true,
+            Some(NotFull) => {}
+            Some(Indeterminate) => d.indeterminate = true,
+            None => d.loading = true,
+        }
+    }
+    for (path, pair) in &mut summary {
+        for (i, d) in pair.iter_mut().enumerate() {
+            if d.owned_candidate {
+                match proof_state(owners.get(path)) {
+                    Some(Some(owner)) => {
+                        d.owned = if i == 0 {
+                            owner.inbound
+                        } else {
+                            owner.outbound
+                        }
+                    }
+                    Some(None) => d.indeterminate = true,
+                    None => d.loading = true,
+                }
+            }
+            // A verified full deny settles the scope question, but never
+            // assume ownership; require a separate owner proof for markers.
+            if d.owned || d.external_full && !d.owned_candidate {
+                d.loading = false;
+                d.indeterminate = false;
+            }
+        }
+    }
+    summary
+}
+fn policy_worker(ctx: egui::Context, shared: &SharedPolicy) {
+    let weak = Arc::downgrade(shared);
+    std::thread::spawn(move || {
+        let mut revision = None;
+        let mut rows = Vec::new();
+        let mut profile = None;
+        let mut inventory_at: Option<Instant> = None;
+        let mut inventory_ok = false;
+        let mut proofs: HashMap<String, TimedProof<model::FullBlockProof>> = HashMap::new();
+        let mut owners = HashMap::new();
+        while let Some(shared) = weak.upgrade() {
+            let (wanted, active, epoch) = {
+                let slot = shared.lock().unwrap();
+                (
+                    slot.wanted.clone(),
+                    !slot.blocked
+                        && slot
+                            .touched
+                            .is_some_and(|t| t.elapsed() < Duration::from_secs(8)),
+                    slot.revision,
+                )
+            };
+            if !active {
+                drop(shared);
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            if revision != Some(epoch) {
+                revision = Some(epoch);
+                inventory_at = None;
+                proofs.clear();
+                owners.clear();
+            }
+            let refreshed = inventory_at.is_none_or(|at| at.elapsed() >= INVENTORY_FRESH);
+            if refreshed {
+                let result = model::firewall_rules(model::PolicyStore::Effective);
+                profile = profile_policy();
+                inventory_at = Some(Instant::now());
+                inventory_ok = result.is_ok() && profile.is_some();
+                if let Ok(new_rows) = result {
+                    let keys: std::collections::HashSet<_> =
+                        new_rows.iter().map(rule_key).collect();
+                    // Keep the per-rule progress when compact inventory is
+                    // unchanged, but expire/reprove each individual scope.
+                    // A compact rule is not a scope fingerprint.
+                    if rows
+                        .iter()
+                        .map(rule_key)
+                        .collect::<std::collections::HashSet<_>>()
+                        != keys
+                    {
+                        owners.clear();
+                    }
+                    retain_current_proofs(&new_rows, &mut proofs);
+                    rows = new_rows;
+                } else {
+                    rows.clear();
+                    proofs.clear();
+                    owners.clear();
+                }
+            }
+            if inventory_ok {
+                let visible =
+                    |r: &model::RuleRow| wanted.iter().any(|p| p.eq_ignore_ascii_case(&r.app));
+                // First-time proofs outrank retries within the current viewport.
+                let next_rules = visible_priority(&rows, &wanted, &proofs);
+                // Verify ownership before exposing an operation on a marker.
+                let compact = summary_rules(&rows);
+                let owners_due = wanted.iter().find(|p| {
+                    compact
+                        .get(&p.to_ascii_lowercase())
+                        .is_some_and(|d| d.iter().any(|x| x.owned_candidate))
+                        && owners.get(&p.to_ascii_lowercase()).is_none_or(
+                            |v: &TimedProof<Option<model::DirectionalBlock>>| {
+                                v.at.elapsed()
+                                    >= if v.value.is_some() {
+                                        PROOF_FRESH
+                                    } else {
+                                        RETRY_PROOF
+                                    }
+                            },
+                        )
+                });
+                let mut due = next_rules.into_iter().filter(|r| {
+                    proofs
+                        .get(&rule_key(r))
+                        .is_none_or(|v: &TimedProof<model::FullBlockProof>| {
+                            v.at.elapsed()
+                                >= if v.value == model::FullBlockProof::Indeterminate {
+                                    RETRY_PROOF
+                                } else {
+                                    PROOF_FRESH
+                                }
+                        })
+                });
+                let mut due_rows = due.next().into_iter().cloned().collect::<Vec<_>>();
+                if let Some(first) = due_rows.first() {
+                    // No more than two scoped native lookups per request;
+                    // don't fill the second slot with background work when a
+                    // visible app is the priority.
+                    if let Some(second) = due.next().filter(|r| visible(r) == visible(first)) {
+                        due_rows.push(second.clone());
+                    }
+                }
+                // Publish the new inventory (with Loading placeholders) before
+                // waiting for the potentially slow native scope request.
+                let publish = |proofs: &HashMap<_, _>, owners: &HashMap<_, _>| {
+                    let snapshot = Arc::new(PolicySnapshot {
+                        summary: policy_summary(&rows, proofs, owners),
+                        paths: exact_rule_paths(&rows),
+                        profile,
+                        fetched: inventory_at.unwrap(),
+                        ok: inventory_ok,
+                    });
+                    let mut slot = shared.lock().unwrap();
+                    if slot.revision == epoch && !slot.blocked {
+                        slot.snapshot = Some(snapshot);
+                        ctx.request_repaint();
+                    }
+                };
+                if refreshed || owners_due.is_some() || !due_rows.is_empty() {
+                    publish(&proofs, &owners);
+                }
+                if let Some(path) = owners_due {
+                    let value =
+                        model::directional_block(path, model::DirectionalOperation::Status).ok();
+                    owners.insert(
+                        path.to_ascii_lowercase(),
+                        TimedProof {
+                            value,
+                            at: Instant::now(),
+                        },
+                    );
+                } else if !due_rows.is_empty() {
+                    let results = model::full_block_results(&due_rows)
+                        .ok()
+                        .filter(|values| values.len() == due_rows.len())
+                        .unwrap_or_else(|| {
+                            vec![model::FullBlockProof::Indeterminate; due_rows.len()]
+                        });
+                    for (rule, value) in due_rows.iter().zip(results) {
+                        proofs.insert(
+                            rule_key(rule),
+                            TimedProof {
+                                value,
+                                at: Instant::now(),
+                            },
+                        );
+                    }
+                } else {
+                    drop(shared);
+                    std::thread::sleep(Duration::from_millis(300));
+                    continue;
+                }
+                publish(&proofs, &owners);
+            } else {
+                let mut slot = shared.lock().unwrap();
+                if refreshed && slot.revision == epoch && !slot.blocked {
+                    slot.snapshot = Some(Arc::new(PolicySnapshot {
+                        summary: HashMap::new(),
+                        paths: HashMap::new(),
+                        profile: None,
+                        fetched: inventory_at.unwrap(),
+                        ok: false,
+                    }));
+                    ctx.request_repaint();
+                }
+                drop(slot);
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+    });
+}
+fn worker(
+    ctx: egui::Context,
+    shared: SharedPolicy,
+) -> (SyncSender<Request>, Receiver<WorkerReply>) {
     let (tx, rx) = mpsc::sync_channel::<Request>(1);
     let (out, results) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut cache: HashMap<String, Meta> = HashMap::new();
-        let mut policy: Option<HashMap<String, [DirectionRules; 2]>> = None;
-        let mut policy_at: Option<Instant> = None;
-        let mut rule_paths = HashMap::new();
-        let mut external_proofs = ExternalBlockProofs::default();
-        let mut profile = None;
         while let Ok(req) = rx.recv() {
             let action_error = req.action.as_ref().and_then(|(path, op)| {
                 model::directional_block(path, *op)
                     .err()
                     .map(|e| e.to_string())
             });
-            if req.force_policy || req.action.is_some() {
-                policy_at = None;
-            }
-            // Share the existing policy cache across modes. Quick status is
-            // independent of traffic and performs no history/graph queries.
-            if policy_at.is_none_or(|t| t.elapsed() > Duration::from_secs(15)) {
-                policy_at = Some(Instant::now());
-                policy = model::firewall_rules(model::PolicyStore::Effective)
-                    .ok()
-                    .map(|rules| {
-                        rule_paths = exact_rule_paths(&rules);
-                        external_proofs.reset(&rules);
-                        summary_rules(&rules)
-                    });
-                if policy.is_none() {
-                    rule_paths.clear();
-                    external_proofs.pending.clear();
-                }
-                profile = profile_policy();
-            }
-            if let Some(summary) = &mut policy {
-                external_proofs.qualify(
-                    req.visible.as_deref().unwrap_or_default(),
-                    summary,
-                    |batch| model::full_block_proofs(batch).ok(),
-                );
-            }
+            let snapshot = shared.lock().unwrap().snapshot.clone();
+            let policy = snapshot
+                .as_ref()
+                .filter(|s| s.ok && s.fetched.elapsed() < INVENTORY_FRESH + Duration::from_secs(8))
+                .map(|s| &s.summary);
+            let profile = snapshot.as_ref().and_then(|s| s.profile);
+            let rule_paths = snapshot.as_ref().map(|s| &s.paths);
             let mut fetch = || -> Result<ReplyData, String> {
                 if req.mode == RequestMode::Quick {
-                    let rules = quick_rules(
-                        req.visible.as_deref().unwrap_or_default(),
-                        policy.as_ref(),
-                        |path| {
-                            model::directional_block(path, model::DirectionalOperation::Status).ok()
-                        },
-                    );
+                    let rules =
+                        quick_rules(req.visible.as_deref().unwrap_or_default(), policy, |_| None);
                     return Ok(ReplyData::Quick(QuickResponse {
                         rules,
                         policy_ok: policy.is_some(),
@@ -786,11 +985,6 @@ fn worker(ctx: egui::Context) -> (SyncSender<Request>, Receiver<WorkerReply>) {
                 let list =
                     model::apps(end.saturating_sub(300), end, 1).map_err(|e| e.to_string())?;
                 let recent = model::apps(end.saturating_sub(40), end, 1).ok();
-                let unknown = list
-                    .rows
-                    .iter()
-                    .find(|row| row.selector() == AppSelector::Unknown)
-                    .map_or([0; 3], |r| r.traffic);
                 let mut apps: Vec<_> = list
                     .rows
                     .into_iter()
@@ -818,8 +1012,8 @@ fn worker(ctx: egui::Context) -> (SyncSender<Request>, Receiver<WorkerReply>) {
                         })
                     })
                     .collect();
-                if let Some(rules) = &policy {
-                    add_rule_only_apps(&mut apps, &rule_paths, rules, recent.as_ref());
+                if let (Some(rules), Some(paths)) = (policy, rule_paths) {
+                    add_rule_only_apps(&mut apps, paths, rules, recent.as_ref());
                 }
                 for app in &mut apps {
                     if let Some(meta) = cache.get(&app.row.key) {
@@ -856,13 +1050,6 @@ fn worker(ctx: egui::Context) -> (SyncSender<Request>, Receiver<WorkerReply>) {
                         cache.insert(a.row.key.clone(), metadata(&a.path));
                     }
                     a.meta = cache[&a.row.key].clone();
-                    if a.rules.iter().any(|r| r.owned_candidate)
-                        && let Ok(owned) =
-                            model::directional_block(&a.path, model::DirectionalOperation::Status)
-                    {
-                        a.rules[0].owned = owned.inbound;
-                        a.rules[1].owned = owned.outbound;
-                    }
                     if graph_ok {
                         match model::graph(end.saturating_sub(40), end, 1, &a.row.selector()) {
                             Ok(graph) => a.graph = Some(graph),
@@ -872,13 +1059,8 @@ fn worker(ctx: egui::Context) -> (SyncSender<Request>, Receiver<WorkerReply>) {
                 }
                 Ok(ReplyData::Catalog(Response {
                     apps,
-                    unlisted: list.other,
-                    unknown,
-                    observed: list.observed,
-                    complete: list.complete,
                     policy_ok: policy.is_some(),
                     profile,
-                    end,
                 }))
             };
             if out
@@ -942,6 +1124,8 @@ pub enum Navigation {
     Details(String, String),
 }
 pub struct ProtectView {
+    policy: Option<SharedPolicy>,
+    policy_catalog_at: Option<Instant>,
     tx: Option<SyncSender<Request>>,
     rx: Option<Receiver<WorkerReply>>,
     waiting: bool,
@@ -964,11 +1148,13 @@ pub struct ProtectView {
 }
 impl ProtectView {
     pub fn new(ctx: egui::Context, demo: bool) -> Self {
-        let (tx, rx) = if demo {
-            (None, None)
+        let (tx, rx, policy) = if demo {
+            (None, None, None)
         } else {
-            let (t, r) = worker(ctx);
-            (Some(t), Some(r))
+            let shared = Arc::new(Mutex::new(PolicySlot::default()));
+            policy_worker(ctx.clone(), &shared);
+            let (t, r) = worker(ctx, shared.clone());
+            (Some(t), Some(r), Some(shared))
         };
         let data = demo.then(|| {
             let s = demo_snapshot(Range::Live, &AppSelector::All);
@@ -997,10 +1183,6 @@ impl ProtectView {
                 })
                 .collect::<Vec<_>>();
             Response {
-                unlisted: [0; 3],
-                unknown: [0; 3],
-                observed: 300,
-                complete: 300,
                 apps,
                 policy_ok: true,
                 profile: Some(ProfilePolicy {
@@ -1009,10 +1191,11 @@ impl ProtectView {
                     block_all_inbound: false,
                     default_allow: [0, 2],
                 }),
-                end: s.end,
             }
         });
         Self {
+            policy,
+            policy_catalog_at: None,
             tx,
             rx,
             waiting: false,
@@ -1042,6 +1225,12 @@ impl ProtectView {
     }
 
     fn invalidate_policy(&mut self) {
+        if let Some(shared) = &self.policy {
+            let mut slot = shared.lock().unwrap();
+            slot.revision = slot.revision.wrapping_add(1);
+            slot.snapshot = None;
+            slot.blocked = self.action_waiting;
+        }
         if let Some(d) = &mut self.data {
             d.policy_ok = false;
         }
@@ -1055,6 +1244,12 @@ impl ProtectView {
             if v.action_completed {
                 self.action_waiting = false;
                 self.action_error = v.action_error;
+                if let Some(shared) = &self.policy {
+                    let mut slot = shared.lock().unwrap();
+                    slot.blocked = false;
+                    slot.snapshot = None;
+                    slot.revision = slot.revision.wrapping_add(1);
+                }
             } else {
                 self.waiting = false;
             }
@@ -1091,8 +1286,68 @@ impl ProtectView {
         }
     }
 
+    fn update_policy(&mut self, mode: RequestMode) {
+        let Some(shared) = &self.policy else { return };
+        let (snapshot, pending) = {
+            let mut slot = shared.lock().unwrap();
+            slot.wanted = match mode {
+                RequestMode::Catalog => self.visible.clone(),
+                RequestMode::Quick => self.quick_visible.clone(),
+            };
+            slot.touched = Some(Instant::now());
+            let snapshot = slot
+                .snapshot
+                .clone()
+                .filter(|s| s.fetched.elapsed() < INVENTORY_FRESH + Duration::from_secs(8));
+            let pending = snapshot.is_none() || slot.blocked;
+            (snapshot, pending)
+        };
+        let current = snapshot.as_ref().filter(|s| s.ok && !self.action_waiting);
+        let rules_for = |path: &str| {
+            if let Some(s) = current {
+                s.summary
+                    .get(&path.to_ascii_lowercase())
+                    .copied()
+                    .unwrap_or_default()
+            } else {
+                [DirectionRules {
+                    loading: pending,
+                    indeterminate: !pending,
+                    ..Default::default()
+                }; 2]
+            }
+        };
+        if mode == RequestMode::Catalog && current.map(|s| s.fetched) != self.policy_catalog_at {
+            self.policy_catalog_at = current.map(|s| s.fetched);
+            self.next = Instant::now();
+        }
+        if let Some(d) = &mut self.data {
+            d.policy_ok = current.is_some();
+            d.profile = current.and_then(|s| s.profile);
+            for app in &mut d.apps {
+                app.rules = rules_for(&app.path);
+            }
+        }
+        if mode == RequestMode::Quick {
+            self.quick = Some(QuickResponse {
+                rules: self
+                    .quick_visible
+                    .iter()
+                    .map(|p| (p.clone(), rules_for(p)))
+                    .collect(),
+                policy_ok: current.is_some(),
+                profile: current.and_then(|s| s.profile),
+                fetched: Instant::now(),
+            });
+        }
+        self.force_policy = false;
+    }
     fn poll_mode(&mut self, mode: RequestMode) {
         self.poll_replies();
+        self.update_policy(mode);
+        if self.policy.is_some() && mode == RequestMode::Quick {
+            return;
+        }
         let next = match mode {
             RequestMode::Catalog => self.next,
             RequestMode::Quick => self.quick_next,
@@ -1113,7 +1368,6 @@ impl ProtectView {
                     visible,
                     sort: self.sort,
                     action: None,
-                    force_policy: self.force_policy,
                 })
                 .is_ok();
             if self.waiting {
@@ -1164,7 +1418,6 @@ impl ProtectView {
                 visible: Some(visible),
                 sort: self.sort,
                 action: Some(action),
-                force_policy: true,
             })
             .is_ok()
         }) {
@@ -1221,7 +1474,14 @@ impl ProtectView {
                 d.policy_ok && (self.demo || d.fetched.elapsed() < Duration::from_secs(8));
             return (*rules, available, d.profile);
         }
-        ([DirectionRules::default(); 2], false, None)
+        (
+            [DirectionRules {
+                loading: self.policy.is_some(),
+                ..Default::default()
+            }; 2],
+            false,
+            None,
+        )
     }
 
     fn render_direction_controls(
@@ -1238,8 +1498,13 @@ impl ProtectView {
             let mut row = |ui: &mut egui::Ui, index: usize| {
                 ui.label(muted(if index == 0 { "Inbound" } else { "Outbound" }).size(12.0));
                 let label = rules[index].label(valid, profile, index);
-                if let Some(choice) = direction_menu(ui, index, label, rules[index].owned, enabled)
-                {
+                if let Some(choice) = direction_menu(
+                    ui,
+                    index,
+                    label,
+                    rules[index].owned,
+                    enabled && !matches!(label, DirectionLabel::Loading | DirectionLabel::Unknown),
+                ) {
                     match choice {
                         DirectionChoice::Operation(op) => requested = Some((path.to_owned(), op)),
                         DirectionChoice::Advanced => advanced = true,
@@ -1334,7 +1599,7 @@ impl ProtectView {
                              if i == 0 {Op::BlockInbound} else {Op::BlockOutbound},
                              "Block this application's selected direction on all profiles.")
                         };
-                        if ui.add_enabled(enabled, egui::Button::new(action)).on_hover_text(help).clicked() {
+                        if ui.add_enabled(enabled && !matches!(label, DirectionLabel::Loading | DirectionLabel::Unknown), egui::Button::new(action)).on_hover_text(help).clicked() {
                             requested = Some(op);
                             ui.close();
                         }
@@ -1389,7 +1654,8 @@ impl ProtectView {
         panel().show(ui,|ui|{
             ui.horizontal_wrapped(|ui|{
                 ui.label(text("Applications").size(19.0).strong());
-                ui.label(muted("Traffic in last 5 minutes").size(12.0));
+                let failed=self.data.as_ref().is_some_and(|d|!d.policy_ok && d.apps.iter().any(|a|a.rules.iter().any(|r|r.indeterminate)));
+                ui.label(if failed {RichText::new("Rules unavailable").color(AMBER).size(12.0)} else {muted("Traffic in last 5 minutes").size(12.0)});
                 let before = self.sort;
                 egui::ComboBox::from_id_salt("firewall-sort")
                     .selected_text(format!("Sort: {}", self.sort.label()))
@@ -1411,7 +1677,7 @@ impl ProtectView {
             });
             ui.add_space(8.0);
             if let Some(d)=&self.data{
-                if !d.policy_ok{ui.label(RichText::new("Effective rules unavailable").color(AMBER));}
+
                 if self.textures.len()>META_LIMIT{self.textures.clear();}
                 let needle = self.search.trim().to_lowercase();
                 let mut rows: Vec<_> = d.apps.iter().filter(|a| matches_search(a,&needle) && self.activity_filter.is_none_or(|state| a.activity==state)).collect();
@@ -1431,10 +1697,7 @@ impl ProtectView {
                 if rows.is_empty() {
                     ui.label(muted(if d.apps.is_empty() {"No known applications."} else {"No retained applications match this search."}));
                 } else {
-                    let footer = 14.0
-                        + if d.observed < 300 || d.complete < d.observed { 23.0 } else { 0.0 }
-                        + if d.unlisted != [0;3] || d.unknown != [0;3] { 23.0 } else { 0.0 }
-                        + if !self.demo && std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs().saturating_sub(d.end as u64) > 10 { 23.0 } else { 0.0 };
+                    let footer = 14.0;
                     let available = (ui.clip_rect().bottom() - ui.cursor().top() - footer).max(1.0);
                     egui::ScrollArea::vertical().id_salt("protect-scroll").auto_shrink([false,true]).max_height(available).min_scrolled_height(0.0)
                     .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
@@ -1465,7 +1728,7 @@ impl ProtectView {
                                 for (i,rect) in rects[2..4].iter().enumerate() {
                                     let mut cell=cell_ui(ui,i+2,*rect);
                                     let label=a.rules[i].label(d.policy_ok,d.profile,i);
-                                    if let Some(choice)=direction_menu(&mut cell,i,label,a.rules[i].owned,!busy&&d.policy_ok&&!self.demo){
+                                    if let Some(choice)=direction_menu(&mut cell,i,label,a.rules[i].owned,!busy&&d.policy_ok&&!self.demo&&!matches!(label,DirectionLabel::Loading|DirectionLabel::Unknown)){
                                         match choice {
                                             DirectionChoice::Operation(op)=>requested=Some((a.path.clone(),op)),
                                             DirectionChoice::Advanced=>advanced=Some(a.path.clone()),
@@ -1486,13 +1749,9 @@ impl ProtectView {
                 }
                 if visible != self.visible {
                     self.visible = visible;
+                    if let Some(shared)=&self.policy {shared.lock().unwrap().wanted=self.visible.clone();}
                     self.next = Instant::now();
                 }
-                if d.observed < 300 || d.complete < d.observed { ui.label(RichText::new("Partial traffic history").color(AMBER).size(11.0)); }
-                if d.unlisted != [0;3] || d.unknown != [0;3] {
-                    ui.label(RichText::new(format!("Other unlisted: {} · Unknown attribution: {}", connections::total_size(d.unlisted), connections::total_size(d.unknown))).color(AMBER).size(11.0));
-                }
-                if !self.demo && std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs().saturating_sub(d.end as u64) > 10 { ui.label(RichText::new("Traffic data may be stale").color(AMBER).size(11.0)); }
 
             }else{ui.spinner();ui.label(muted("Reading applications and effective policy…"));}
         });
@@ -1514,7 +1773,8 @@ fn aggregate_status(
 ) -> (&'static str, Color32, u8) {
     use DirectionLabel::*;
     match (inward, outward) {
-        (Unknown, _) | (_, Unknown) => ("Unknown", MUTED, 5),
+        (Loading, _) | (_, Loading) => ("Loading", MUTED, 5),
+        (Unknown, _) | (_, Unknown) => ("Unknown", MUTED, 6),
         (Blocked, Blocked) => ("Blocked", Blocked.color(), 0),
         (Blocked, _) | (_, Blocked) => ("Restricted", Blocked.color(), 1),
         (Custom, _) | (_, Custom) => ("Custom", AMBER, 2),
@@ -1959,6 +2219,75 @@ mod direction_tests {
     }
 
     #[test]
+    fn pending_and_indeterminate_proofs_never_become_custom() {
+        let path = r"C:\Example\candidate.exe";
+        let mut row = rule(path, 1, 4, 0);
+        row.id = "candidate".into();
+        let owners = HashMap::new();
+        let mut proofs: HashMap<String, TimedProof<model::FullBlockProof>> = HashMap::new();
+        let label =
+            |proofs: &HashMap<_, _>| {
+                policy_summary(&[row.clone()], proofs, &owners)[&path.to_ascii_lowercase()][0]
+                    .label(true, private(), 0)
+            };
+        assert_eq!(label(&proofs), DirectionLabel::Loading);
+        for (value, expected) in [
+            (
+                model::FullBlockProof::Indeterminate,
+                DirectionLabel::Unknown,
+            ),
+            (model::FullBlockProof::NotFull, DirectionLabel::Custom),
+            (model::FullBlockProof::Proven, DirectionLabel::Blocked),
+        ] {
+            proofs.insert(
+                rule_key(&row),
+                TimedProof {
+                    value,
+                    at: Instant::now(),
+                },
+            );
+            assert_eq!(label(&proofs), expected);
+        }
+        proofs.get_mut(&rule_key(&row)).unwrap().at =
+            Instant::now() - PROOF_FRESH - Duration::from_secs(1);
+        assert_eq!(label(&proofs), DirectionLabel::Loading);
+    }
+
+    #[test]
+    fn policy_proofs_prioritize_unseen_then_oldest_visible_and_drop_changed_rules() {
+        let app = r"C:\Example\visible.exe";
+        let other = r"C:\Example\hidden.exe";
+        let mut rows = vec![rule(app, 1, 4, 0), rule(other, 1, 4, 0), rule(app, 2, 4, 0)];
+        for (i, row) in rows.iter_mut().enumerate() {
+            row.id = i.to_string();
+        }
+        let mut proofs = HashMap::new();
+        let wanted = vec![app.to_owned()];
+        assert!(visible_priority(&rows, &[], &proofs).is_empty());
+        assert_eq!(visible_priority(&rows, &wanted, &proofs).len(), 2);
+        proofs.insert(
+            rule_key(&rows[0]),
+            TimedProof {
+                value: model::FullBlockProof::Proven,
+                at: Instant::now() - Duration::from_secs(20),
+            },
+        );
+        assert_eq!(visible_priority(&rows, &wanted, &proofs)[0].id, "2");
+        proofs.insert(
+            rule_key(&rows[2]),
+            TimedProof {
+                value: model::FullBlockProof::Proven,
+                at: Instant::now(),
+            },
+        );
+        assert_eq!(visible_priority(&rows, &wanted, &proofs)[0].id, "0");
+        rows[0].enabled = 0;
+        retain_current_proofs(&rows, &mut proofs);
+        assert_eq!(proofs.len(), 1);
+        assert_eq!(visible_priority(&rows, &wanted, &proofs)[0].id, "2");
+    }
+
+    #[test]
     fn blocked_application_stays_listed_without_recent_traffic() {
         let path = r"C:\Example\app.exe";
         let rules = vec![
@@ -2110,20 +2439,30 @@ mod direction_tests {
         for (i, r) in rows.iter_mut().enumerate() {
             r.id = format!("rule{i}");
         }
-        let mut summaries = summary_rules(&rows);
-        let mut cache = ExternalBlockProofs::default();
-        cache.reset(&rows);
-        assert_eq!(cache.pending.len(), 3, "partial profile is not a candidate");
+        let mut proofs: HashMap<String, TimedProof<model::FullBlockProof>> = HashMap::new();
+        let owners = HashMap::new();
+        let summaries = policy_summary(&rows, &proofs, &owners);
         assert_eq!(
             summaries[&p.to_ascii_lowercase()][0].label(true, private(), 0),
-            DirectionLabel::Custom
+            DirectionLabel::Loading
         );
-        cache.qualify(&[p.to_owned()], &mut summaries, |batch| {
-            assert_eq!(batch[0].app, p);
-            assert_eq!(batch[1].app, p);
-            assert!(batch.len() <= BLOCK_PROOF_BATCH);
-            Some(batch.iter().map(|r| r.app == p).collect())
-        });
+        for row in &rows[..2] {
+            proofs.insert(
+                rule_key(row),
+                TimedProof {
+                    value: model::FullBlockProof::Proven,
+                    at: Instant::now(),
+                },
+            );
+        }
+        proofs.insert(
+            rule_key(&rows[2]),
+            TimedProof {
+                value: model::FullBlockProof::Indeterminate,
+                at: Instant::now(),
+            },
+        );
+        let summaries = policy_summary(&rows, &proofs, &owners);
         let d = summaries[&p.to_ascii_lowercase()];
         assert_eq!(d[0].label(true, private(), 0), DirectionLabel::Blocked);
         assert_eq!(d[1].label(true, private(), 1), DirectionLabel::Blocked);
@@ -2138,7 +2477,7 @@ mod direction_tests {
         );
         assert_eq!(
             summaries[&other.to_ascii_lowercase()][0].label(true, private(), 0),
-            DirectionLabel::Custom
+            DirectionLabel::Unknown
         );
         assert_eq!(
             d[0].label(
@@ -2367,4 +2706,68 @@ fn overview_quick_popup_submits_exact_direction() {
         }
         assert!(rx.try_recv().is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn firewall_catalog_renders_while_native_inventory_is_stalled() {
+    fn has(shape: &egui::Shape, value: &str) -> bool {
+        match shape {
+            egui::Shape::Text(t) => t.galley.text().contains(value),
+            egui::Shape::Vec(v) => v.iter().any(|s| has(s, value)),
+            _ => false,
+        }
+    }
+    let ctx = egui::Context::default();
+    let mut view = ProtectView::new(ctx.clone(), true);
+    let shared = Arc::new(Mutex::new(PolicySlot::default()));
+    view.policy = Some(shared.clone());
+    view.demo = false;
+    let app_name = view.data.as_ref().unwrap().apps[0].meta.title.clone();
+    // No OS worker or real IPC. Traffic result exists, policy lane has not answered.
+    let out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(1320., 900.),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            view.ui(ui);
+        },
+    );
+    assert!(out.shapes.iter().any(|s| has(&s.shape, &app_name)));
+    assert!(out.shapes.iter().any(|s| has(&s.shape, "Loading")));
+    assert!(!view.data.as_ref().unwrap().policy_ok);
+    assert!(!view.visible.is_empty());
+    let before = view.visible.clone();
+    out.drop_without_applying_deltas();
+    shared.lock().unwrap().snapshot = Some(Arc::new(PolicySnapshot {
+        summary: HashMap::new(),
+        paths: HashMap::new(),
+        fetched: Instant::now(),
+        ok: true,
+        profile: Some(ProfilePolicy {
+            active: 2,
+            all_enabled: true,
+            block_all_inbound: false,
+            default_allow: [2, 2],
+        }),
+    }));
+    let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        view.ui(ui);
+    });
+    assert!(out.shapes.iter().any(|s| has(&s.shape, "Allowed")));
+    assert!(view.data.as_ref().unwrap().policy_ok);
+    assert_eq!(
+        view.visible, before,
+        "policy loading must not change application viewport"
+    );
+    out.drop_without_applying_deltas();
+    view.refresh_policy();
+    assert!(
+        shared.lock().unwrap().snapshot.is_none(),
+        "explicit external edit/review refresh invalidates the previous proof snapshot"
+    );
 }
