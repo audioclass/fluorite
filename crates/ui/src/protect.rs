@@ -1516,6 +1516,10 @@ fn worker(
     let (out, results) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut cache: HashMap<String, Meta> = HashMap::new();
+        // Preserve catalog identities while the broker refreshes its policy.
+        // These are paths only, never cached permissions. A valid inventory
+        // replaces the membership, including intentionally deleted rules.
+        let mut known_rule_paths = HashMap::new();
         while let Ok(req) = rx.recv() {
             let action_error = req.action.as_ref().and_then(|(path, op)| {
                 execute_app_action(path, *op, model::directional_block, model::app_block)
@@ -1528,7 +1532,11 @@ fn worker(
                 .filter(|s| s.ok && Instant::now() < s.valid_until)
                 .map(|s| &s.summary);
             let profile = snapshot.as_ref().and_then(|s| s.profile);
-            let rule_paths = snapshot.as_ref().map(|s| &s.paths);
+            if policy.is_some()
+                && let Some(s) = &snapshot
+            {
+                known_rule_paths.clone_from(&s.paths);
+            }
             let mut fetch = || -> Result<ReplyData, String> {
                 if req.mode == RequestMode::Quick {
                     let rules =
@@ -1600,9 +1608,13 @@ fn worker(
                         Some(recent),
                     );
                 }
-                if let (Some(rules), Some(paths)) = (policy, rule_paths) {
-                    add_rule_only_apps(&mut apps, paths, rules, recent.as_ref());
-                }
+                let empty = HashMap::new();
+                add_rule_only_apps(
+                    &mut apps,
+                    &known_rule_paths,
+                    policy.unwrap_or(&empty),
+                    recent.as_ref(),
+                );
                 for app in &mut apps {
                     if let Some(meta) = cache.get(&app.row.key) {
                         app.meta = meta.clone();
@@ -1716,6 +1728,82 @@ pub enum Navigation {
         exact: Option<String>,
     },
 }
+#[derive(PartialEq)]
+struct ScrollQuery {
+    sort: AppSort,
+    activity: Option<RecentActivity>,
+    range: Range,
+    scope: TrafficScope,
+    search: String,
+}
+struct ScrollAnchor {
+    query: ScrollQuery,
+    membership: (usize, u64),
+    policy_ready: bool,
+    offset: f32,
+    nearby: Vec<String>,
+}
+fn membership_signature(rows: &[&App]) -> (usize, u64) {
+    use std::hash::{Hash, Hasher};
+    // Order independent: live traffic sorting alone should not reposition the
+    // viewport. Membership change (e.g. removed rule-only app) should.
+    let sig = rows.iter().fold(0u64, |acc, a| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        a.path.hash(&mut h);
+        acc.wrapping_add(h.finish())
+    });
+    (rows.len(), sig)
+}
+impl ScrollAnchor {
+    fn capture(
+        query: ScrollQuery,
+        membership: (usize, u64),
+        policy_ready: bool,
+        rows: &[&App],
+        offset: f32,
+        stride: f32,
+    ) -> Self {
+        let start = ((offset.max(0.) / stride).floor() as usize).min(rows.len().saturating_sub(1));
+        let nearby = rows
+            .iter()
+            .skip(start)
+            .take(12)
+            .map(|a| a.path.clone())
+            .collect();
+        Self {
+            query,
+            membership,
+            policy_ready,
+            offset,
+            nearby,
+        }
+    }
+    fn restore(
+        &self,
+        query: &ScrollQuery,
+        membership: (usize, u64),
+        policy_ready: bool,
+        rows: &[&App],
+        stride: f32,
+    ) -> Option<f32> {
+        if &self.query != query
+            || self.offset <= 0.
+            || (self.membership == membership && self.policy_ready == policy_ready)
+        {
+            return None;
+        }
+        // The previous top app is preferred; if deleted, anchor the following
+        // surviving app. If the whole neighborhood disappears, retain the
+        // previous numeric position, clamped by egui to the new content.
+        let index = self
+            .nearby
+            .iter()
+            .find_map(|path| rows.iter().position(|a| &a.path == path));
+        Some(index.map_or(self.offset, |i| {
+            i as f32 * stride + self.offset.rem_euclid(stride)
+        }))
+    }
+}
 pub struct ProtectView {
     policy: Option<SharedPolicy>,
     policy_catalog_at: Option<Instant>,
@@ -1736,6 +1824,7 @@ pub struct ProtectView {
     search: String,
     activity_filter: Option<RecentActivity>,
     visible: Vec<String>,
+    scroll_anchor: Option<ScrollAnchor>,
     action_waiting: bool,
     action_error: Option<String>,
     force_policy: bool,
@@ -1807,6 +1896,7 @@ impl ProtectView {
             search: String::new(),
             activity_filter: None,
             visible: Vec::new(),
+            scroll_anchor: None,
             action_waiting: false,
             action_error: None,
             force_policy: false,
@@ -2408,8 +2498,14 @@ impl ProtectView {
                 } else {
                     let footer = 14.0;
                     let available = (ui.clip_rect().bottom() - ui.cursor().top() - footer).max(1.0);
-                    egui::ScrollArea::vertical().id_salt("protect-scroll").auto_shrink([false,true]).max_height(available).min_scrolled_height(0.0)
-                    .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
+                    let stride=ROW_HEIGHT+ui.spacing().item_spacing.y;
+                    let query=ScrollQuery{sort:self.sort,activity:self.activity_filter,range:self.range,scope:self.scope,search:needle.clone()};
+                    let membership=membership_signature(&rows);
+                    let mut scroll=egui::ScrollArea::vertical().id_salt("protect-scroll").auto_shrink([false,true]).max_height(available).min_scrolled_height(0.0);
+                    if let Some(offset)=self.scroll_anchor.as_ref().and_then(|a|a.restore(&query,membership,d.policy_ok,&rows,stride)){
+                        scroll=scroll.vertical_scroll_offset(offset);
+                    }
+                    let output=scroll.show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
                         for i in range {
                             let a = rows[i];
                             if visible.len() < VISIBLE_LIMIT {visible.push(a.path.clone());}
@@ -2457,6 +2553,7 @@ impl ProtectView {
                             });
                         }
                     });
+                    self.scroll_anchor=Some(ScrollAnchor::capture(query,membership,d.policy_ok,&rows,output.state.clamped_offset().y,stride));
                 }
                 if visible != self.visible {
                     self.visible = visible;
@@ -4258,4 +4355,93 @@ fn firewall_spark_cache_only_includes_recent_activity_not_historical_totals() {
     let cache = view.sparks.as_ref().unwrap();
     assert!(!cache.contains(&keys[0]));
     assert!(cache.contains(&keys[1]));
+}
+
+#[cfg(test)]
+#[test]
+fn firewall_scroll_stays_anchored_when_rule_only_rows_disappear() {
+    let ctx = egui::Context::default();
+    let mut view = ProtectView::new(ctx.clone(), true);
+    view.data.as_mut().unwrap().apps = (0..120)
+        .map(|n| {
+            let path = format!(r"C:\Example\app{n:03}.exe");
+            App {
+                row: AppRow {
+                    key: format!("app:{path}"),
+                    traffic: [0; 3],
+                },
+                meta: Meta {
+                    title: format!("Application {n:03}"),
+                    ..Default::default()
+                },
+                path,
+                activity: RecentActivity::NoneAttributed,
+                rules: [DirectionRules::default(); 2],
+                traffic_listed: false,
+            }
+        })
+        .collect();
+    let frame = |view: &mut ProtectView, events| {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(850., 640.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                view.ui(ui);
+            },
+        )
+        .drop_without_applying_deltas();
+    };
+    frame(&mut view, vec![]);
+    for _ in 0..9 {
+        frame(
+            &mut view,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(400., 420.)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    delta: egui::vec2(0., -160.),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    frame(&mut view, vec![]);
+    let anchor = view.scroll_anchor.as_ref().unwrap();
+    assert!(anchor.offset > 200. && anchor.nearby.len() > 2);
+    let removed = anchor.nearby[0].clone();
+    let survivor = anchor.nearby[1].clone();
+    let removed_index = view
+        .data
+        .as_ref()
+        .unwrap()
+        .apps
+        .iter()
+        .position(|a| a.path == removed)
+        .unwrap();
+    // Delete the top row plus several rows preceding it, as happens when
+    // rule-only inventory is updated after a removal.
+    let apps = &mut view.data.as_mut().unwrap().apps;
+    apps.retain(|a| a.path != removed);
+    apps.drain(0..removed_index.min(8));
+    frame(&mut view, vec![]);
+    let next = view.scroll_anchor.as_ref().unwrap();
+    assert!(next.offset > 0.);
+    assert!(
+        view.visible.iter().take(4).any(|p| p == &survivor),
+        "expected near {survivor}, got {:?}",
+        view.visible
+    );
+    // Returning to a different search is intentional; it should not inherit
+    // the old scroll anchor.
+    view.search = "Application 119".into();
+    frame(&mut view, vec![]);
+    assert_eq!(view.visible, [r"C:\Example\app119.exe"]);
 }
