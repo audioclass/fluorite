@@ -1,5 +1,5 @@
-//! Bounded, foreground-only view of retained packet peers. No DNS or other
-//! network lookups; these are observed endpoint keys, not a socket inventory.
+//! Bounded, foreground-only view of retained packet peers. Offline country estimates;
+//! no DNS or network lookups. These are observed endpoint keys, not a socket inventory.
 use super::*;
 use fluorite_ipc::model::{PeerRow, Peers, Transport};
 
@@ -44,13 +44,45 @@ fn listed_protocols(peers: &Peers) -> [[u64; 3]; 2] {
     }
     stats
 }
-fn rank_rows(peers: &Peers, filter: &str, protocol: Option<Transport>, sort: Sort) -> Vec<usize> {
-    let filter = filter.trim().to_ascii_lowercase();
+/// Enrich once per received snapshot on its foreground worker, not every repaint.
+pub(super) fn locations_for(peers: &Peers) -> Vec<geo::Location> {
+    let mut cached = HashMap::<std::net::IpAddr, geo::Location>::new();
+    peers
+        .rows
+        .iter()
+        .map(|row| {
+            let ip = row.address.ip();
+            cached.entry(ip).or_insert_with(|| geo::lookup(ip)).clone()
+        })
+        .collect()
+}
+pub(super) fn location_cell(ui: &mut egui::Ui, location: Option<&geo::Location>) {
+    let label = location.map_or("Unknown", geo::Location::label);
+    let note = match location {
+        Some(geo::Location::Country { code, .. }) => format!(
+            "{code} • Estimated IP country; VPNs, CDNs and shared addresses can differ from the actual service location."
+        ),
+        Some(geo::Location::Local(_) | geo::Location::Reserved(_)) => {
+            "Local or special-purpose address, not a public country estimate.".into()
+        }
+        _ => "No reliable country estimate is available.".into(),
+    };
+    ui.add(egui::Label::new(text(label)).wrap_mode(egui::TextWrapMode::Truncate))
+        .on_hover_text(note);
+}
+fn rank_rows(
+    peers: &Peers,
+    locations: &[geo::Location],
+    filter: &str,
+    protocol: Option<Transport>,
+    sort: Sort,
+) -> Vec<usize> {
+    let filter = filter.trim().to_lowercase();
     let mut rows: Vec<_> = peers
         .rows
         .iter()
         .enumerate()
-        .filter(|(_, row)| {
+        .filter(|(i, row)| {
             protocol.is_none_or(|t| t == row.transport)
                 && (filter.is_empty()
                     || row
@@ -58,7 +90,11 @@ fn rank_rows(peers: &Peers, filter: &str, protocol: Option<Transport>, sort: Sor
                         .to_string()
                         .to_ascii_lowercase()
                         .contains(&filter)
-                    || row.transport.label().to_ascii_lowercase().contains(&filter))
+                    || row.transport.label().to_ascii_lowercase().contains(&filter)
+                    || locations.get(*i).is_some_and(|g| {
+                        g.label().to_lowercase().contains(&filter)
+                            || g.code().is_some_and(|c| c.to_ascii_lowercase() == filter)
+                    }))
         })
         .map(|(i, _)| i)
         .collect();
@@ -78,6 +114,7 @@ struct Request {
     scope: TrafficScope,
 }
 struct Snapshot {
+    locations: Vec<geo::Location>,
     peers: Peers,
     apps: Option<Apps>,
     time: Instant,
@@ -94,6 +131,7 @@ fn fetch(req: &Request) -> Result<Snapshot, String> {
         .ok()
         .filter(|a| a.observed == peers.observed && a.complete == peers.complete);
     Ok(Snapshot {
+        locations: locations_for(&peers),
         peers,
         apps,
         time: Instant::now(),
@@ -164,6 +202,10 @@ fn demo_snapshot(app: &AppSelector) -> Snapshot {
     });
     let end = unix_now();
     Snapshot {
+        locations: rows
+            .iter()
+            .map(|row| geo::lookup(row.address.ip()))
+            .collect(),
         peers: Peers {
             start: end - 274,
             end,
@@ -432,7 +474,7 @@ impl ConnectionsView {
                 ui.add_space(14.0);
                 let search = ui.add(
                     egui::TextEdit::singleline(&mut self.filter)
-                        .hint_text("Filter IP, port or protocol")
+                        .hint_text("Filter IP, port, country or protocol")
                         .desired_width(200.0),
                 );
                 self.dirty |= search.changed();
@@ -462,7 +504,8 @@ impl ConnectionsView {
                     });
             });
             if self.dirty {
-                self.indices = rank_rows(peers, &self.filter, self.protocol, self.sort);
+                self.indices =
+                    rank_rows(peers, &s.locations, &self.filter, self.protocol, self.sort);
                 self.dirty = false;
             }
             ui.label(
@@ -473,9 +516,10 @@ impl ConnectionsView {
                 ))
                 .size(11.0),
             );
-            ui.columns(6, |cols| {
+            ui.columns(7, |cols| {
                 for (col, label) in cols.iter_mut().zip([
                     "IP / PORT",
+                    "LOCATION",
                     "TRANSPORT",
                     "DOWNLOAD",
                     "UPLOAD",
@@ -504,8 +548,9 @@ impl ConnectionsView {
                     .max_height((ui.clip_rect().bottom() - ui.cursor().top() - 86.).max(60.))
                     .show_rows(ui, 24.0, self.indices.len(), |ui, range| {
                         for index in range {
-                            let r = &peers.rows[self.indices[index]];
-                            ui.columns(6, |cols| {
+                            let row_index = self.indices[index];
+                            let r = &peers.rows[row_index];
+                            ui.columns(7, |cols| {
                                 let address = r.address.to_string();
                                 cols[0]
                                     .add(
@@ -513,11 +558,12 @@ impl ConnectionsView {
                                             .wrap_mode(egui::TextWrapMode::Truncate),
                                     )
                                     .on_hover_text(&address);
-                                cols[1].label(muted(r.transport.label()));
-                                cols[2].label(RichText::new(size(r.traffic[1])).color(MINT));
-                                cols[3].label(RichText::new(size(r.traffic[0])).color(LILAC));
-                                cols[4].label(text(total_size(r.traffic)));
-                                cols[5].label(muted(r.traffic[2].to_string()));
+                                location_cell(&mut cols[1], s.locations.get(row_index));
+                                cols[2].label(muted(r.transport.label()));
+                                cols[3].label(RichText::new(size(r.traffic[1])).color(MINT));
+                                cols[4].label(RichText::new(size(r.traffic[0])).color(LILAC));
+                                cols[5].label(text(total_size(r.traffic)));
+                                cols[6].label(muted(r.traffic[2].to_string()));
                             });
                             ui.add_space(2.0);
                         }
@@ -525,13 +571,14 @@ impl ConnectionsView {
             }
             ui.separator();
             if peers.other != [0; 3] {
-                ui.columns(6, |cols| {
+                ui.columns(7, |cols| {
                     cols[0].label(RichText::new("Other / unlisted").color(AMBER).strong());
                     cols[1].label(muted("Unknown"));
-                    cols[2].label(text(size(peers.other[1])));
-                    cols[3].label(text(size(peers.other[0])));
-                    cols[4].label(text(total_size(peers.other)));
-                    cols[5].label(muted(peers.other[2].to_string()));
+                    cols[2].label(muted("Unknown"));
+                    cols[3].label(text(size(peers.other[1])));
+                    cols[4].label(text(size(peers.other[0])));
+                    cols[5].label(text(total_size(peers.other)));
+                    cols[6].label(muted(peers.other[2].to_string()));
                 });
             }
         });
@@ -551,6 +598,18 @@ impl ConnectionsView {
             })
             .size(11.0),
         );
+        if let Some(version) = geo::data_version() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(muted(format!("Country estimates • {version}")).size(10.));
+                ui.hyperlink_to("DB-IP", "https://db-ip.com/")
+                    .on_hover_text(geo::data_source());
+                ui.hyperlink_to("GeoNames", "https://www.geonames.org/");
+                ui.hyperlink_to("CC BY 4.0", "https://creativecommons.org/licenses/by/4.0/");
+                ui.label(muted("Modified format").size(10.));
+            });
+        } else {
+            ui.label(muted("Offline country data not included in this build.").size(10.));
+        }
         if peers.complete < seconds as u64 {
             ui.label(
                 RichText::new(format!(
@@ -575,13 +634,45 @@ mod tests {
             listed_protocols(p),
             [[1_222_000, 3_760_000, 336], [30, 150, 3]]
         );
-        assert_eq!(rank_rows(p, "", None, Sort::Total), [1, 0, 2]);
         assert_eq!(
-            rank_rows(p, ":443", Some(Transport::Tcp), Sort::Events),
+            rank_rows(p, &snap.locations, "", None, Sort::Total),
+            [1, 0, 2]
+        );
+        assert_eq!(
+            rank_rows(
+                p,
+                &snap.locations,
+                ":443",
+                Some(Transport::Tcp),
+                Sort::Events
+            ),
             [1, 0]
         );
-        assert_eq!(rank_rows(p, "", Some(Transport::Udp), Sort::Download), [2]);
-        assert_eq!(rank_rows(p, "missing", None, Sort::Total), []);
+        assert_eq!(
+            rank_rows(p, &snap.locations, "", Some(Transport::Udp), Sort::Download),
+            [2]
+        );
+        assert_eq!(
+            rank_rows(p, &snap.locations, "missing", None, Sort::Total),
+            []
+        );
+        assert_eq!(
+            rank_rows(p, &snap.locations, "documentation", None, Sort::Total),
+            [1, 0, 2]
+        );
+        let sample_country = vec![
+            geo::Location::Country {
+                code: "CA".into(),
+                name: "Canada".into(),
+            },
+            geo::Location::Unknown,
+            geo::Location::Unknown,
+        ];
+        assert_eq!(
+            rank_rows(p, &sample_country, "Canada", None, Sort::Total),
+            [0]
+        );
+        assert_eq!(rank_rows(p, &sample_country, "CA", None, Sort::Total), [0]);
         assert_eq!(
             demo_snapshot(&AppSelector::Unknown).peers.total,
             [30, 150, 3]

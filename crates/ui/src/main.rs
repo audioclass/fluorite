@@ -3,6 +3,7 @@ mod app_detail;
 mod app_identity;
 mod app_overview;
 mod connections;
+mod geo;
 mod gl_probe;
 mod live_tail;
 mod overview;

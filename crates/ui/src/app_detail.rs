@@ -9,6 +9,7 @@ struct Identity {
 struct PeerReply {
     scope: TrafficScope,
     peers: Result<model::Peers, String>,
+    locations: Vec<geo::Location>,
 }
 fn peer_worker(
     path: String,
@@ -20,7 +21,18 @@ fn peer_worker(
         while let Ok(scope) = rx.recv() {
             let peers = model::peers_scoped(&AppSelector::Path(path.clone()), scope)
                 .map_err(|e| e.to_string());
-            if out.send(PeerReply { scope, peers }).is_err() {
+            let locations = peers
+                .as_ref()
+                .map(connections::locations_for)
+                .unwrap_or_default();
+            if out
+                .send(PeerReply {
+                    scope,
+                    peers,
+                    locations,
+                })
+                .is_err()
+            {
                 break;
             }
             ctx.request_repaint();
@@ -147,8 +159,8 @@ impl AppDetail {
                     }
                 });
             });
-            match self.peers.as_ref().map(|p| &p.peers) {
-                Some(Ok(p)) => {
+            match self.peers.as_ref().map(|p| (&p.peers, &p.locations)) {
+                Some((Ok(p), locations)) => {
                     if p.complete < p.observed {
                         ui.label(
                             RichText::new("Partial endpoint coverage")
@@ -156,23 +168,26 @@ impl AppDetail {
                                 .size(11.),
                         );
                     }
-                    let mut rows: Vec<_> = p.rows.iter().collect();
-                    rows.sort_unstable_by(|a, b| {
+                    let mut rows: Vec<_> = p.rows.iter().enumerate().collect();
+                    rows.sort_unstable_by(|(_, a), (_, b)| {
                         (b.traffic[0] as u128 + b.traffic[1] as u128)
                             .cmp(&(a.traffic[0] as u128 + a.traffic[1] as u128))
                             .then_with(|| a.address.cmp(&b.address))
                     });
                     egui::Grid::new("selected-app-peer-preview")
-                        .num_columns(4)
+                        .num_columns(5)
                         .striped(true)
-                        .min_col_width((ui.available_width() - 50.).max(200.) / 4.)
+                        .min_col_width((ui.available_width() - 50.).max(200.) / 5.)
                         .show(ui, |ui| {
-                            for title in ["IP / PORT", "TRANSPORT", "DOWNLOAD", "UPLOAD"] {
+                            for title in
+                                ["IP / PORT", "LOCATION", "TRANSPORT", "DOWNLOAD", "UPLOAD"]
+                            {
                                 ui.label(muted(title).size(11.));
                             }
                             ui.end_row();
-                            for r in rows.iter().take(5) {
+                            for (i, r) in rows.iter().take(5) {
                                 ui.label(text(r.address.to_string()));
+                                connections::location_cell(ui, locations.get(*i));
                                 ui.label(muted(r.transport.label()));
                                 ui.label(RichText::new(size(r.traffic[1])).color(MINT));
                                 ui.label(RichText::new(size(r.traffic[0])).color(LILAC));
@@ -193,7 +208,7 @@ impl AppDetail {
                         );
                     }
                 }
-                Some(Err(_)) => {
+                Some((Err(_), _)) => {
                     ui.label(muted("Recent endpoints unavailable."));
                 }
                 None => {

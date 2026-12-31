@@ -223,7 +223,36 @@ struct Request {
     mode: RequestMode,
     visible: Option<Vec<String>>,
     sort: AppSort,
-    action: Option<(String, model::DirectionalOperation)>,
+    action: Option<(String, AppAction)>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AppAction {
+    Direction(model::DirectionalOperation),
+    BlockBoth,
+}
+fn execute_app_action(
+    path: &str,
+    action: AppAction,
+    direction: impl FnOnce(
+        &str,
+        model::DirectionalOperation,
+    ) -> std::io::Result<model::DirectionalBlock>,
+    pair: impl FnOnce(&str, model::AppBlockOperation) -> std::io::Result<model::ManagedBlock>,
+) -> std::io::Result<()> {
+    match action {
+        AppAction::Direction(op) => direction(path, op).map(|_| ()),
+        AppAction::BlockBoth => {
+            // One preflighted paired broker operation. Its response must
+            // confirm both owned exact rules were verified after the write.
+            // Never emulate with two independent directional writes.
+            if pair(path, model::AppBlockOperation::Block)? != model::ManagedBlock::Blocked {
+                return Err(std::io::Error::other(
+                    "Both firewall blocks could not be verified",
+                ));
+            }
+            Ok(())
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RecentActivity {
@@ -270,6 +299,9 @@ struct DirectionRules {
     allow_profiles: u32,
     deny: bool,
     conditional: bool,
+    package_condition: bool,
+    allow_count: u16,
+    deny_count: u16,
     owned_candidate: bool,
     owned: bool,
     external_full: bool,
@@ -283,7 +315,9 @@ struct DirectionRules {
 enum DirectionLabel {
     Allowed,
     Blocked,
-    Custom,
+    ProfileLimited(u32),
+    Restricted,
+    Conditional,
     WindowsDefault,
     Loading,
     Unknown,
@@ -305,27 +339,88 @@ impl DirectionRules {
             DirectionLabel::Loading
         } else if !valid {
             DirectionLabel::Unknown
-        } else if (self.external_full || self.owned && self.owned_candidate)
-            && policy.is_some_and(|p| p.all_enabled)
-        {
-            DirectionLabel::Blocked
-        } else if self.deny || self.owned || self.conditional {
-            DirectionLabel::Custom
         } else if let Some(p) = policy {
-            if !p.all_enabled || (index == 0 && p.block_all_inbound) {
-                DirectionLabel::Custom
-            } else if p.active & (self.allow_profiles | p.default_allow[index]) == p.active {
-                DirectionLabel::Allowed
-            } else if self.allow_profiles != 0 || p.default_allow[index] != 0 {
-                DirectionLabel::Custom
+            if (self.external_full || self.owned && self.owned_candidate) && p.all_enabled {
+                DirectionLabel::Blocked
+            } else if !p.all_enabled || (index == 0 && p.block_all_inbound) {
+                DirectionLabel::Conditional
+            } else if self.deny || self.owned {
+                DirectionLabel::Restricted
+            } else if self.conditional {
+                DirectionLabel::Conditional
             } else {
-                DirectionLabel::WindowsDefault
+                let covered = p.active & (self.allow_profiles | p.default_allow[index]);
+                if covered == p.active {
+                    DirectionLabel::Allowed
+                } else if covered != 0 {
+                    // A named profile is an exception within that profile's
+                    // scope, not an unrestricted permit. If defaults also
+                    // contribute to partial coverage, use generic wording.
+                    let mask = if p.default_allow[index] & p.active == 0 {
+                        covered
+                    } else {
+                        0
+                    };
+                    DirectionLabel::ProfileLimited(mask)
+                } else {
+                    // An allow for only inactive profiles is not active
+                    // coverage. Respect current Windows defaults.
+                    DirectionLabel::WindowsDefault
+                }
             }
-        } else if self.allow_profiles != 0 {
-            // Without current profile information do not imply a permit.
-            DirectionLabel::Custom
         } else {
+            DirectionLabel::Unknown
+        }
+    }
+    fn reason(self, valid: bool, policy: Option<ProfilePolicy>, index: usize) -> String {
+        let label = self.label(valid, policy, index);
+        let Some(p) = policy.filter(|_| {
+            valid && !matches!(label, DirectionLabel::Loading | DirectionLabel::Unknown)
+        }) else {
+            return label.explanation().to_owned();
+        };
+        let active = profile_names(p.active);
+        let defaults = profile_names(p.active & p.default_allow[index]);
+        match label {
+            DirectionLabel::ProfileLimited(_) => {
+                let covered =
+                    profile_names(p.active & (self.allow_profiles | p.default_allow[index]));
+                format!(
+                    "Allow coverage is limited to {covered}; currently active: {active}. Windows default allows on {defaults} (blocks other active profiles). Existing rule exceptions may further restrict ports, addresses or services. Review Advanced for exact scopes."
+                )
+            }
             DirectionLabel::WindowsDefault
+                if self.allow_profiles != 0 && self.allow_profiles & p.active == 0 =>
+            {
+                format!(
+                    "Existing allow rules apply only to inactive {} profiles. Currently active: {active}. Windows defaults/general rules apply here, not the inactive exception.",
+                    profile_names(self.allow_profiles)
+                )
+            }
+            DirectionLabel::Restricted => {
+                let condition = if self.package_condition {
+                    " Package-specific conditions also exist."
+                } else {
+                    ""
+                };
+                format!(
+                    "{} enabled deny and {} enabled allow rules in this direction. Scope-specific restrictions or conflicting rules may apply.{condition} Review Advanced for exact rule scopes.",
+                    self.deny_count, self.allow_count
+                )
+            }
+            DirectionLabel::Conditional => {
+                let reason = if !p.all_enabled {
+                    "A currently active Windows firewall profile is disabled."
+                } else if index == 0 && p.block_all_inbound {
+                    "Windows is configured to block all inbound traffic on an active profile."
+                } else if self.package_condition {
+                    "A package-specific rule has additional scope constraints."
+                } else {
+                    "Unsupported or conditional rule scope."
+                };
+                format!("{reason} Active profiles: {active}. Review Advanced for exact details.")
+            }
+            _ => label.explanation().to_owned(),
         }
     }
 }
@@ -334,7 +429,12 @@ impl DirectionLabel {
         match self {
             Self::Allowed => "Allowed",
             Self::Blocked => "Blocked",
-            Self::Custom => "Custom",
+            Self::ProfileLimited(1) => "Domain only",
+            Self::ProfileLimited(2) => "Private only",
+            Self::ProfileLimited(4) => "Public only",
+            Self::ProfileLimited(_) => "Profile-limited",
+            Self::Restricted => "Restricted",
+            Self::Conditional => "Conditional",
             Self::WindowsDefault => "Windows default",
             Self::Loading => "Loading",
             Self::Unknown => "Unknown",
@@ -344,7 +444,7 @@ impl DirectionLabel {
         match self {
             Self::Allowed => MINT,
             Self::Blocked => Color32::from_rgb(245, 125, 132),
-            Self::Custom => AMBER,
+            Self::ProfileLimited(_) | Self::Restricted | Self::Conditional => AMBER,
             _ => MUTED,
         }
     }
@@ -356,15 +456,32 @@ impl DirectionLabel {
             Self::Blocked => {
                 "Verified app-wide Windows block in this direction. Other Windows policy still applies; review existing rules to change a non-fluorite block."
             }
-            Self::Custom => {
-                "Existing Windows restrictions or conditional rules. Review in Advanced."
+            Self::ProfileLimited(_) => {
+                "Allow exceptions are limited to particular network profiles and their original rule scopes. Review Advanced for exact rules."
+            }
+            Self::Restricted => {
+                "Existing Windows deny or scope restrictions. Review Advanced for exact rules."
+            }
+            Self::Conditional => {
+                "Windows profile or package conditions affect this direction. Review Advanced for exact rules."
             }
             Self::WindowsDefault => {
-                "No enabled exact-app rules in this direction. Windows default and general rules apply."
+                "No applicable active-profile allow exception in this direction. Windows default and general rules apply."
             }
             Self::Loading => "Checking current Windows rules.",
             Self::Unknown => "Windows rule scope could not be verified.",
         }
+    }
+}
+fn profile_names(mask: u32) -> String {
+    let names: Vec<_> = [(1, "Domain"), (2, "Private"), (4, "Public")]
+        .into_iter()
+        .filter_map(|(bit, name)| (mask & bit != 0).then_some(name))
+        .collect();
+    if names.is_empty() {
+        "none".into()
+    } else {
+        names.join(" + ")
     }
 }
 fn summary_rules(rules: &[model::RuleRow]) -> HashMap<String, [DirectionRules; 2]> {
@@ -381,8 +498,10 @@ fn summary_rules(rules: &[model::RuleRow]) -> HashMap<String, [DirectionRules; 2
         let entry = &mut summary.entry(r.app.to_ascii_lowercase()).or_default()[idx];
         if !r.package.is_empty() {
             entry.conditional = true;
+            entry.package_condition = true;
         }
         if r.action == 2 {
+            entry.allow_count = entry.allow_count.saturating_add(1);
             match r.profiles {
                 0 | 2147483647 => entry.allow_profiles |= 7,
                 1..=7 => entry.allow_profiles |= r.profiles,
@@ -390,6 +509,7 @@ fn summary_rules(rules: &[model::RuleRow]) -> HashMap<String, [DirectionRules; 2
             }
         } else {
             entry.deny = true;
+            entry.deny_count = entry.deny_count.saturating_add(1);
             // A marker alone proves nothing; verify exact ownership via broker.
             entry.owned_candidate |=
                 r.group.starts_with("fluorite-managed-") || r.name.starts_with("fluorite-managed-");
@@ -691,6 +811,7 @@ struct PolicySnapshot {
     paths: HashMap<String, String>,
     profile: Option<ProfilePolicy>,
     fetched: Instant,
+    valid_until: Instant,
     ok: bool,
 }
 #[derive(Default)]
@@ -945,6 +1066,161 @@ fn publish_policy_snapshot(
     ctx.request_repaint();
     true
 }
+const CACHE_POLL: Duration = Duration::from_secs(1);
+fn unavailable_policy(now: Instant) -> PolicySnapshot {
+    PolicySnapshot {
+        summary: HashMap::new(),
+        paths: HashMap::new(),
+        profile: None,
+        fetched: now,
+        valid_until: now + PROOF_VALID,
+        ok: false,
+    }
+}
+fn snapshot_start(request_started: Instant, age: Duration, now: Instant) -> Option<Instant> {
+    if age >= PROOF_VALID {
+        return None;
+    }
+    // The supplied age is measured at the broker. Anchoring it to the
+    // earlier local request start (and rounding conservatively) cannot
+    // extend the native verification lifetime while pages travel over IPC.
+    let fetched = request_started.checked_sub(age + Duration::from_millis(1))?;
+    (now < fetched + PROOF_VALID).then_some(fetched)
+}
+fn hydrate_cached(
+    snapshot: model::CachedPolicySnapshot,
+    request_started: Instant,
+    now: Instant,
+) -> Option<PolicySnapshot> {
+    if snapshot.generation == [0; 16] {
+        return None;
+    }
+    let fetched = snapshot_start(request_started, snapshot.age, now)?;
+    let p = snapshot.profile;
+    if !(1..=7).contains(&p.active) || p.default_allow.iter().any(|mask| mask & !p.active != 0) {
+        return None;
+    }
+    let profile = ProfilePolicy {
+        active: p.active,
+        all_enabled: p.all_enabled,
+        block_all_inbound: p.block_all_inbound,
+        default_allow: p.default_allow,
+    };
+    let proofs = reconcile_bulk(&snapshot.rows, &snapshot.proofs, fetched)?;
+    let compact = summary_rules(&snapshot.rows);
+    let mut owners = HashMap::new();
+    for owner in snapshot.owners {
+        let key = owner.app.to_ascii_lowercase();
+        // Never infer ownership from a name/group marker. The broker supplies
+        // an exact independent readback; mismatched/duplicate paths reject.
+        if !compact
+            .get(&key)
+            .is_some_and(|directions| directions.iter().any(|d| d.owned_candidate))
+            || owners
+                .insert(
+                    key,
+                    TimedProof {
+                        value: owner.block,
+                        at: fetched,
+                    },
+                )
+                .is_some()
+        {
+            return None;
+        }
+    }
+    // A missing marker proof is explicitly uncertain, never an inferred
+    // permit or ownership. Other complete, exact app proofs can still render.
+    for (key, dirs) in compact {
+        if dirs.iter().any(|d| d.owned_candidate) {
+            owners.entry(key).or_insert(TimedProof {
+                value: None,
+                at: fetched,
+            });
+        }
+    }
+    let summary = policy_summary_at(&snapshot.rows, &proofs, &owners, now);
+    Some(PolicySnapshot {
+        summary,
+        paths: exact_rule_paths(&snapshot.rows),
+        profile: Some(profile),
+        fetched,
+        valid_until: fetched + PROOF_VALID,
+        ok: true,
+    })
+}
+#[derive(Default)]
+struct CachedHydrator {
+    generation: Option<[u8; 16]>,
+    ready: Option<PolicySnapshot>,
+    published: bool,
+}
+impl CachedHydrator {
+    fn fault(&mut self, now: Instant) -> PolicySnapshot {
+        self.published = false;
+        unavailable_policy(now)
+    }
+    fn read(
+        &mut self,
+        response: model::CachedPolicyRead,
+        started: Instant,
+        now: Instant,
+    ) -> Option<PolicySnapshot> {
+        use model::CachedPolicyRead::*;
+        match response {
+            Pending => {
+                let had =
+                    self.generation.take().is_some() || self.ready.is_some() || self.published;
+                self.ready = None;
+                self.published = false;
+                // Initial pending remains Loading (no prior snapshot). Dirty
+                // or expired generations cannot keep an earlier verdict.
+                had.then(|| unavailable_policy(now))
+            }
+            Ready(snapshot) => {
+                self.generation = Some(snapshot.generation);
+                self.ready = hydrate_cached(snapshot, started, now);
+                self.published = self.ready.is_some();
+                Some(
+                    self.ready
+                        .clone()
+                        .unwrap_or_else(|| unavailable_policy(now)),
+                )
+            }
+            Unchanged { age } => {
+                let Some(fetched) = snapshot_start(started, age, now) else {
+                    return Some(self.fault(now));
+                };
+                let Some(cached) = &mut self.ready else {
+                    return Some(self.fault(now));
+                };
+                let deadline = fetched + PROOF_VALID;
+                let tightened = deadline < cached.valid_until;
+                if tightened {
+                    cached.valid_until = deadline;
+                    for dirs in cached.summary.values_mut() {
+                        for d in dirs {
+                            d.proof_until = min_deadline(d.proof_until, Some(deadline));
+                            if d.full_until.is_some() {
+                                d.full_until = min_deadline(d.full_until, Some(deadline));
+                            }
+                        }
+                    }
+                }
+                if now >= cached.valid_until {
+                    return Some(self.fault(now));
+                }
+                let publish = !self.published || tightened;
+                self.published = true;
+                publish.then(|| cached.clone())
+            }
+        }
+    }
+}
+fn old_broker(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::WouldBlock
+        && error.to_string() == "Unknown firewall request"
+}
 fn policy_worker(ctx: egui::Context, shared: &SharedPolicy) {
     let weak = Arc::downgrade(shared);
     std::thread::spawn(move || {
@@ -957,6 +1233,9 @@ fn policy_worker(ctx: egui::Context, shared: &SharedPolicy) {
         let mut owners = HashMap::new();
         let mut bulk_gate = BulkGate::default();
         let mut signature = Vec::new();
+        let mut cached_mode = true;
+        let mut hydrator = CachedHydrator::default();
+        let mut cache_next = Instant::now();
         while let Some(shared) = weak.upgrade() {
             let (wanted, active, epoch) = {
                 let slot = shared.lock().unwrap();
@@ -979,6 +1258,39 @@ fn policy_worker(ctx: egui::Context, shared: &SharedPolicy) {
                 inventory_at = None;
                 proofs.clear();
                 owners.clear();
+                hydrator = CachedHydrator::default();
+                cache_next = Instant::now();
+            }
+            if cached_mode {
+                let started = Instant::now();
+                if started < cache_next {
+                    drop(shared);
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                let response = model::cached_policy_snapshot_since(hydrator.generation);
+                let now = Instant::now();
+                cache_next = now + CACHE_POLL;
+                if !policy_epoch_current(&shared, epoch) {
+                    continue;
+                }
+                match response {
+                    Ok(response) => {
+                        if let Some(snapshot) = hydrator.read(response, started, now) {
+                            publish_policy_snapshot(&shared, epoch, snapshot, &ctx);
+                        }
+                    }
+                    Err(error) if old_broker(&error) => {
+                        // Only the explicit unsupported operation response
+                        // negotiates the old native read path. A busy/pending
+                        // new broker must never trigger duplicate native work.
+                        cached_mode = false;
+                    }
+                    Err(_) => {
+                        publish_policy_snapshot(&shared, epoch, hydrator.fault(now), &ctx);
+                    }
+                }
+                continue;
             }
             let refreshed = inventory_at.is_none_or(|at| at.elapsed() >= INVENTORY_REFRESH);
             if refreshed {
@@ -1056,6 +1368,7 @@ fn policy_worker(ctx: egui::Context, shared: &SharedPolicy) {
                             paths: exact_rule_paths(&rows),
                             profile,
                             fetched: inventory_at.unwrap(),
+                            valid_until: inventory_at.unwrap() + INVENTORY_VALID,
                             ok: inventory_ok,
                         },
                         &ctx,
@@ -1111,6 +1424,7 @@ fn policy_worker(ctx: egui::Context, shared: &SharedPolicy) {
                                         paths: HashMap::new(),
                                         profile: None,
                                         fetched: at,
+                                        valid_until: at + INVENTORY_VALID,
                                         ok: false,
                                     },
                                     &ctx,
@@ -1179,6 +1493,7 @@ fn policy_worker(ctx: egui::Context, shared: &SharedPolicy) {
                         paths: HashMap::new(),
                         profile: None,
                         fetched: inventory_at.unwrap(),
+                        valid_until: inventory_at.unwrap() + INVENTORY_VALID,
                         ok: false,
                     }));
                     ctx.request_repaint();
@@ -1199,14 +1514,14 @@ fn worker(
         let mut cache: HashMap<String, Meta> = HashMap::new();
         while let Ok(req) = rx.recv() {
             let action_error = req.action.as_ref().and_then(|(path, op)| {
-                model::directional_block(path, *op)
+                execute_app_action(path, *op, model::directional_block, model::app_block)
                     .err()
                     .map(|e| e.to_string())
             });
             let snapshot = shared.lock().unwrap().snapshot.clone();
             let policy = snapshot
                 .as_ref()
-                .filter(|s| s.ok && s.fetched.elapsed() < INVENTORY_VALID)
+                .filter(|s| s.ok && Instant::now() < s.valid_until)
                 .map(|s| &s.summary);
             let profile = snapshot.as_ref().and_then(|s| s.profile);
             let rule_paths = snapshot.as_ref().map(|s| &s.paths);
@@ -1534,7 +1849,7 @@ impl ProtectView {
             let snapshot = slot
                 .snapshot
                 .clone()
-                .filter(|s| s.fetched.elapsed() < INVENTORY_VALID);
+                .filter(|s| Instant::now() < s.valid_until);
             let pending = slot.snapshot.is_none() || slot.blocked;
             (snapshot, pending)
         };
@@ -1629,12 +1944,7 @@ impl ProtectView {
         }
     }
 
-    fn submit_action(
-        &mut self,
-        ui: &mut egui::Ui,
-        mode: RequestMode,
-        action: (String, model::DirectionalOperation),
-    ) {
+    fn submit_action(&mut self, ui: &mut egui::Ui, mode: RequestMode, action: (String, AppAction)) {
         if self.demo || self.action_waiting {
             return;
         }
@@ -1740,6 +2050,14 @@ impl ProtectView {
                     label,
                     rules[index].owned,
                     enabled && !matches!(label, DirectionLabel::Loading | DirectionLabel::Unknown),
+                    can_block_both(
+                        enabled,
+                        [
+                            rules[0].label(valid, profile, 0),
+                            rules[1].label(valid, profile, 1),
+                        ],
+                    ),
+                    &rules[index].reason(valid, profile, index),
                 ) {
                     match choice {
                         DirectionChoice::Operation(op) => requested = Some((path.to_owned(), op)),
@@ -1817,7 +2135,7 @@ impl ProtectView {
                     ].into_iter().enumerate() {
                         ui.horizontal(|ui| {
                             ui.label(muted(direction).strong());
-                            ui.label(RichText::new(label.caption()).color(label.color()));
+                            ui.label(RichText::new(label.caption()).color(label.color())).on_hover_text(rule.reason(valid,profile,i));
                         });
                         if label==DirectionLabel::Blocked && !rule.owned {
                             if ui.add_enabled(enabled,egui::Button::new(format!("Allow {direction} (review existing block)")))
@@ -1836,10 +2154,14 @@ impl ProtectView {
                              "Block this application's selected direction on all profiles.")
                         };
                         if ui.add_enabled(enabled && !matches!(label, DirectionLabel::Loading | DirectionLabel::Unknown), egui::Button::new(action)).on_hover_text(help).clicked() {
-                            requested = Some(op);
+                            requested = Some(AppAction::Direction(op));
                             ui.close();
                         }
                         ui.separator();
+                    }
+                    if ui.add_enabled(can_block_both(enabled,[inward,outward]),egui::Button::new(BLOCK_BOTH_LABEL))
+                        .on_hover_text(BLOCK_BOTH_HELP).clicked(){
+                        requested=Some(AppAction::BlockBoth);ui.close();
                     }
                     if ui.button("Review existing rules").clicked() {
                         advanced = true;
@@ -1976,7 +2298,7 @@ impl ProtectView {
                                 for (i,rect) in rects[2..4].iter().enumerate() {
                                     let mut cell=cell_ui(ui,i+2,*rect);
                                     let label=a.rules[i].label(d.policy_ok,d.profile,i);
-                                    if let Some(choice)=direction_menu(&mut cell,i,label,a.rules[i].owned,!busy&&d.policy_ok&&!self.demo&&!matches!(label,DirectionLabel::Loading|DirectionLabel::Unknown)){
+                                    if let Some(choice)=direction_menu(&mut cell,i,label,a.rules[i].owned,!busy&&d.policy_ok&&!self.demo&&!matches!(label,DirectionLabel::Loading|DirectionLabel::Unknown),can_block_both(!busy&&d.policy_ok&&!self.demo,[a.rules[0].label(d.policy_ok,d.profile,0),a.rules[1].label(d.policy_ok,d.profile,1)]),&a.rules[i].reason(d.policy_ok,d.profile,i)){
                                         match choice {
                                             DirectionChoice::Operation(op)=>requested=Some((a.path.clone(),op)),
                                             DirectionChoice::Advanced=>advanced=Some(a.path.clone()),
@@ -2025,13 +2347,25 @@ fn aggregate_status(
         (Unknown, _) | (_, Unknown) => ("Unknown", MUTED, 6),
         (Blocked, Blocked) => ("Blocked", Blocked.color(), 0),
         (Blocked, _) | (_, Blocked) => ("Restricted", Blocked.color(), 1),
-        (Custom, _) | (_, Custom) => ("Custom", AMBER, 2),
+        (Restricted, _) | (_, Restricted) => ("Restricted", AMBER, 2),
+        (Conditional, _) | (_, Conditional) | (ProfileLimited(_), _) | (_, ProfileLimited(_)) => {
+            ("Conditional", AMBER, 2)
+        }
         (Allowed, Allowed) => ("Allowed", MINT, 4),
         _ => ("Default", MUTED, 3),
     }
 }
+fn can_block_both(enabled: bool, labels: [DirectionLabel; 2]) -> bool {
+    enabled
+        && labels
+            .iter()
+            .all(|l| !matches!(l, DirectionLabel::Loading | DirectionLabel::Unknown))
+        && labels != [DirectionLabel::Blocked; 2]
+}
+const BLOCK_BOTH_LABEL: &str = "Block both directions";
+const BLOCK_BOTH_HELP: &str = "Add fluorite's exact inbound and outbound block rules for this application on all profiles. Existing Windows rules are preserved.";
 enum DirectionChoice {
-    Operation(model::DirectionalOperation),
+    Operation(AppAction),
     Advanced,
 }
 fn direction_menu(
@@ -2040,6 +2374,8 @@ fn direction_menu(
     label: DirectionLabel,
     owned: bool,
     enabled: bool,
+    both_enabled: bool,
+    reason: &str,
 ) -> Option<DirectionChoice> {
     use model::DirectionalOperation as Op;
     let mut choice = None;
@@ -2073,7 +2409,7 @@ fn direction_menu(
                     let allow = if index == 0 { Op::UnblockInbound } else { Op::UnblockOutbound };
                     if owned {
                         if ui.button("Allow (restore permissions)").on_hover_text("Remove only fluorite's directional block. Existing Windows rules are unchanged.").clicked() {
-                            choice = Some(DirectionChoice::Operation(allow)); ui.close();
+                            choice = Some(DirectionChoice::Operation(AppAction::Direction(allow))); ui.close();
                         }
                     } else if label==DirectionLabel::Blocked {
                         if ui.button("Allow (review existing block)").on_hover_text("Existing Windows rule: review its exact scope before explicitly editing it. No automatic removal.").clicked(){
@@ -2081,16 +2417,19 @@ fn direction_menu(
                         }
                     } else {
                         if ui.button("Block").on_hover_text("Block this application's selected direction on all profiles.").clicked() {
-                            choice = Some(DirectionChoice::Operation(block)); ui.close();
+                            choice = Some(DirectionChoice::Operation(AppAction::Direction(block))); ui.close();
                         }
-                        if matches!(label, DirectionLabel::Custom | DirectionLabel::WindowsDefault) && ui.button("Review existing permissions").clicked() {
+                        if matches!(label, DirectionLabel::ProfileLimited(_) | DirectionLabel::Restricted | DirectionLabel::Conditional | DirectionLabel::WindowsDefault) && ui.button("Review existing permissions").clicked() {
                             choice = Some(DirectionChoice::Advanced); ui.close();
                         }
+                    }
+                    if ui.add_enabled(both_enabled,egui::Button::new(BLOCK_BOTH_LABEL)).on_hover_text(BLOCK_BOTH_HELP).clicked() {
+                        choice=Some(DirectionChoice::Operation(AppAction::BlockBoth));ui.close();
                     }
                     if ui.button("Advanced rules").clicked() {
                         choice = Some(DirectionChoice::Advanced); ui.close();
                     }
-                }).response.on_hover_text(label.explanation());
+                }).response.on_hover_text(reason);
         });
     });
     choice
@@ -2411,18 +2750,18 @@ mod direction_tests {
         assert_eq!(d[0].label(true, private(), 0), DirectionLabel::Allowed);
         assert_eq!(d[1].label(true, private(), 1), DirectionLabel::Allowed);
         assert_eq!(d[0].label(false, private(), 0), DirectionLabel::Unknown);
-        assert_eq!(d[0].label(true, None, 0), DirectionLabel::Custom);
+        assert_eq!(d[0].label(true, None, 0), DirectionLabel::Unknown);
         let domain = Some(ProfilePolicy {
             active: 1,
             all_enabled: true,
             block_all_inbound: false,
             default_allow: [0, 1],
         });
-        assert_eq!(d[0].label(true, domain, 0), DirectionLabel::Custom);
+        assert_eq!(d[0].label(true, domain, 0), DirectionLabel::WindowsDefault);
         rules.push(rule(path, 1, 4, 2));
         assert_eq!(
             summary_rules(&rules)[&path.to_ascii_lowercase()][0].label(true, private(), 0),
-            DirectionLabel::Custom
+            DirectionLabel::Restricted
         );
     }
     #[test]
@@ -2434,11 +2773,11 @@ mod direction_tests {
         let foreign = rule(path, 1, 4, 4);
         let mut d = summary_rules(&[owned.clone(), ordinary.clone(), foreign.clone()])
             [&path.to_ascii_lowercase()][0];
-        assert_eq!(d.label(true, private(), 0), DirectionLabel::Custom);
+        assert_eq!(d.label(true, private(), 0), DirectionLabel::Restricted);
         d.owned = true;
         assert_eq!(d.label(true, private(), 0), DirectionLabel::Blocked);
         let d = summary_rules(&[ordinary.clone(), foreign])[&path.to_ascii_lowercase()][0];
-        assert_eq!(d.label(true, private(), 0), DirectionLabel::Custom);
+        assert_eq!(d.label(true, private(), 0), DirectionLabel::Restricted);
         let d = summary_rules(&[ordinary])[&path.to_ascii_lowercase()][0];
         assert_eq!(d.label(true, private(), 0), DirectionLabel::Allowed);
         assert_eq!(
@@ -2458,17 +2797,69 @@ mod direction_tests {
             block_all_inbound: false,
             default_allow: [0, 6],
         });
-        assert_eq!(rules.label(true, multiple, 0), DirectionLabel::Custom);
+        assert_eq!(
+            rules.label(true, multiple, 0),
+            DirectionLabel::ProfileLimited(2)
+        );
         let block_all = Some(ProfilePolicy {
             block_all_inbound: true,
             ..private().unwrap()
         });
-        assert_eq!(rules.label(true, block_all, 0), DirectionLabel::Custom);
+        assert_eq!(rules.label(true, block_all, 0), DirectionLabel::Conditional);
         let disabled = Some(ProfilePolicy {
             all_enabled: false,
             ..private().unwrap()
         });
-        assert_eq!(rules.label(true, disabled, 0), DirectionLabel::Custom);
+        assert_eq!(rules.label(true, disabled, 0), DirectionLabel::Conditional);
+    }
+
+    #[test]
+    fn profile_limits_and_custom_reasons_are_specific_without_inventing_ports() {
+        let path = r"C:\Example\profile.exe";
+        let current = Some(ProfilePolicy {
+            active: 6,
+            all_enabled: true,
+            block_all_inbound: false,
+            default_allow: [0, 6],
+        });
+        for (mask, caption) in [(2, "Private only"), (4, "Public only")] {
+            let allow = summary_rules(&[rule(path, 1, 2, mask)])[&path.to_ascii_lowercase()][0];
+            let label = allow.label(true, current, 0);
+            assert_eq!(label, DirectionLabel::ProfileLimited(mask));
+            assert_eq!(label.caption(), caption);
+            assert_eq!(label.color(), AMBER);
+            let reason = allow.reason(true, current, 0);
+            assert!(reason.contains("Private + Public") && reason.contains("may further restrict"));
+        }
+        let inactive = summary_rules(&[rule(path, 1, 2, 1)])[&path.to_ascii_lowercase()][0];
+        assert_eq!(
+            inactive.label(true, current, 0),
+            DirectionLabel::WindowsDefault
+        );
+        assert!(
+            inactive
+                .reason(true, current, 0)
+                .contains("inactive Domain")
+        );
+        let deny = summary_rules(&[rule(path, 1, 2, 2), rule(path, 1, 4, 2)])
+            [&path.to_ascii_lowercase()][0];
+        assert_eq!(deny.label(true, current, 0), DirectionLabel::Restricted);
+        assert!(
+            deny.reason(true, current, 0)
+                .contains("1 enabled deny and 1 enabled allow")
+        );
+        let mut package = rule(path, 1, 2, 2);
+        package.package = "example".into();
+        let conditional = summary_rules(&[package])[&path.to_ascii_lowercase()][0];
+        assert_eq!(
+            conditional.label(true, current, 0),
+            DirectionLabel::Conditional
+        );
+        assert!(
+            conditional
+                .reason(true, current, 0)
+                .contains("package-specific")
+        );
     }
 
     #[test]
@@ -2489,7 +2880,7 @@ mod direction_tests {
                 model::FullBlockProof::Indeterminate,
                 DirectionLabel::Unknown,
             ),
-            (model::FullBlockProof::NotFull, DirectionLabel::Custom),
+            (model::FullBlockProof::NotFull, DirectionLabel::Restricted),
             (model::FullBlockProof::Proven, DirectionLabel::Blocked),
         ] {
             proofs.insert(
@@ -2518,6 +2909,105 @@ mod direction_tests {
         }
     }
 
+    fn cached_fixture(row: &model::RuleRow, age: Duration) -> model::CachedPolicySnapshot {
+        model::CachedPolicySnapshot {
+            generation: [7; 16],
+            age,
+            rows: vec![row.clone()],
+            proofs: vec![bulk_fixture(row, model::FullBlockProof::Proven)],
+            profile: model::CachedProfilePolicy {
+                active: 2,
+                all_enabled: true,
+                block_all_inbound: false,
+                default_allow: [0, 2],
+            },
+            owners: Vec::new(),
+        }
+    }
+    #[test]
+    fn cached_generation_hydrates_immediately_and_never_extends_expiry() {
+        use model::CachedPolicyRead::*;
+        let row = rule(r"C:\Example\cached.exe", 1, 4, 0);
+        let now = Instant::now();
+        let age = Duration::from_secs(20);
+        let mut h = CachedHydrator::default();
+        assert!(
+            h.read(Pending, now, now).is_none(),
+            "initial pending should show Loading"
+        );
+        let ready = h.read(Ready(cached_fixture(&row, age)), now, now).unwrap();
+        let key = row.app.to_ascii_lowercase();
+        assert!(ready.ok);
+        assert_eq!(
+            ready.summary[&key][0].label_at(true, ready.profile, 0, now),
+            DirectionLabel::Blocked
+        );
+        let deadline = ready.valid_until;
+        assert!(deadline < now + Duration::from_secs(25));
+        let later = now + Duration::from_secs(5);
+        assert!(
+            h.read(
+                Unchanged {
+                    age: age + Duration::from_secs(5)
+                },
+                later,
+                later
+            )
+            .is_none(),
+            "unchanged needs no rehydrate"
+        );
+        assert!(h.ready.as_ref().unwrap().valid_until <= deadline);
+        let expired = h
+            .read(Unchanged { age: PROOF_VALID }, deadline, deadline)
+            .unwrap();
+        assert!(!expired.ok);
+        // A broker dirty/new generation cannot retain the old verdict.
+        let dirty = h.read(Pending, later, later).unwrap();
+        assert!(!dirty.ok && h.generation.is_none() && h.ready.is_none());
+        assert!(h.read(Pending, later, later).is_none());
+    }
+    #[test]
+    fn cached_profile_identity_and_owned_marker_validation_are_conservative() {
+        let mut row = rule(r"C:\Example\owned.exe", 1, 4, 0);
+        row.group = "fluorite-managed-test".into();
+        let now = Instant::now();
+        let mut snapshot = cached_fixture(&row, Duration::ZERO);
+        snapshot.owners.push(model::CachedOwnerProof {
+            app: row.app.clone(),
+            block: Some(model::DirectionalBlock {
+                inbound: true,
+                outbound: false,
+            }),
+        });
+        let good = hydrate_cached(snapshot.clone(), now, now).unwrap();
+        assert!(good.summary[&row.app.to_ascii_lowercase()][0].owned);
+        let mut bad = snapshot.clone();
+        bad.profile.active = 0;
+        assert!(hydrate_cached(bad, now, now).is_none());
+        let mut bad = snapshot.clone();
+        bad.proofs[0].app = r"C:\Other\owned.exe".into();
+        assert!(hydrate_cached(bad, now, now).is_none());
+        let mut bad = snapshot.clone();
+        bad.owners[0].app = r"C:\Other\owned.exe".into();
+        assert!(hydrate_cached(bad, now, now).is_none());
+        let mut missing = snapshot;
+        missing.owners.clear();
+        let missing = hydrate_cached(missing, now, now).unwrap();
+        assert_eq!(
+            missing.summary[&row.app.to_ascii_lowercase()][0].label_at(
+                true,
+                missing.profile,
+                0,
+                now
+            ),
+            DirectionLabel::Unknown
+        );
+        assert!(!old_broker(&std::io::Error::other("Timeout")));
+        assert!(old_broker(&std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "Unknown firewall request"
+        )));
+    }
     #[test]
     fn bulk_exact_snapshot_reconciles_780_rules_and_warms_hidden_candidates() {
         use model::FullBlockProof::*;
@@ -2573,7 +3063,7 @@ mod direction_tests {
                 d.label_at(true, private(), (r.direction - 1) as usize, now),
                 [
                     DirectionLabel::Blocked,
-                    DirectionLabel::Custom,
+                    DirectionLabel::Restricted,
                     DirectionLabel::Unknown
                 ][i % 3]
             );
@@ -2683,6 +3173,7 @@ mod direction_tests {
             paths: HashMap::new(),
             profile: private(),
             fetched: now,
+            valid_until: now + INVENTORY_VALID,
             ok: true,
         };
         assert!(publish_policy_snapshot(&shared, 0, snapshot.clone(), &ctx));
@@ -2788,7 +3279,7 @@ mod direction_tests {
         let scoped = make(&proofs, renewed);
         assert_eq!(
             scoped.label_at(true, private(), 0, renewed),
-            DirectionLabel::Custom
+            DirectionLabel::Restricted
         );
         assert_eq!(
             scoped.label_at(true, private(), 0, renewed + PROOF_VALID),
@@ -2917,7 +3408,8 @@ mod direction_tests {
                     ..Default::default()
                 },
                 |ui| {
-                    choice = direction_menu(ui, index, label, owned, true);
+                    choice =
+                        direction_menu(ui, index, label, owned, true, true, label.explanation());
                 },
             );
             (output, choice)
@@ -2928,28 +3420,50 @@ mod direction_tests {
                 DirectionLabel::Allowed,
                 false,
                 "Block",
-                Some(model::DirectionalOperation::BlockInbound),
+                Some(AppAction::Direction(
+                    model::DirectionalOperation::BlockInbound,
+                )),
             ),
             (
                 1,
                 DirectionLabel::Allowed,
                 false,
                 "Block",
-                Some(model::DirectionalOperation::BlockOutbound),
+                Some(AppAction::Direction(
+                    model::DirectionalOperation::BlockOutbound,
+                )),
             ),
             (
                 0,
                 DirectionLabel::Blocked,
                 true,
                 "Allow (restore permissions)",
-                Some(model::DirectionalOperation::UnblockInbound),
+                Some(AppAction::Direction(
+                    model::DirectionalOperation::UnblockInbound,
+                )),
             ),
             (
                 1,
                 DirectionLabel::Blocked,
                 true,
                 "Allow (restore permissions)",
-                Some(model::DirectionalOperation::UnblockOutbound),
+                Some(AppAction::Direction(
+                    model::DirectionalOperation::UnblockOutbound,
+                )),
+            ),
+            (
+                0,
+                DirectionLabel::Allowed,
+                false,
+                BLOCK_BOTH_LABEL,
+                Some(AppAction::BlockBoth),
+            ),
+            (
+                1,
+                DirectionLabel::Allowed,
+                false,
+                BLOCK_BOTH_LABEL,
+                Some(AppAction::BlockBoth),
             ),
             (
                 0,
@@ -3002,6 +3516,52 @@ mod direction_tests {
             }
             out.drop_without_applying_deltas();
         }
+    }
+
+    #[test]
+    fn paired_block_uses_one_existing_operation_and_requires_confirmed_readback() {
+        use model::ManagedBlock::*;
+        let exact = r"C:\Example\same.exe";
+        for (status, success) in [(Blocked, true), (Partial, false), (None, false)] {
+            let mut count = 0;
+            let result = execute_app_action(
+                exact,
+                AppAction::BlockBoth,
+                |_, _| panic!("sequential directional operation must never be invoked"),
+                |path, op| {
+                    count += 1;
+                    assert_eq!(path, exact);
+                    assert!(matches!(op, model::AppBlockOperation::Block));
+                    Ok(status)
+                },
+            );
+            assert_eq!(count, 1);
+            assert_eq!(result.is_ok(), success);
+        }
+        let err = execute_app_action(
+            exact,
+            AppAction::BlockBoth,
+            |_, _| panic!("not directional"),
+            |_, _| Err(std::io::Error::other("injected paired failure")),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "injected paired failure");
+        assert!(can_block_both(
+            true,
+            [DirectionLabel::Allowed, DirectionLabel::Restricted]
+        ));
+        assert!(can_block_both(
+            true,
+            [DirectionLabel::Blocked, DirectionLabel::Allowed]
+        ));
+        for labels in [
+            [DirectionLabel::Allowed, DirectionLabel::Unknown],
+            [DirectionLabel::Loading, DirectionLabel::Allowed],
+            [DirectionLabel::Blocked, DirectionLabel::Blocked],
+        ] {
+            assert!(!can_block_both(true, labels));
+        }
+        assert!(!can_block_both(false, [DirectionLabel::Allowed; 2]));
     }
 
     #[test]
@@ -3066,13 +3626,13 @@ mod direction_tests {
                 }),
                 0
             ),
-            DirectionLabel::Custom
+            DirectionLabel::Conditional
         );
         // A new inventory snapshot cannot inherit an earlier proof.
         let refreshed = summary_rules(&rows);
         assert_eq!(
             refreshed[&p.to_ascii_lowercase()][0].label(true, private(), 0),
-            DirectionLabel::Custom
+            DirectionLabel::Restricted
         );
     }
     #[test]
@@ -3164,21 +3724,40 @@ fn overview_quick_popup_submits_exact_direction() {
     let path = String::from(r"C:\Test\same.exe");
     let other = String::from(r"C:\Other\same.exe");
     for (index, owned, external, action, expected) in [
-        (0, false, false, "Block Inbound", Some(Op::BlockInbound)),
-        (1, false, false, "Block Outbound", Some(Op::BlockOutbound)),
+        (
+            0,
+            false,
+            false,
+            "Block Inbound",
+            Some(AppAction::Direction(Op::BlockInbound)),
+        ),
+        (
+            1,
+            false,
+            false,
+            "Block Outbound",
+            Some(AppAction::Direction(Op::BlockOutbound)),
+        ),
         (
             0,
             true,
             false,
             "Allow Inbound (restore permissions)",
-            Some(Op::UnblockInbound),
+            Some(AppAction::Direction(Op::UnblockInbound)),
         ),
         (
             1,
             true,
             false,
             "Allow Outbound (restore permissions)",
-            Some(Op::UnblockOutbound),
+            Some(AppAction::Direction(Op::UnblockOutbound)),
+        ),
+        (
+            0,
+            false,
+            false,
+            BLOCK_BOTH_LABEL,
+            Some(AppAction::BlockBoth),
         ),
         (
             0,
@@ -3221,6 +3800,27 @@ fn overview_quick_popup_submits_exact_direction() {
             }),
             fetched: Instant::now(),
         });
+        if expected == Some(AppAction::BlockBoth) {
+            let snapshot = model::CachedPolicySnapshot {
+                generation: [8; 16],
+                age: Duration::from_secs(3),
+                rows: Vec::new(),
+                proofs: Vec::new(),
+                owners: Vec::new(),
+                profile: model::CachedProfilePolicy {
+                    active: 2,
+                    all_enabled: true,
+                    block_all_inbound: false,
+                    default_allow: [2, 2],
+                },
+            };
+            let now = Instant::now();
+            let hydrated = hydrate_cached(snapshot, now, now).unwrap();
+            let shared = Arc::new(Mutex::new(PolicySlot::default()));
+            shared.lock().unwrap().snapshot = Some(Arc::new(hydrated));
+            view.policy = Some(shared);
+            view.update_policy(RequestMode::Quick);
+        }
         let click = |pos| {
             vec![
                 Event::PointerMoved(pos),
@@ -3325,6 +3925,7 @@ fn firewall_catalog_renders_while_native_inventory_is_stalled() {
         summary: HashMap::new(),
         paths: HashMap::new(),
         fetched: Instant::now(),
+        valid_until: Instant::now() + INVENTORY_VALID,
         ok: true,
         profile: Some(ProfilePolicy {
             active: 2,
@@ -3349,6 +3950,7 @@ fn firewall_catalog_renders_while_native_inventory_is_stalled() {
         let mut slot = shared.lock().unwrap();
         let snapshot = Arc::make_mut(slot.snapshot.as_mut().unwrap());
         snapshot.fetched = Instant::now() - INVENTORY_REFRESH;
+        snapshot.valid_until = snapshot.fetched + INVENTORY_VALID;
     }
     let output = ctx.run_ui(egui::RawInput::default(), |ui| {
         view.ui(ui);
@@ -3359,6 +3961,7 @@ fn firewall_catalog_renders_while_native_inventory_is_stalled() {
         let mut slot = shared.lock().unwrap();
         let snapshot = Arc::make_mut(slot.snapshot.as_mut().unwrap());
         snapshot.fetched = Instant::now() - INVENTORY_VALID;
+        snapshot.valid_until = snapshot.fetched + INVENTORY_VALID;
     }
     let output = ctx.run_ui(egui::RawInput::default(), |ui| {
         view.ui(ui);

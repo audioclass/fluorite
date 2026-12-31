@@ -874,6 +874,219 @@ fn decode_bulk_full_block_results(b: &[u8]) -> io::Result<Vec<FullBlockResultRow
     }
     Ok(rows)
 }
+const POLICY_CACHE_PAGE: usize = 192 * 1024;
+const POLICY_CACHE_BYTES: usize = 2 * 1024 * 1024;
+const POLICY_CACHE_HARD: std::time::Duration = std::time::Duration::from_secs(45);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CachedProfilePolicy {
+    pub active: u32,
+    pub all_enabled: bool,
+    pub block_all_inbound: bool,
+    pub default_allow: [u32; 2],
+}
+#[derive(Clone, Debug)]
+pub struct CachedOwnerProof {
+    pub app: String,
+    pub block: Option<DirectionalBlock>,
+}
+#[derive(Clone, Debug)]
+pub struct CachedPolicySnapshot {
+    pub generation: [u8; 16],
+    pub age: std::time::Duration,
+    pub rows: Vec<RuleRow>,
+    pub proofs: Vec<FullBlockResultRow>,
+    pub profile: CachedProfilePolicy,
+    pub owners: Vec<CachedOwnerProof>,
+}
+#[derive(Clone, Debug)]
+pub enum CachedPolicyRead {
+    Pending,
+    Unchanged { age: std::time::Duration },
+    Ready(CachedPolicySnapshot),
+}
+/// Fast immutable broker cache. This does not launch a native scan; the broker
+/// independently prewarms and verifies its generation. No stale data is returned.
+pub fn cached_policy_snapshot() -> io::Result<Option<CachedPolicySnapshot>> {
+    match cached_policy_snapshot_since(None)? {
+        CachedPolicyRead::Pending => Ok(None),
+        CachedPolicyRead::Ready(p) => Ok(Some(p)),
+        CachedPolicyRead::Unchanged { .. } => Err(fail()),
+    }
+}
+pub fn cached_policy_snapshot_since(generation: Option<[u8; 16]>) -> io::Result<CachedPolicyRead> {
+    cached_policy_snapshot_with(generation, |kind, b| request(Endpoint::Firewall, kind, b))
+}
+fn cached_policy_snapshot_with(
+    generation: Option<[u8; 16]>,
+    send: impl Fn(u8, &[u8]) -> io::Result<Vec<u8>>,
+) -> io::Result<CachedPolicyRead> {
+    let start = std::time::Instant::now();
+    let b = send(26, generation.as_ref().map(|v| v.as_slice()).unwrap_or(&[]))?;
+    if b == [0] {
+        return Ok(CachedPolicyRead::Pending);
+    }
+    let token: [u8; 16] = b.get(1..17).ok_or_else(fail)?.try_into().unwrap();
+    if token == [0; 16] {
+        return Err(fail());
+    }
+    let first_age = std::time::Duration::from_millis(u64::from(u32at(&b, 17)?));
+    if b[0] == 2 {
+        if b.len() != 21 || Some(token) != generation {
+            return Err(fail());
+        }
+        let age = first_age.saturating_add(start.elapsed());
+        return if age < POLICY_CACHE_HARD {
+            Ok(CachedPolicyRead::Unchanged { age })
+        } else {
+            Ok(CachedPolicyRead::Pending)
+        };
+    }
+    let total = u32at(&b, 21)? as usize;
+    if b[0] != 1
+        || total == 0
+        || total > POLICY_CACHE_BYTES
+        || u32at(&b, 25)? != 0
+        || b.len() != 29 + total.min(POLICY_CACHE_PAGE)
+    {
+        return Err(fail());
+    }
+    let mut data = Vec::with_capacity(total);
+    data.extend(&b[29..]);
+    let mut age = first_age;
+    while data.len() < total {
+        let offset = data.len();
+        let mut selector = token.to_vec();
+        selector.extend((offset as u32).to_le_bytes());
+        let b = send(27, &selector)?;
+        if b == [0] {
+            return Ok(CachedPolicyRead::Pending);
+        }
+        if b.first() != Some(&1)
+            || b.get(1..17) != Some(token.as_slice())
+            || u32at(&b, 21)? as usize != total
+            || u32at(&b, 25)? as usize != offset
+            || b.len() != 29 + (total - offset).min(POLICY_CACHE_PAGE)
+        {
+            return Err(fail());
+        }
+        let next_age = std::time::Duration::from_millis(u64::from(u32at(&b, 17)?));
+        if next_age < age {
+            return Err(fail());
+        }
+        age = next_age;
+        data.extend(&b[29..]);
+    }
+    // Account conservatively for IPC and page assembly time. Re-reading an
+    // unchanged generation must never extend its verification lifetime.
+    age = age.max(first_age.saturating_add(start.elapsed()));
+    if age >= POLICY_CACHE_HARD {
+        return Ok(CachedPolicyRead::Pending);
+    }
+    Ok(CachedPolicyRead::Ready(decode_cached_policy(
+        token, age, &data,
+    )?))
+}
+fn decode_cached_policy(
+    generation: [u8; 16],
+    age: std::time::Duration,
+    b: &[u8],
+) -> io::Result<CachedPolicySnapshot> {
+    if b.len() > POLICY_CACHE_BYTES || b.len() < 18 {
+        return Err(fail());
+    }
+    let active = u32at(b, 0)?;
+    if !(1..=7).contains(&active) || b[4] > 1 || b[5] > 1 {
+        return Err(fail());
+    }
+    let default_allow = [u32at(b, 6)?, u32at(b, 10)?];
+    if default_allow.iter().any(|v| v & !active != 0) {
+        return Err(fail());
+    }
+    let profile = CachedProfilePolicy {
+        active,
+        all_enabled: b[4] == 1,
+        block_all_inbound: b[5] == 1,
+        default_allow,
+    };
+    let count = u32at(b, 14)? as usize;
+    if count > 4096 {
+        return Err(fail());
+    }
+    let mut at = 18;
+    let mut rows = Vec::with_capacity(count);
+    let mut ids = std::collections::HashMap::new();
+    for _ in 0..count {
+        let n = u32at(b, at)? as usize;
+        at += 4;
+        let row = parse_rule(b.get(at..at + n).ok_or_else(fail)?)?;
+        at += n;
+        if row.editable || ids.insert(row.id.clone(), rows.len()).is_some() {
+            return Err(fail());
+        }
+        rows.push(row);
+    }
+    let n = u32at(b, at)? as usize;
+    at += 4;
+    let proofs = decode_bulk_full_block_results(b.get(at..at + n).ok_or_else(fail)?)?;
+    at += n;
+    for proof in &proofs {
+        let row = rows
+            .get(*ids.get(&proof.id).ok_or_else(fail)?)
+            .ok_or_else(fail)?;
+        if row.enabled != 1
+            || row.action != 4
+            || row.source != proof.source
+            || row.source_type != proof.source_type
+            || !row.app.eq_ignore_ascii_case(&proof.app)
+            || row.direction != proof.direction
+            || row.profiles != proof.profiles
+        {
+            return Err(fail());
+        }
+    }
+    let count =
+        u16::from_le_bytes(b.get(at..at + 2).ok_or_else(fail)?.try_into().unwrap()) as usize;
+    at += 2;
+    if count > 256 {
+        return Err(fail());
+    }
+    let mut owners = Vec::with_capacity(count);
+    let mut paths = std::collections::HashSet::new();
+    for _ in 0..count {
+        let app = row_string(b, &mut at)?;
+        if app.is_empty()
+            || !paths.insert(app.to_ascii_lowercase())
+            || !rows.iter().any(|r| {
+                r.app.eq_ignore_ascii_case(&app)
+                    && (r.group.starts_with("fluorite-managed-")
+                        || r.name.starts_with("fluorite-managed-"))
+            })
+        {
+            return Err(fail());
+        }
+        let block = match b.get(at).ok_or_else(fail)? {
+            255 => None,
+            m if *m <= 3 => Some(DirectionalBlock {
+                inbound: *m & 1 != 0,
+                outbound: *m & 2 != 0,
+            }),
+            _ => return Err(fail()),
+        };
+        at += 1;
+        owners.push(CachedOwnerProof { app, block });
+    }
+    if at != b.len() {
+        return Err(fail());
+    }
+    Ok(CachedPolicySnapshot {
+        generation,
+        age,
+        rows,
+        proofs,
+        profile,
+        owners,
+    })
+}
 fn full_block_proofs_with(
     rows: &[RuleRow],
     send: impl Fn(&[u8]) -> io::Result<Vec<u8>>,
@@ -968,6 +1181,68 @@ mod full_block_tests {
             full_block_proofs_with(&vec![sample(); 9], |_| panic!("over limit must not send"))
                 .is_err()
         );
+    }
+    #[test]
+    fn policy_cache_wire_checks_generation_age_and_complete_payload() {
+        let mut payload = Vec::new();
+        payload.extend(6u32.to_le_bytes());
+        payload.extend([1, 0]);
+        payload.extend(0u32.to_le_bytes());
+        payload.extend(6u32.to_le_bytes());
+        payload.extend(0u32.to_le_bytes()); // rule count
+        payload.extend(2u32.to_le_bytes());
+        payload.extend([0, 0]); // proof payload
+        payload.extend(0u16.to_le_bytes()); // owners
+        let token = [4u8; 16];
+        let mut first = vec![1];
+        first.extend(token);
+        first.extend(500u32.to_le_bytes());
+        first.extend((payload.len() as u32).to_le_bytes());
+        first.extend(0u32.to_le_bytes());
+        first.extend(&payload);
+        let result = cached_policy_snapshot_with(None, |kind, b| {
+            assert_eq!(kind, 26);
+            assert!(b.is_empty());
+            Ok(first.clone())
+        })
+        .unwrap();
+        let CachedPolicyRead::Ready(s) = result else {
+            panic!("missing snapshot");
+        };
+        assert_eq!(s.generation, token);
+        assert_eq!(s.profile.active, 6);
+        assert_eq!(s.profile.default_allow, [0, 6]);
+        assert!(s.rows.is_empty());
+        assert!(s.age >= std::time::Duration::from_millis(500));
+        let unchanged = [&[2u8][..], &token, &600u32.to_le_bytes()].concat();
+        assert!(matches!(
+            cached_policy_snapshot_with(Some(token), |kind, b| {
+                assert_eq!(kind, 26);
+                assert_eq!(b, &token);
+                Ok(unchanged.clone())
+            })
+            .unwrap(),
+            CachedPolicyRead::Unchanged { .. }
+        ));
+        assert!(cached_policy_snapshot_with(Some([9; 16]), |_, _| Ok(unchanged.clone())).is_err());
+        assert!(matches!(
+            cached_policy_snapshot_with(None, |_, _| Ok(vec![0])).unwrap(),
+            CachedPolicyRead::Pending
+        ));
+        let mut old = first.clone();
+        old[17..21].copy_from_slice(&45000u32.to_le_bytes());
+        assert!(matches!(
+            cached_policy_snapshot_with(None, |_, _| Ok(old.clone())).unwrap(),
+            CachedPolicyRead::Pending
+        ));
+        for n in 0..first.len() {
+            assert!(cached_policy_snapshot_with(None, |_, _| Ok(first[..n].to_vec())).is_err());
+        }
+        let mut bad = first.clone();
+        bad[21..25].copy_from_slice(&((POLICY_CACHE_BYTES + 1) as u32).to_le_bytes());
+        assert!(cached_policy_snapshot_with(None, |_, _| Ok(bad.clone())).is_err());
+        payload[4] = 2;
+        assert!(decode_cached_policy(token, std::time::Duration::ZERO, &payload).is_err());
     }
     #[test]
     fn async_bulk_wrapper_checks_token_and_only_legacy_error_falls_back() {

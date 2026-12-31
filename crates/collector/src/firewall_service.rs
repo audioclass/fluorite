@@ -76,6 +76,7 @@ fn run(h: SERVICE_STATUS_HANDLE, c: &Config) -> io::Result<()> {
     service_security::firewall_binary(&sid, &c.operator)?;
     service_security::grant_process_pin(&c.operator)?;
     firewall::probe()?;
+    let cache = crate::firewall_policy::PolicyCache::new(c.install.clone())?;
     let mut bulk = crate::firewall_policy::BulkProofJob::default();
     let mut rules = crate::firewall_policy::RuleCache::default();
     pipe::firewall_serve(
@@ -83,8 +84,34 @@ fn run(h: SERVICE_STATUS_HANDLE, c: &Config) -> io::Result<()> {
         &c.operator,
         &sid,
         &STOP,
-        || report(h, SERVICE_RUNNING, 0),
+        || {
+            report(h, SERVICE_RUNNING, 0)?;
+            cache.activate();
+            Ok(())
+        },
         |kind, body| {
+            // Cached generations are independent of legacy inventory paging.
+            // A write guard stops publication until the native edit is done.
+            let _cache_mutation = if matches!(kind, 2 | 3 | 6 | 7 | 17 | 18 | 19 | 20) {
+                Some(cache.mutation())
+            } else {
+                None
+            };
+            #[cfg(feature = "lab-wfp")]
+            let _cache_lab_mutation = if matches!(kind, 9 | 10) {
+                Some(cache.mutation())
+            } else {
+                None
+            };
+            if kind == 5 {
+                cache.invalidate();
+            }
+            if kind == 26 {
+                return cache.page(body, false);
+            }
+            if kind == 27 {
+                return cache.page(body, true);
+            }
             bulk.expire();
             // Any policy mutation, or a new inventory/review generation, makes
             // an outstanding proof snapshot stale. Never return it afterward.

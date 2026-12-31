@@ -1327,7 +1327,44 @@ fn candidate_proof(
         },
     )
 }
+struct NativePolicyRead {
+    rows: Vec<Vec<u8>>,
+    proofs: Vec<BulkProofRow>,
+    owner_paths: Vec<String>,
+}
 fn read_bulk_snapshot(deadline: Instant) -> io::Result<Vec<BulkProofRow>> {
+    Ok(read_native_policy(deadline, false)?.proofs)
+}
+fn encode_effective_row(
+    row: &IWbemClassObject,
+    id: &str,
+    app: &str,
+    package: &str,
+) -> io::Result<Vec<u8>> {
+    let mut b = Vec::new();
+    for field in [
+        w!("PolicyStoreSourceType"),
+        w!("Enabled"),
+        w!("Direction"),
+        w!("Action"),
+        w!("Profiles"),
+    ] {
+        b.extend(number(row, field)?.to_le_bytes());
+    }
+    b.push(0); // effective policy is always read-only
+    for field in [
+        id,
+        &nullable_string(row, w!("DisplayName"))?,
+        &nullable_string(row, w!("PolicyStoreSource"))?,
+        &nullable_string(row, w!("RuleGroup"))?,
+        app,
+        package,
+    ] {
+        encode_string(&mut b, field)?;
+    }
+    Ok(b)
+}
+fn read_native_policy(deadline: Instant, compact: bool) -> io::Result<NativePolicyRead> {
     let invalid = || io::Error::other("Incomplete bulk policy snapshot");
     let session = Session::store("ActiveStore", true)?;
     let mut app_map = HashMap::new();
@@ -1339,7 +1376,10 @@ fn read_bulk_snapshot(deadline: Instant) -> io::Result<Vec<BulkProofRow>> {
             if app_map
                 .insert(
                     string(&row, w!("InstanceID"))?,
-                    nullable_string(&row, w!("AppPath"))?,
+                    (
+                        nullable_string(&row, w!("AppPath"))?,
+                        nullable_string(&row, w!("Package"))?,
+                    ),
                 )
                 .is_some()
             {
@@ -1352,6 +1392,9 @@ fn read_bulk_snapshot(deadline: Instant) -> io::Result<Vec<BulkProofRow>> {
     let mut all = HashSet::new();
     let mut ids = HashSet::new();
     let mut candidates = HashMap::<ReferenceKey, CandidateScope>::new();
+    let mut inventory = Vec::new();
+    let mut inventory_bytes = 0usize;
+    let mut owner_paths = HashMap::<String, String>::new();
     session.visit_rows(
         "SELECT * FROM MSFT_NetFirewallRule",
         BULK_RULE_CAP,
@@ -1371,7 +1414,29 @@ fn read_bulk_snapshot(deadline: Instant) -> io::Result<Vec<BulkProofRow>> {
             if !server.eq_ignore_ascii_case(local_server) || !all.insert(key.clone()) {
                 return Err(invalid());
             }
-            let app = app_map.remove(&id).ok_or_else(invalid)?;
+            let (app, package) = app_map.remove(&id).ok_or_else(invalid)?;
+            if compact {
+                let b = encode_effective_row(&row, &id, &app, &package)?;
+                inventory_bytes = inventory_bytes
+                    .checked_add(b.len() + 4)
+                    .ok_or_else(invalid)?;
+                if inventory_bytes > MAX_POLICY_BYTES {
+                    return Err(io::Error::other("Policy inventory exceeds cache size cap"));
+                }
+                let marker = nullable_string(&row, w!("RuleGroup"))?
+                    .starts_with("fluorite-managed-")
+                    || nullable_string(&row, w!("DisplayName"))?.starts_with("fluorite-managed-");
+                if marker && crate::firewall::path(&app).is_ok() {
+                    owner_paths
+                        .entry(app.to_ascii_lowercase())
+                        .or_insert_with(|| app.clone());
+                    if owner_paths.len() > BULK_CANDIDATE_CAP {
+                        return Err(io::Error::other("Policy owner candidate cap"));
+                    }
+                }
+                inventory.push(b);
+            }
+
             if number(&row, w!("Enabled"))? != 1
                 || number(&row, w!("Action"))? != 4
                 || crate::firewall::path(&app).is_err()
@@ -1415,7 +1480,11 @@ fn read_bulk_snapshot(deadline: Instant) -> io::Result<Vec<BulkProofRow>> {
     }
     if candidates.is_empty() {
         time_check(deadline)?;
-        return Ok(Vec::new());
+        return Ok(NativePolicyRead {
+            rows: inventory,
+            proofs: Vec::new(),
+            owner_paths: owner_paths.into_values().collect(),
+        });
     }
     let local_server = local_server.ok_or_else(invalid)?;
     // The documented base association supplies exact native relationships;
@@ -1462,7 +1531,11 @@ fn read_bulk_snapshot(deadline: Instant) -> io::Result<Vec<BulkProofRow>> {
         });
     }
     result.sort_unstable_by(|a, b| a.selector.id.cmp(&b.selector.id));
-    Ok(result)
+    Ok(NativePolicyRead {
+        rows: inventory,
+        proofs: result,
+        owner_paths: owner_paths.into_values().collect(),
+    })
 }
 fn encode_bulk_rows(rows: &[BulkProofRow]) -> io::Result<Vec<u8>> {
     if rows.len() > BULK_CANDIDATE_CAP {
@@ -1679,6 +1752,304 @@ impl BulkProofJob {
 impl Drop for BulkProofJob {
     fn drop(&mut self) {
         self.invalidate();
+    }
+}
+const CACHE_SOFT: Duration = Duration::from_secs(30);
+const CACHE_HARD: Duration = Duration::from_secs(45);
+const CACHE_RETRY: Duration = Duration::from_secs(8);
+const CACHE_PAGE: usize = 192 * 1024;
+const CACHE_BYTES: usize = 2 * 1024 * 1024;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CachedProfile {
+    active: u32,
+    all_enabled: bool,
+    block_all_inbound: bool,
+    default_allow: [u32; 2],
+}
+fn read_profile() -> io::Result<CachedProfile> {
+    use windows::Win32::{Foundation::VARIANT_TRUE, NetworkManagement::WindowsFirewall::*};
+    let _apartment = Apartment::new()?;
+    let policy: INetFwPolicy2 =
+        unsafe { CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER) }.map_err(err)?;
+    let active = u32::try_from(unsafe { policy.CurrentProfileTypes() }.map_err(err)?)
+        .map_err(|_| io::Error::other("Unsupported active profile"))?;
+    if !(1..=7).contains(&active) {
+        return Err(io::Error::other("Unsupported active profile"));
+    }
+    let mut p = CachedProfile {
+        active,
+        all_enabled: true,
+        block_all_inbound: false,
+        default_allow: [0; 2],
+    };
+    for mask in [1, 2, 4] {
+        if active & mask == 0 {
+            continue;
+        }
+        let profile = NET_FW_PROFILE_TYPE2(mask as i32);
+        p.all_enabled &=
+            unsafe { policy.get_FirewallEnabled(profile) }.map_err(err)? == VARIANT_TRUE;
+        p.block_all_inbound |=
+            unsafe { policy.get_BlockAllInboundTraffic(profile) }.map_err(err)? == VARIANT_TRUE;
+        for (i, action) in [
+            unsafe { policy.get_DefaultInboundAction(profile) }.map_err(err)?,
+            unsafe { policy.get_DefaultOutboundAction(profile) }.map_err(err)?,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if action == NET_FW_ACTION_ALLOW {
+                p.default_allow[i] |= mask;
+            } else if action != NET_FW_ACTION_BLOCK {
+                return Err(io::Error::other("Unsupported firewall profile action"));
+            }
+        }
+    }
+    Ok(p)
+}
+fn build_policy_cache(install: &str, deadline: Instant) -> io::Result<Vec<u8>> {
+    let profile = read_profile()?;
+    let NativePolicyRead {
+        rows,
+        proofs,
+        owner_paths,
+    } = read_native_policy(deadline, true)?;
+    let mut owners = Vec::with_capacity(owner_paths.len());
+    for app in owner_paths {
+        time_check(deadline)?;
+        // Existing exact native ownership proof, read-only operation 16.
+        let mask = crate::firewall::apply_direction(install, 16, app.as_bytes()).ok();
+        owners.push((app, mask));
+    }
+    time_check(deadline)?;
+    if read_profile()? != profile {
+        return Err(io::Error::other("Firewall profile changed during snapshot"));
+    }
+    let mut b = Vec::new();
+    b.extend(profile.active.to_le_bytes());
+    b.push(u8::from(profile.all_enabled));
+    b.push(u8::from(profile.block_all_inbound));
+    for v in profile.default_allow {
+        b.extend(v.to_le_bytes());
+    }
+    b.extend((rows.len() as u32).to_le_bytes());
+    for r in rows {
+        b.extend((r.len() as u32).to_le_bytes());
+        b.extend(r);
+        if b.len() > CACHE_BYTES {
+            return Err(io::Error::other("Policy cache size limit"));
+        }
+    }
+    let proofs = encode_bulk_rows(&proofs)?;
+    b.extend((proofs.len() as u32).to_le_bytes());
+    b.extend(proofs);
+    b.extend((owners.len() as u16).to_le_bytes());
+    for (app, mask) in owners {
+        encode_string(&mut b, &app)?;
+        b.push(mask.filter(|v| *v <= 3).unwrap_or(255));
+    }
+    if b.len() > CACHE_BYTES {
+        return Err(io::Error::other("Policy cache size limit"));
+    }
+    time_check(deadline)?;
+    Ok(b)
+}
+struct CachedGeneration {
+    token: [u8; 16],
+    started: Instant,
+    bytes: Vec<u8>,
+}
+#[derive(Default)]
+struct CacheState {
+    active: bool,
+    stop: bool,
+    epoch: u64,
+    suspended: usize,
+    snapshot: Option<CachedGeneration>,
+    retry_at: Option<Instant>,
+}
+type SharedCache = Arc<(Mutex<CacheState>, Condvar)>;
+pub(crate) struct PolicyCache {
+    shared: SharedCache,
+}
+pub(crate) struct CacheMutation {
+    shared: SharedCache,
+}
+impl Drop for CacheMutation {
+    fn drop(&mut self) {
+        let (lock, wake) = &*self.shared;
+        if let Ok(mut s) = lock.lock() {
+            s.suspended = s.suspended.saturating_sub(1);
+            s.retry_at = None;
+            wake.notify_all();
+        }
+    }
+}
+impl PolicyCache {
+    pub(crate) fn new(install: String) -> io::Result<Self> {
+        let shared = Arc::new((Mutex::new(CacheState::default()), Condvar::new()));
+        let worker = Arc::clone(&shared);
+        std::thread::Builder::new()
+            .name("firewall-cache".into())
+            .spawn(move || {
+                policy_cache_worker(worker, move |deadline| {
+                    build_policy_cache(&install, deadline)
+                })
+            })?;
+        Ok(Self { shared })
+    }
+    pub(crate) fn activate(&self) {
+        let (lock, wake) = &*self.shared;
+        if let Ok(mut s) = lock.lock() {
+            s.active = true;
+            wake.notify_all();
+        }
+    }
+    pub(crate) fn invalidate(&self) {
+        let (lock, wake) = &*self.shared;
+        if let Ok(mut s) = lock.lock() {
+            s.epoch = s.epoch.wrapping_add(1);
+            s.snapshot = None;
+            s.retry_at = None;
+            wake.notify_all();
+        }
+    }
+    pub(crate) fn mutation(&self) -> CacheMutation {
+        let (lock, wake) = &*self.shared;
+        if let Ok(mut s) = lock.lock() {
+            s.epoch = s.epoch.wrapping_add(1);
+            s.snapshot = None;
+            s.suspended += 1;
+            s.retry_at = None;
+            wake.notify_all();
+        }
+        CacheMutation {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+    pub(crate) fn page(&self, body: &[u8], next: bool) -> io::Result<Vec<u8>> {
+        if (!next && !matches!(body.len(), 0 | 16)) || (next && body.len() != 20) {
+            return Err(io::Error::other("Invalid policy cache page"));
+        }
+        let (lock, _) = &*self.shared;
+        let s = lock
+            .lock()
+            .map_err(|_| io::Error::other("Policy cache unavailable"))?;
+        let Some(snapshot) = s
+            .snapshot
+            .as_ref()
+            .filter(|g| g.started.elapsed() < CACHE_HARD)
+        else {
+            return Ok(vec![0]);
+        };
+        let age = snapshot.started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        if !next && body == snapshot.token {
+            let mut b = vec![2];
+            b.extend(snapshot.token);
+            b.extend(age.to_le_bytes());
+            return Ok(b);
+        }
+        let offset = if next {
+            if body[..16] != snapshot.token {
+                return Err(io::Error::other("Policy cache generation changed"));
+            }
+            u32::from_le_bytes(body[16..].try_into().unwrap()) as usize
+        } else {
+            0
+        };
+        if offset >= snapshot.bytes.len() || offset % CACHE_PAGE != 0 {
+            return Err(io::Error::other("Invalid policy cache offset"));
+        }
+        let end = (offset + CACHE_PAGE).min(snapshot.bytes.len());
+        let mut b = vec![1];
+        b.extend(snapshot.token);
+        b.extend(age.to_le_bytes());
+        b.extend((snapshot.bytes.len() as u32).to_le_bytes());
+        b.extend((offset as u32).to_le_bytes());
+        b.extend(&snapshot.bytes[offset..end]);
+        Ok(b)
+    }
+}
+impl Drop for PolicyCache {
+    fn drop(&mut self) {
+        let (lock, wake) = &*self.shared;
+        if let Ok(mut s) = lock.lock() {
+            s.stop = true;
+            s.snapshot = None;
+            wake.notify_all();
+        }
+    }
+}
+fn policy_cache_worker(shared: SharedCache, build: impl Fn(Instant) -> io::Result<Vec<u8>>) {
+    let (lock, wake) = &*shared;
+    loop {
+        let Ok(mut s) = lock.lock() else {
+            return;
+        };
+        loop {
+            if s.stop {
+                return;
+            }
+            if !s.active || s.suspended > 0 {
+                let Ok(next) = wake.wait(s) else {
+                    return;
+                };
+                s = next;
+                continue;
+            }
+            let now = Instant::now();
+            let due = s
+                .retry_at
+                .or_else(|| s.snapshot.as_ref().map(|g| g.started + CACHE_SOFT))
+                .unwrap_or(now);
+            if due > now {
+                let Ok((next, _)) = wake.wait_timeout(s, due - now) else {
+                    return;
+                };
+                s = next;
+                continue;
+            }
+            break;
+        }
+        let epoch = s.epoch;
+        drop(s);
+        let started = Instant::now();
+        let result = if let Some(permit) = ProofPermit::acquire(&PROOF_SLOTS) {
+            let data = build(started + BULK_ASYNC_LIMIT).and_then(|bytes| {
+                Ok(CachedGeneration {
+                    token: bulk_token()?,
+                    started,
+                    bytes,
+                })
+            });
+            drop(permit);
+            data
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Native policy provider busy",
+            ))
+        };
+        let Ok(mut s) = lock.lock() else {
+            return;
+        };
+        if s.stop {
+            return;
+        }
+        // Mutation/review invalidation or a suspended write discards any
+        // generation started earlier. Never publish a pre-edit snapshot.
+        if s.epoch != epoch || s.suspended > 0 {
+            continue;
+        }
+        match result {
+            Ok(g) if g.started.elapsed() < CACHE_HARD => {
+                s.snapshot = Some(g);
+                s.retry_at = None;
+            }
+            _ => {
+                s.retry_at = Some(Instant::now() + CACHE_RETRY);
+            }
+        }
     }
 }
 #[cfg(test)]
@@ -1916,6 +2287,131 @@ mod full_block_tests {
         assert_ne!(key(a), key(&a.replace("four", "five")));
         assert_ne!(key(a), key(&a.replace("ANVIL", "remote")));
         assert!(key(&format!("{a},Other=\"x\"")).is_none());
+    }
+    #[test]
+    fn cache_pages_are_generation_bound_and_expire() {
+        let shared = Arc::new((Mutex::new(CacheState::default()), Condvar::new()));
+        let cache = PolicyCache {
+            shared: shared.clone(),
+        };
+        assert_eq!(cache.page(&[], false).unwrap(), [0]);
+        {
+            let mut s = shared.0.lock().unwrap();
+            s.snapshot = Some(CachedGeneration {
+                token: [7; 16],
+                started: Instant::now(),
+                bytes: vec![9; CACHE_PAGE + 7],
+            });
+        }
+        let page = cache.page(&[], false).unwrap();
+        assert_eq!(page[0], 1);
+        assert_eq!(&page[1..17], &[7; 16]);
+        assert_eq!(page.len(), 29 + CACHE_PAGE);
+        assert_eq!(cache.page(&[7; 16], false).unwrap().len(), 21);
+        assert_eq!(cache.page(&[7; 16], false).unwrap()[0], 2);
+        let mut second = vec![7; 16];
+        second.extend((CACHE_PAGE as u32).to_le_bytes());
+        assert_eq!(&cache.page(&second, true).unwrap()[29..], &[9; 7]);
+        second[0] = 8;
+        assert!(cache.page(&second, true).is_err());
+        assert!(cache.page(&[0; 15], false).is_err());
+        shared.0.lock().unwrap().snapshot.as_mut().unwrap().started = Instant::now() - CACHE_HARD;
+        assert_eq!(cache.page(&[7; 16], false).unwrap(), [0]);
+        cache.invalidate();
+        assert!(shared.0.lock().unwrap().snapshot.is_none());
+    }
+    #[test]
+    fn cache_does_not_publish_pre_mutation_generation() {
+        let shared = Arc::new((Mutex::new(CacheState::default()), Condvar::new()));
+        let cache = PolicyCache {
+            shared: shared.clone(),
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let worker = shared.clone();
+        let thread = std::thread::spawn(move || {
+            policy_cache_worker(worker, move |_| {
+                let n = counted.fetch_add(1, Ordering::AcqRel) + 1;
+                if n == 1 {
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                Ok(vec![n as u8])
+            })
+        });
+        cache.activate();
+        let start = Instant::now();
+        while calls.load(Ordering::Acquire) == 0 {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let write = cache.mutation();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(cache.page(&[], false).unwrap(), [0]);
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        drop(write);
+        let start = Instant::now();
+        loop {
+            let b = cache.page(&[], false).unwrap();
+            if b[0] == 1 {
+                assert_eq!(b[29], 2);
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(cache);
+        thread.join().unwrap();
+    }
+    #[test]
+    #[ignore = "Read-only native prewarmed cache latency and footprint"]
+    fn native_prewarmed_cache_read_only() {
+        // Same read-only native cache worker as installed service. This
+        // fixture has no managed paths on ANVIL; use an explicit install ID
+        // only if testing existing managed ownership.
+        let install = std::env::var("FLUORITE_CACHE_INSTALL_ID")
+            .unwrap_or_else(|_| "00000000-0000-4000-8000-000000000000".into());
+        let start = Instant::now();
+        let cache = PolicyCache::new(install).unwrap();
+        cache.activate();
+        let first = loop {
+            let b = cache.page(&[], false).unwrap();
+            if b[0] == 1 {
+                break b;
+            }
+            assert!(start.elapsed() < Duration::from_secs(15));
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let elapsed = start.elapsed();
+        let total = u32::from_le_bytes(first[21..25].try_into().unwrap());
+        println!("cache_prewarm_ms={} bytes={total}", elapsed.as_millis());
+        let token: [u8; 16] = first[1..17].try_into().unwrap();
+        let t = Instant::now();
+        for _ in 0..1000 {
+            assert_eq!(cache.page(&token, false).unwrap()[0], 2);
+        }
+        println!(
+            "1000 cache unchanged reads total_us={}",
+            t.elapsed().as_micros()
+        );
+        crate::metrics::print(elapsed).unwrap();
+        let seconds = std::env::var("FLUORITE_CACHE_TEST_SECONDS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0)
+            .min(300);
+        if seconds > 0 {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(seconds) {
+                std::thread::sleep(Duration::from_secs(5));
+                let page = cache.page(&[], false).unwrap();
+                println!(
+                    "cached state={} elapsed_s={}",
+                    page[0],
+                    t.elapsed().as_secs()
+                );
+            }
+            crate::metrics::print(start.elapsed()).unwrap();
+        }
     }
     #[test]
     fn async_bulk_tokens_are_single_use_and_cancelled_on_invalidation() {
