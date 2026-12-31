@@ -346,7 +346,19 @@ pub(crate) fn query_named(
     kind: u8,
     body: &[u8],
 ) -> io::Result<Vec<u8>> {
-    let h = open(name, pid)?;
+    // The server retains one protected pipe instance. Its acknowledgement may
+    // arrive just before it disconnects the previous client; wait only for busy,
+    // not permission failures or an unexpected server identity.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let h = loop {
+        match open(name, pid) {
+            Ok(h) => break h,
+            Err(e) if e.raw_os_error() == Some(231) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => return Err(e),
+        }
+    };
     verify()?;
     let (code, response) = exchange(&h, &protocol::frame(kind, body, protocol::REQUEST_MAX)?)?;
     if code != 0 {

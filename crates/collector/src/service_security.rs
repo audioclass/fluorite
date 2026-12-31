@@ -131,12 +131,12 @@ fn account_sid(account: &str) -> io::Result<Vec<usize>> {
     Ok(sid)
 }
 pub fn service_identity() -> io::Result<String> {
-    identity_for(SERVICE_ACCOUNT, LOCAL_SERVICE)
+    identity_for(SERVICE_ACCOUNT, LOCAL_SERVICE, true)
 }
 pub fn firewall_identity() -> io::Result<String> {
-    identity_for(r"NT SERVICE\fluorite-firewall", SYSTEM)
+    identity_for(r"NT SERVICE\fluorite-firewall", SYSTEM, false)
 }
-fn identity_for(account: &str, expected: &str) -> io::Result<String> {
+fn identity_for(account: &str, expected: &str, restricted: bool) -> io::Result<String> {
     if crate::pipe::own_sid()? != expected {
         return Err(io::Error::other(
             "Service is not running under its configured principal",
@@ -166,8 +166,10 @@ fn identity_for(account: &str, expected: &str) -> io::Result<String> {
         )
     })?;
     let token = Kernel(token);
-    if unsafe { Security::IsTokenRestricted(token.0) } == 0 {
-        return Err(io::Error::other("Service SID must be restricted"));
+    if (unsafe { Security::IsTokenRestricted(token.0) } != 0) != restricted {
+        return Err(io::Error::other(
+            "Unexpected service token restriction mode",
+        ));
     }
     let owner = TOKEN_OWNER { Owner: raw };
     check(unsafe {
@@ -180,6 +182,138 @@ fn identity_for(account: &str, expected: &str) -> io::Result<String> {
     })?;
     Ok(service)
 }
+/// Allow the configured operator to pin *this process* across SCM/PID
+/// queries. Grant limited information and synchronize only, not read memory,
+/// terminate, duplicate handles, write DACL or any service control right.
+pub fn grant_process_pin(operator: &str) -> io::Result<()> {
+    use windows_sys::Win32::Security::Authorization::{
+        EXPLICIT_ACCESS_W, GRANT_ACCESS, GetSecurityInfo, SE_KERNEL_OBJECT, SetEntriesInAclW,
+        SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
+    };
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    };
+    const MASK: u32 = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+    let operator = operator_sid(operator)?;
+    let mut raw = ptr::null_mut();
+    check(unsafe { ConvertStringSidToSidW(wide(operator.as_ref()).as_ptr(), &mut raw) })?;
+    let _sid = Local(raw.cast());
+    let process = unsafe { GetCurrentProcess() };
+    let mut dacl: *mut ACL = ptr::null_mut();
+    let mut sd = ptr::null_mut();
+    let r = unsafe {
+        GetSecurityInfo(
+            process,
+            SE_KERNEL_OBJECT,
+            Security::DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut dacl,
+            ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::from_raw_os_error(r as i32));
+    }
+    let _sd = Local(sd.cast());
+    if dacl.is_null() {
+        return Err(io::Error::other("Process has no protected DACL"));
+    }
+    // Refuse to normalize or enlarge any preexisting operator access.
+    let check_operator = |acl: *mut ACL, required: bool| -> io::Result<()> {
+        let count = unsafe { (*acl).AceCount };
+        if count == 0 || count > 128 {
+            return Err(io::Error::other("Unexpected process DACL size"));
+        }
+        let mut found = 0;
+        for i in 0..u32::from(count) {
+            let mut entry = ptr::null_mut();
+            check(unsafe { Security::GetAce(acl, i, &mut entry) })?;
+            let head = unsafe { &*entry.cast::<ACE_HEADER>() };
+            if head.AceType != 0 || usize::from(head.AceSize) < size_of::<ACCESS_ALLOWED_ACE>() {
+                continue;
+            }
+            let entry = entry.cast::<ACCESS_ALLOWED_ACE>();
+            if sid_text(unsafe { (&raw mut (*entry).SidStart).cast() })? == operator {
+                found += 1;
+                if unsafe { (*entry).Mask } & !MASK != 0 {
+                    return Err(io::Error::other(
+                        "Operator process ACE exceeds limited pin rights",
+                    ));
+                }
+                if required && unsafe { (*entry).Mask } != MASK {
+                    return Err(io::Error::other("Missing exact process pin rights"));
+                }
+            }
+        }
+        if required && found != 1 {
+            return Err(io::Error::other("Expected one exact operator process ACE"));
+        }
+        Ok(())
+    };
+    check_operator(dacl, false)?;
+    let entry = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: MASK,
+        grfAccessMode: GRANT_ACCESS,
+        grfInheritance: 0,
+        Trustee: TRUSTEE_W {
+            pMultipleTrustee: ptr::null_mut(),
+            MultipleTrusteeOperation: 0,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_USER,
+            ptstrName: raw.cast(),
+        },
+    };
+    let mut new_acl = ptr::null_mut();
+    let r = unsafe { SetEntriesInAclW(1, &entry, dacl, &mut new_acl) };
+    if r != 0 {
+        return Err(io::Error::from_raw_os_error(r as i32));
+    }
+    let _new = Local(new_acl.cast());
+    if new_acl.is_null() {
+        return Err(io::Error::other("Process ACL construction returned null"));
+    }
+    check_operator(new_acl, true)?;
+    let r = unsafe {
+        SetSecurityInfo(
+            process,
+            SE_KERNEL_OBJECT,
+            Security::DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            new_acl,
+            ptr::null(),
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::from_raw_os_error(r as i32));
+    }
+    // Read back the actual descriptor, not just the staged ACL.
+    let mut actual = ptr::null_mut();
+    let mut descriptor = ptr::null_mut();
+    let r = unsafe {
+        GetSecurityInfo(
+            process,
+            SE_KERNEL_OBJECT,
+            Security::DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut actual,
+            ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::from_raw_os_error(r as i32));
+    }
+    let _descriptor = Local(descriptor.cast());
+    if actual.is_null() {
+        return Err(io::Error::other("No process DACL after update"));
+    }
+    check_operator(actual, true)
+}
+
 fn known_folder(id: &windows_sys::core::GUID) -> io::Result<PathBuf> {
     let mut text = ptr::null_mut();
     let hr = unsafe { SHGetKnownFolderPath(id, 0, ptr::null_mut(), &mut text) };

@@ -74,6 +74,7 @@ fn run(h: SERVICE_STATUS_HANDLE, c: &Config) -> io::Result<()> {
     report(h, SERVICE_START_PENDING, 0)?;
     let sid = service_security::firewall_identity()?;
     service_security::firewall_binary(&sid, &c.operator)?;
+    service_security::grant_process_pin(&c.operator)?;
     firewall::probe()?;
     pipe::firewall_serve(
         PIPE,
