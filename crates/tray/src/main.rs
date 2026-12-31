@@ -20,6 +20,7 @@ const CALLBACK: u32 = WM_APP + 8;
 const KEY_SELECT: u32 = NIN_SELECT | 1;
 const OPEN: u32 = 1;
 const EXIT: u32 = 2;
+const OPEN_COMPAT: u32 = 3;
 const ID: u32 = 1;
 const RETRY: usize = 1;
 thread_local! {
@@ -74,7 +75,7 @@ impl Tray {
             }
         }
     }
-    fn open(&mut self) -> io::Result<()> {
+    fn open(&mut self, compatibility: bool) -> io::Result<()> {
         if let Some(child) = &mut self.child
             && child.try_wait()?.is_none()
         {
@@ -83,15 +84,16 @@ impl Tray {
             }
             return Ok(());
         }
-        self.child = Some(
-            Command::new(&self.target)
-                .current_dir(
-                    self.target
-                        .parent()
-                        .ok_or_else(|| io::Error::other("Missing UI directory"))?,
-                )
-                .spawn()?,
+        let mut command = Command::new(&self.target);
+        command.current_dir(
+            self.target
+                .parent()
+                .ok_or_else(|| io::Error::other("Missing UI directory"))?,
         );
+        if compatibility {
+            command.arg("--dx12");
+        }
+        self.child = Some(command.spawn()?);
         Ok(())
     }
     fn menu(&mut self) -> u32 {
@@ -101,8 +103,10 @@ impl Tray {
                 return 0;
             }
             let open = wide("Open fluorite");
+            let compat = wide("Open in compatibility mode");
             let exit = wide("Exit tray (keep monitoring)");
             AppendMenuW(menu, MF_STRING, OPEN as usize, open.as_ptr());
+            AppendMenuW(menu, MF_STRING, OPEN_COMPAT as usize, compat.as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
             AppendMenuW(menu, MF_STRING, EXIT as usize, exit.as_ptr());
             SetForegroundWindow(self.hwnd);
@@ -180,7 +184,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         let Some(t) = s.as_mut() else {
             return false;
         };
-        if msg == t.restart || (msg == WM_TIMER && w == RETRY) {
+        if (t.restart != 0 && msg == t.restart) || (msg == WM_TIMER && w == RETRY) {
             t.add();
             return true;
         }
@@ -192,8 +196,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 _ => 0,
             };
             match action {
-                OPEN => {
-                    if let Err(e) = t.open() {
+                OPEN | OPEN_COMPAT => {
+                    if let Err(e) = t.open(action == OPEN_COMPAT) {
                         error = Some(e);
                     }
                 }

@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod gl_probe;
 use eframe::egui::{self, Color32, FontId, RichText, Stroke, Vec2};
 use fluorite_ipc::model::{self, AppRow, AppSelector, Apps, Graph, LiveState, Point};
 use std::{
@@ -775,9 +776,17 @@ impl eframe::App for Fluorite {
     }
 }
 fn run_ui() -> eframe::Result<()> {
-    let demo = std::env::args().any(|a| a == "--demo");
+    let args: Vec<String> = std::env::args().collect();
+    let demo = args.iter().any(|a| a == "--demo");
+    let dx12 = args.iter().any(|a| a == "--dx12") || !gl_probe::available();
+    let renderer = if dx12 {
+        eframe::Renderer::Wgpu
+    } else {
+        eframe::Renderer::Glow
+    };
+    eprintln!("Renderer: {}", if dx12 { "Direct3D 12" } else { "OpenGL" });
 
-    // Only Direct3D 12 is compiled on Windows. Prefer a low-power hardware
+    // Compatibility renderer: Prefer a low-power hardware
     // adapter; Windows' WARP CPU adapter is eligible if no hardware can
     // present. We use the OS shader compiler, without extra DXC DLLs.
     let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
@@ -788,6 +797,14 @@ fn run_ui() -> eframe::Result<()> {
         .dx12
         .shader_compiler = wgpu::Dx12Compiler::Fxc;
     setup.power_preference = wgpu::PowerPreference::LowPower;
+    // This is a tiny dashboard, not a game. Keep egui's tested device
+    // requirements but request the allocator's memory-oriented block sizes.
+    let original = std::sync::Arc::clone(&setup.device_descriptor);
+    setup.device_descriptor = std::sync::Arc::new(move |adapter| {
+        let mut desc = original(adapter);
+        desc.memory_hints = wgpu::MemoryHints::MemoryUsage;
+        desc
+    });
     setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters, surface| {
         adapters
             .iter()
@@ -813,7 +830,7 @@ fn run_ui() -> eframe::Result<()> {
             viewport: egui::ViewportBuilder::default()
                 .with_inner_size([1180.0, 820.0])
                 .with_min_inner_size([850.0, 640.0]),
-            renderer: eframe::Renderer::Wgpu,
+            renderer,
             wgpu_options,
             ..Default::default()
         },
@@ -822,11 +839,22 @@ fn run_ui() -> eframe::Result<()> {
 }
 
 fn main() {
+    if std::env::args().any(|a| a == "--probe-renderer") {
+        println!(
+            "{}",
+            if gl_probe::available() {
+                "OpenGL"
+            } else {
+                "Direct3D 12"
+            }
+        );
+        return;
+    }
     if let Err(e) = run_ui() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
         let caption: Vec<u16> = "fluorite".encode_utf16().chain([0]).collect();
         let message: Vec<u16> = format!(
-            "Unable to open the fluorite window. Monitoring continues independently.\n\n{e}"
+            "Unable to open the fluorite window. Monitoring continues independently. Try the compatibility mode from the tray.\n\n{e}"
         )
         .encode_utf16()
         .chain([0])
