@@ -1086,14 +1086,42 @@ fn profile_edit_with(
 ) -> io::Result<RuleProfileReview> {
     profile_job_with(29, body, send, budget)
 }
+/// Permanently remove one exact reviewed local persistent rule. A successful
+/// return means the broker verified that the exact identity is absent.
+pub fn delete_rule(id: &str, token: &str, expected_raw: u32) -> io::Result<()> {
+    if expected_raw > 7 {
+        return Err(fail());
+    }
+    let result = profile_job_raw(
+        32,
+        format!("{id}\n{token}\n{expected_raw}").as_bytes(),
+        |kind, b| request(Endpoint::Firewall, kind, b),
+        std::time::Duration::from_secs(20),
+    )?;
+    if result == b"deleted" {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "Rule removal outcome unverified; refresh actual state",
+        ))
+    }
+}
 fn profile_job_with(
     start_kind: u8,
     body: &[u8],
     send: impl Fn(u8, &[u8]) -> io::Result<Vec<u8>>,
     budget: std::time::Duration,
 ) -> io::Result<RuleProfileReview> {
+    decode_profile_review(&profile_job_raw(start_kind, body, send, budget)?)
+}
+fn profile_job_raw(
+    start_kind: u8,
+    body: &[u8],
+    send: impl Fn(u8, &[u8]) -> io::Result<Vec<u8>>,
+    budget: std::time::Duration,
+) -> io::Result<Vec<u8>> {
     let deadline = std::time::Instant::now() + budget;
-    let editing = start_kind == 29;
+    let editing = matches!(start_kind, 29 | 32);
     let uncertain = || {
         io::Error::other(if editing {
             "Profile edit outcome unverified; refresh actual state before retry"
@@ -1135,7 +1163,7 @@ fn profile_job_with(
                 std::time::Duration::from_millis(100)
                     .min(deadline.saturating_duration_since(std::time::Instant::now())),
             ),
-            Some(1) => return decode_profile_review(&result[17..]).map_err(|_| uncertain()),
+            Some(1) if result.len() > 17 => return Ok(result[17..].to_vec()),
             Some(status @ (2 | 3)) if (18..=1617).contains(&result.len()) => {
                 let message = std::str::from_utf8(&result[17..]).map_err(|_| uncertain())?;
                 return Err(io::Error::other(if !editing {

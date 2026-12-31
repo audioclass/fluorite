@@ -99,6 +99,11 @@ fn run(h: SERVICE_STATUS_HANDLE, c: &Config) -> io::Result<()> {
             if kind == 31 {
                 return profile_edit.start_review(body);
             }
+            if kind == 32 {
+                bulk.invalidate();
+                rules.clear();
+                return profile_edit.start_delete(body, &cache, &STOP);
+            }
             if kind == 29 {
                 bulk.invalidate();
                 rules.clear();

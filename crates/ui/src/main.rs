@@ -659,6 +659,15 @@ impl Fluorite {
     fn app_navigation(&mut self, ctx: &egui::Context, nav: protect::Navigation) {
         match nav {
             protect::Navigation::None => {}
+            protect::Navigation::RemoveRules { path, exact } => {
+                if !self.demo {
+                    self.profile_editor = Some(profile_editor::ProfileEditor::new_remove(
+                        ctx.clone(),
+                        path,
+                        exact,
+                    ));
+                }
+            }
             protect::Navigation::Profiles {
                 path,
                 direction,
@@ -931,7 +940,15 @@ impl Fluorite {
                     }
                     let fw = self.firewall.get_or_insert_with(|| FirewallView::new(demo));
                     fw.ui(ui);
-                    if let Some(row) = fw.profile_request.take() {
+                    if let Some(row) = fw.remove_request.take() {
+                        self.app_navigation(
+                            ui.ctx(),
+                            protect::Navigation::RemoveRules {
+                                path: row.app,
+                                exact: Some(row.id),
+                            },
+                        );
+                    } else if let Some(row) = fw.profile_request.take() {
                         self.app_navigation(
                             ui.ctx(),
                             protect::Navigation::Profiles {
@@ -1632,6 +1649,7 @@ struct FirewallView {
     filter: String,
     selected: Option<model::RuleRow>,
     profile_request: Option<model::RuleRow>,
+    remove_request: Option<model::RuleRow>,
     review: Option<model::RuleReview>,
     status: Option<model::RuleStatus>,
     jobs: Option<SyncSender<FirewallJob>>,
@@ -1679,6 +1697,7 @@ impl FirewallView {
             filter: String::new(),
             selected: None,
             profile_request: None,
+            remove_request: None,
             review: None,
             status: None,
             jobs,
@@ -1951,6 +1970,7 @@ impl FirewallView {
                 }
                 if self.demo{ui.label(muted("Demo only: does not change firewall rules."));}
                 else if row.editable{
+                    if ui.add_enabled(!self.busy,egui::Button::new("Remove this rule…")).clicked(){self.remove_request=Some(row.clone());}
                     if let Some(review)=self.review.clone(){
                         if review.path!=row.app && !review.path.eq_ignore_ascii_case(&row.app){ui.label(RichText::new("Application scope differs; refresh before editing.").color(AMBER));}
                         else {
@@ -1966,7 +1986,7 @@ impl FirewallView {
                     }else{ui.label(muted("Waiting for exact rule review."));}
                 }else{ui.label(muted("Read-only: effective, protected or unsupported rule scope."));}
             });
-            if !open || self.profile_request.is_some() {
+            if !open || self.profile_request.is_some() || self.remove_request.is_some() {
                 self.selected = None;
                 self.review = None;
                 self.status = None;

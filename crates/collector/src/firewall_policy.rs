@@ -769,6 +769,77 @@ fn execute_profile_edit(
         .map_err(ProfileEditError::Indeterminate)
 }
 
+fn rule_delete_selector(body: &[u8]) -> io::Result<(&str, &str, u32)> {
+    let invalid = || io::Error::other("Invalid exact rule removal selector");
+    let text = std::str::from_utf8(body).map_err(|_| invalid())?;
+    let mut parts = text.split('\n');
+    let id = parts.next().ok_or_else(invalid)?;
+    let token = parts.next().ok_or_else(invalid)?;
+    let expected = parts
+        .next()
+        .ok_or_else(invalid)?
+        .parse::<u32>()
+        .map_err(|_| invalid())?;
+    if parts.next().is_some()
+        || !valid_id(id)
+        || token.len() != 64
+        || !token.bytes().all(|b| b.is_ascii_hexdigit())
+        || expected > 7
+    {
+        return Err(invalid());
+    }
+    Ok((id, token, expected))
+}
+fn execute_rule_delete(
+    body: &[u8],
+    deadline: Instant,
+    stopping: &std::sync::atomic::AtomicBool,
+) -> Result<Vec<u8>, ProfileEditError> {
+    let (id, token, expected) = rule_delete_selector(body)?;
+    let session = Session::local()?;
+    time_check(deadline)?;
+    // Reuse the strict profile review: exact local PersistentStore identity,
+    // all supported filters, no managed owners, package or unsupported rules.
+    let before = session.review_mode(id, deadline, true)?;
+    before.validate_profile_edit(token, expected, canonical_profiles(expected)?)?;
+    time_check(deadline)?;
+    if stopping.load(Ordering::Acquire) {
+        return Err(io::Error::other("Broker stopping; rule not removed").into());
+    }
+    // No display-name or wildcard deletion, no broad COM fallback. Use the
+    // exact relative object path furnished by the native provider.
+    unsafe {
+        session.services.DeleteInstance(
+            &BSTR::from(before.rel.as_str()),
+            WBEM_GENERIC_FLAG_TYPE(0),
+            &session.ctx,
+            None,
+        )
+    }
+    .map_err(|e| {
+        ProfileEditError::Indeterminate(io::Error::other(format!(
+            "Rule removal unverified; refresh actual state: {}",
+            err(e)
+        )))
+    })?;
+    let remaining = session
+        .rows(
+            &format!("SELECT InstanceID FROM MSFT_NetFirewallRule WHERE InstanceID='{id}'"),
+            1,
+            deadline,
+        )
+        .map_err(|_| {
+            ProfileEditError::Indeterminate(io::Error::other(
+                "Rule removal unverified; refresh actual state",
+            ))
+        })?;
+    if !remaining.is_empty() {
+        return Err(ProfileEditError::Indeterminate(io::Error::other(
+            "Rule still present after removal; refresh actual state",
+        )));
+    }
+    Ok(b"deleted".to_vec())
+}
 // A single mutation job, independently authenticated by the broker's normal
 // operator ACL. Never release its serialization slot while native code may be
 // running, even if the client disappears or the result deadline passes.
@@ -827,6 +898,29 @@ impl ProfileEditJob {
         let guard = cache.mutation();
         self.start_with(token, started + PROFILE_REPLY_LIFETIME, move || {
             let result = execute_profile_edit(&body, started + PROFILE_EDIT_BUDGET, stopping);
+            drop(guard);
+            result
+        })
+    }
+    pub(crate) fn start_delete(
+        &mut self,
+        body: &[u8],
+        cache: &PolicyCache,
+        stopping: &'static std::sync::atomic::AtomicBool,
+    ) -> io::Result<Vec<u8>> {
+        rule_delete_selector(body)?;
+        if self.busy() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Firewall rule operation already active",
+            ));
+        }
+        let token = bulk_token()?;
+        let body = body.to_vec();
+        let started = Instant::now();
+        let guard = cache.mutation();
+        self.start_with(token, started + PROFILE_REPLY_LIFETIME, move || {
+            let result = execute_rule_delete(&body, started + PROFILE_EDIT_BUDGET, stopping);
             drop(guard);
             result
         })
@@ -1023,6 +1117,23 @@ mod tests {
         assert!(!managed_profile_rule("abc", "ordinary", "group"));
         assert!(!profile_filter_class("UnknownFilter"));
         assert!(!profile_filter_class("MSFT_NetFirewallProfile"));
+    }
+    #[test]
+    fn rule_removal_selector_is_exact_and_bounded() {
+        let token = "12".repeat(32);
+        let good = format!("fixture\n{token}\n4");
+        assert_eq!(
+            rule_delete_selector(good.as_bytes()).unwrap(),
+            ("fixture", token.as_str(), 4)
+        );
+        for invalid in [
+            format!("fixture*\n{token}\n4"),
+            format!("fixture\n{token}\n8"),
+            format!("fixture\n{token}\n4\nextra"),
+            "fixture\ninvalid\n4".into(),
+        ] {
+            assert!(rule_delete_selector(invalid.as_bytes()).is_err());
+        }
     }
     #[test]
     fn profile_job_token_and_one_shot_result() {

@@ -45,6 +45,13 @@ fn eligible(row: &RuleRow, path: &str, direction: u32, exact: Option<&str>) -> b
             row.enabled == 1 && row.action == 2
         }
 }
+fn eligible_removal(row: &RuleRow, path: &str, exact: Option<&str>) -> bool {
+    exact.is_none_or(|id| row.id == id)
+        && matches!(row.enabled, 1 | 2)
+        && matches!(row.action, 2 | 4)
+        && matches!(row.direction, 1 | 2)
+        && eligible(row, path, row.direction, Some(&row.id))
+}
 fn matches_review(row: &RuleRow, r: &RuleProfileReview) -> bool {
     r.path.eq_ignore_ascii_case(&row.app)
         && r.direction == row.direction
@@ -63,12 +70,14 @@ enum Job {
         path: String,
         direction: u32,
         exact: Option<String>,
+        remove: bool,
     },
     Review(Vec<RuleRow>),
     Apply {
         reviewed: Vec<Reviewed>,
         desired: u32,
     },
+    Remove(Vec<Reviewed>),
 }
 enum Reply {
     List(Result<Vec<RuleRow>, String>),
@@ -89,12 +98,19 @@ fn worker(ctx: egui::Context) -> (SyncSender<Job>, Receiver<Reply>) {
                     path,
                     direction,
                     exact,
+                    remove,
                 } => Reply::List(
                     model::firewall_rules(PolicyStore::Local)
                         .map(|rows| {
                             let mut candidates = rows
                                 .into_iter()
-                                .filter(|row| eligible(row, &path, direction, exact.as_deref()))
+                                .filter(|row| {
+                                    if remove {
+                                        eligible_removal(row, &path, exact.as_deref())
+                                    } else {
+                                        eligible(row, &path, direction, exact.as_deref())
+                                    }
+                                })
                                 .collect::<Vec<_>>();
                             candidates.sort_by(|a, b| {
                                 a.name
@@ -121,6 +137,28 @@ fn worker(ctx: egui::Context) -> (SyncSender<Job>, Receiver<Reply>) {
                         })
                         .collect(),
                 ),
+                Job::Remove(reviewed) => {
+                    let requested = reviewed.len();
+                    let mut applied = 0;
+                    let mut error = None;
+                    for r in reviewed {
+                        match model::delete_rule(&r.row.id, &r.review.version, r.review.profiles) {
+                            Ok(()) => applied += 1,
+                            Err(e) => {
+                                error = Some(format!(
+                                    "Rule {} could not be confirmed: {e}. Refresh actual rules before retry.",
+                                    r.row.name
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                    Reply::Applied {
+                        applied,
+                        requested,
+                        error,
+                    }
+                }
                 Job::Apply { reviewed, desired } => {
                     let requested = reviewed.len();
                     let mut applied = 0;
@@ -181,6 +219,8 @@ pub(super) struct ProfileEditor {
     exact: Option<String>,
     desired: u32,
     custom: bool,
+    remove: bool,
+    auto_review: bool,
     rows: Vec<RuleRow>,
     selected: HashSet<String>,
     reviewed: Option<Vec<Reviewed>>,
@@ -199,6 +239,19 @@ impl ProfileEditor {
         desired: Option<u32>,
         exact: Option<String>,
     ) -> Self {
+        Self::new_mode(ctx, path, direction, desired, exact, false)
+    }
+    pub(super) fn new_remove(ctx: egui::Context, path: String, exact: Option<String>) -> Self {
+        Self::new_mode(ctx, path, 0, None, exact, true)
+    }
+    fn new_mode(
+        ctx: egui::Context,
+        path: String,
+        direction: u32,
+        desired: Option<u32>,
+        exact: Option<String>,
+        remove: bool,
+    ) -> Self {
         let (tx, rx) = worker(ctx);
         let mut s = Self {
             path,
@@ -206,6 +259,8 @@ impl ProfileEditor {
             exact,
             desired: desired.unwrap_or(7),
             custom: desired.is_none(),
+            remove,
+            auto_review: false,
             rows: vec![],
             selected: HashSet::new(),
             reviewed: None,
@@ -227,6 +282,7 @@ impl ProfileEditor {
     }
     fn refresh(&mut self) {
         self.rows.clear();
+        self.auto_review = false;
         self.selected.clear();
         self.reviewed = None;
         self.result = None;
@@ -234,6 +290,7 @@ impl ProfileEditor {
             path: self.path.clone(),
             direction: self.direction,
             exact: self.exact.clone(),
+            remove: self.remove,
         });
     }
     fn begin_review(&mut self) {
@@ -265,6 +322,7 @@ impl ProfileEditor {
                                 self.desired = first;
                             }
                         }
+                        self.auto_review = true;
                         self.begin_review();
                     }
                 }
@@ -273,6 +331,10 @@ impl ProfileEditor {
                     self.reviewed = None;
                 }
                 Reply::Reviewed(Ok(rows)) => {
+                    if self.remove && self.auto_review && self.exact.is_none() {
+                        self.selected.clear();
+                    }
+                    self.auto_review = false;
                     self.reviewed = Some(rows);
                 }
                 Reply::Applied {
@@ -295,14 +357,30 @@ impl ProfileEditor {
         let mut done = false;
         let modal=egui::Modal::new(egui::Id::unique("edit-network-profiles")).frame(panel()).show(ctx,|ui|{
             ui.set_width(ui.available_width().clamp(480.,630.));
-            ui.label(text("Change network profiles").size(23.).strong());
+            ui.label(text(if self.remove {"Remove firewall rules"} else {"Change network profiles"}).size(23.).strong());
             ui.label(text(name(&self.path)).size(16.).strong());ui.label(muted(&self.path).size(11.));
-            ui.label(muted(format!("{} · {}", if self.direction==1{"Inbound permissions"}else{"Outbound permissions"}, profiles(self.desired))));
+            if self.remove {ui.label(muted("Local Windows Firewall rules"));} else {ui.label(muted(format!("{} · {}", if self.direction==1{"Inbound permissions"}else{"Outbound permissions"}, profiles(self.desired))));}
             ui.separator();
             if let Some((applied,requested))=self.result{
-                if self.message.is_none(){ui.label(RichText::new(format!("Verified {applied} of {requested} selected rule changes.")).color(MINT));}
+                if self.message.is_none(){ui.label(RichText::new(if self.remove {format!("Removed {applied} of {requested} selected rules.")}else{format!("Verified {applied} of {requested} selected rule changes.")}).color(MINT));}
                 else{ui.label(RichText::new(format!("{applied} changes verified; stopped before further edits.")).color(AMBER));}
             } else if let Some(reviews)=&self.reviewed{
+                if self.remove {
+                    ui.label(text("Select rules to permanently remove").strong());
+                    ui.label(muted("This deletes only the selected local rules, not the app or its traffic history. Removing a rule can change whether connections are allowed."));
+                    if ui.add_enabled(!self.busy, egui::Button::new("Select all listed rules")).clicked(){self.selected=reviews.iter().map(|r|r.row.id.clone()).collect();}
+                    egui::ScrollArea::vertical().max_height(220.).show(ui,|ui|{for r in reviews{
+                        let mut chosen=self.selected.contains(&r.row.id);
+                        if ui.add_enabled(!self.busy,egui::Checkbox::new(&mut chosen,text(&r.review.label).strong())).on_hover_text(&r.row.id).changed(){
+                           if chosen{self.selected.insert(r.row.id.clone());}else{self.selected.remove(&r.row.id);}
+                        }
+                        ui.label(muted(format!("{} · {} · {} · {}",if r.review.direction==1{"Inbound"}else{"Outbound"}, if r.review.action==2{"Allow"}else{"Block"},profiles(r.review.profiles),if r.review.enabled==1{"Enabled"}else{"Disabled"})).size(12.));
+                    }});
+                    let selected=reviews.iter().filter(|r|self.selected.contains(&r.row.id)).cloned().collect::<Vec<_>>();
+                    if selected.iter().any(|r|r.review.action==4&&r.review.enabled==1){ui.label(RichText::new("Removing an enabled block may permit traffic previously denied.").color(AMBER));}
+                    let enabled=!self.busy&&!selected.is_empty();
+                    if ui.add_enabled(enabled,egui::Button::new(RichText::new(format!("Remove {} rule{}",selected.len(),if selected.len()==1{""}else{"s"})).strong().color(if enabled{Color32::WHITE}else{MUTED})).fill(if enabled{Color32::from_rgb(160,55,65)}else{ELEVATED}).min_size(Vec2::new(156.,30.))).clicked(){self.submit(Job::Remove(selected));}
+                } else {
                 ui.label(text(format!("Apply to {}", profiles(self.desired))).strong());
                 let mut desired=self.desired;
                 ui.horizontal_wrapped(|ui|{for (bit,label) in [(1,"Domain"),(2,"Private"),(4,"Public")]{
@@ -325,10 +403,11 @@ impl ProfileEditor {
                 let can_apply=!self.busy&&self.desired!=0&&!changed.is_empty();
                 let apply=ui.add_enabled(can_apply,egui::Button::new(RichText::new(format!("Apply {} rule change{}",changed.len(),if changed.len()==1{""}else{"s"})).strong().color(if can_apply{BG}else{MUTED})).fill(if can_apply{MINT}else{ELEVATED}).min_size(Vec2::new(156.,30.))).clicked();
                 if apply{self.submit(Job::Apply{reviewed:changed,desired:self.desired});}
+                }
                 if ui.add_enabled(!self.busy,egui::Button::new("Back to rules")).clicked(){self.reviewed=None;}
             } else if !self.rows.is_empty(){
-                ui.label(text(format!("Change to {}", profiles(self.desired))).strong());
-                ui.label(muted("Choose the exact editable local allow rules to change. Other rules are not modified.").size(12.));
+                ui.label(text(if self.remove {"Select rules to load".into()}else{format!("Change to {}", profiles(self.desired))}).strong());
+                ui.label(muted(if self.remove {"Choose exact editable local rules to review. Other rules are not modified."}else{"Choose the exact editable local allow rules to change. Other rules are not modified."}).size(12.));
                 if self.rows.len()<=MAX_SELECTED&&!self.busy&&ui.small_button("Select all listed rules").clicked(){self.selected=self.rows.iter().map(|r|r.id.clone()).collect();}
                 egui::ScrollArea::vertical().max_height(245.).show(ui,|ui|{for row in &self.rows{
                     let mut selected=self.selected.contains(&row.id);
@@ -340,7 +419,7 @@ impl ProfileEditor {
                 if ui.add_enabled(!self.busy&&!self.selected.is_empty(),egui::Button::new("Load selected rules")).clicked(){self.begin_review();}
             }else if self.busy{ui.horizontal(|ui|{ui.spinner();ui.label(muted("Reading exact local rules…"));});}
             else{ui.label(muted("No editable rule matches this selection. Managed or package rules cannot be changed here."));}
-            if self.busy{ui.horizontal(|ui|{ui.spinner();ui.label(muted(if self.reviewed.is_some() {"Applying and verifying changes…"} else {"Checking existing Windows rules…"}));});}
+            if self.busy{ui.horizontal(|ui|{ui.spinner();ui.label(muted(if self.reviewed.is_some() {if self.remove {"Removing and verifying rules…"}else{"Applying and verifying changes…"}} else {"Checking existing Windows rules…"}));});}
             if let Some(e)=&self.message{ui.label(RichText::new(e).color(AMBER));}
             ui.separator();ui.horizontal(|ui|{
                 if ui.add_enabled(!self.busy,egui::Button::new(if self.result.is_some(){"Done"}else{"Cancel"})).clicked(){done=true;}
@@ -410,6 +489,8 @@ mod tests {
             exact: None,
             desired: 7,
             custom: false,
+            remove: false,
+            auto_review: false,
             rows: vec![r.clone()],
             selected: [r.id.clone()].into_iter().collect(),
             reviewed: Some(vec![Reviewed { row: r, review }]),
@@ -494,6 +575,8 @@ mod tests {
             exact: None,
             desired: 2,
             custom: false,
+            remove: false,
+            auto_review: false,
             rows: vec![],
             selected: HashSet::new(),
             reviewed: None,
@@ -510,5 +593,60 @@ mod tests {
         assert_eq!(editor.desired, 2);
         assert_eq!(editor.selected.len(), 2);
         assert!(matches!(job_rx.try_recv(), Ok(Job::Review(rows)) if rows.len()==2));
+    }
+    #[test]
+    fn removal_candidates_include_disabled_allow_and_block_but_never_managed() {
+        let mut r = rule();
+        r.enabled = 2;
+        r.action = 4;
+        assert!(eligible_removal(&r, &r.app, None));
+        assert!(!eligible_removal(&r, &r.app, Some("other")));
+        r.group = "fluorite-managed-fixture".into();
+        assert!(!eligible_removal(&r, &r.app, None));
+        r.group.clear();
+        r.source_type = 2;
+        assert!(!eligible_removal(&r, &r.app, None));
+    }
+    #[test]
+    fn removal_starts_with_no_automatic_selection_and_requires_click() {
+        let (tx, job_rx) = mpsc::sync_channel(1);
+        let (reply_tx, rx) = mpsc::sync_channel(1);
+        let r = rule();
+        let review = RuleProfileReview {
+            enabled: 1,
+            direction: 1,
+            action: 2,
+            label: "fixture".into(),
+            path: r.app.clone(),
+            profiles: 2,
+            version: "12".repeat(32),
+        };
+        let mut editor = ProfileEditor {
+            path: r.app.clone(),
+            direction: 0,
+            exact: None,
+            desired: 7,
+            custom: false,
+            remove: true,
+            auto_review: true,
+            rows: vec![r.clone()],
+            selected: [r.id.clone()].into_iter().collect(),
+            reviewed: None,
+            tx,
+            rx,
+            busy: true,
+            message: None,
+            result: None,
+            refresh_policy: false,
+        };
+        assert!(
+            reply_tx
+                .send(Reply::Reviewed(Ok(vec![Reviewed { row: r, review }])))
+                .is_ok()
+        );
+        editor.poll();
+        assert!(editor.selected.is_empty());
+        assert!(!editor.busy);
+        assert!(job_rx.try_recv().is_err());
     }
 }

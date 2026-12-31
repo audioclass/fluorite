@@ -1705,6 +1705,10 @@ pub enum Navigation {
     None,
     Rules(Option<String>),
     Details(String, String),
+    RemoveRules {
+        path: String,
+        exact: Option<String>,
+    },
     Profiles {
         path: String,
         direction: u32,
@@ -2113,6 +2117,7 @@ impl ProtectView {
         let enabled = valid && !self.action_waiting && !self.demo;
         let mut requested = None;
         let mut advanced = false;
+        let mut remove_rules = false;
         let mut profile_edit = None;
         ui.push_id(("quick-directions", path), |ui| {
             let mut row = |ui: &mut egui::Ui, index: usize| {
@@ -2136,6 +2141,7 @@ impl ProtectView {
                     match choice {
                         DirectionChoice::Operation(op) => requested = Some((path.to_owned(), op)),
                         DirectionChoice::Advanced => advanced = true,
+                        DirectionChoice::RemoveRules => remove_rules = true,
                         DirectionChoice::Profiles(mask) => {
                             profile_edit = Some(((index + 1) as u32, mask))
                         }
@@ -2153,6 +2159,12 @@ impl ProtectView {
                     row(ui, 1);
                 });
             }
+            if ui
+                .add_enabled(enabled, egui::Button::new("Remove rules…"))
+                .clicked()
+            {
+                remove_rules = true;
+            }
             if ui.small_button("Review existing rules").clicked() {
                 advanced = true;
             }
@@ -2162,6 +2174,12 @@ impl ProtectView {
             if stacked {
                 ui.close();
             }
+        }
+        if remove_rules {
+            return Navigation::RemoveRules {
+                path: path.to_owned(),
+                exact: None,
+            };
         }
         if let Some((direction, desired)) = profile_edit {
             if stacked {
@@ -2200,6 +2218,7 @@ impl ProtectView {
         let enabled = valid && !self.action_waiting && !self.demo;
         let mut requested = None;
         let mut advanced = false;
+        let mut remove_rules = false;
         let mut profile_edit = None;
         ui.push_id(("quick-control", path), |ui| {
             let response = egui::ComboBox::from_id_salt("aggregate")
@@ -2266,6 +2285,7 @@ impl ProtectView {
                         .on_hover_text(BLOCK_BOTH_HELP).clicked(){
                         requested=Some(AppAction::BlockBoth);ui.close();
                     }
+                    if ui.add_enabled(enabled,egui::Button::new("Remove rules…")).clicked() {remove_rules=true;ui.close();}
                     if ui.button("Review existing rules").clicked() {
                         advanced = true;
                         ui.close();
@@ -2281,6 +2301,12 @@ impl ProtectView {
         });
         if let Some(op) = requested {
             self.submit_action(ui, RequestMode::Quick, (path.to_owned(), op));
+        }
+        if remove_rules {
+            return Navigation::RemoveRules {
+                path: path.to_owned(),
+                exact: None,
+            };
         }
         if let Some((direction, desired)) = profile_edit {
             return Navigation::Profiles {
@@ -2334,6 +2360,7 @@ impl ProtectView {
         let mut chosen = None;
         let mut requested = None;
         let mut advanced = None;
+        let mut remove_rules = None;
         let mut profile_edit = None;
         let busy = self.action_waiting;
         panel().show(ui,|ui|{
@@ -2417,6 +2444,7 @@ impl ProtectView {
                                         match choice {
                                             DirectionChoice::Operation(op)=>requested=Some((a.path.clone(),op)),
                                             DirectionChoice::Advanced=>advanced=Some(a.path.clone()),
+                                            DirectionChoice::RemoveRules=>remove_rules=Some(a.path.clone()),
                                             DirectionChoice::Profiles(mask)=>profile_edit=Some((a.path.clone(),(i+1) as u32,mask)),
                                         }
                                     }
@@ -2446,6 +2474,9 @@ impl ProtectView {
         }
         if let Some(path) = advanced {
             nav = Navigation::Rules(Some(path));
+        }
+        if let Some(path) = remove_rules {
+            nav = Navigation::RemoveRules { path, exact: None };
         }
         if let Some((path, direction, desired)) = profile_edit {
             nav = Navigation::Profiles {
@@ -2492,6 +2523,7 @@ enum DirectionChoice {
     Operation(AppAction),
     Advanced,
     Profiles(Option<u32>),
+    RemoveRules,
 }
 fn profile_choices(ui: &mut egui::Ui, enabled: bool) -> Option<Option<u32>> {
     for (label, mask, help) in [
@@ -2586,6 +2618,9 @@ fn direction_menu(
                     }
                     if ui.add_enabled(both_enabled,egui::Button::new(BLOCK_BOTH_LABEL)).on_hover_text(BLOCK_BOTH_HELP).clicked() {
                         choice=Some(DirectionChoice::Operation(AppAction::BlockBoth));ui.close();
+                    }
+                    if ui.button("Remove rules…").on_hover_text("Review and remove selected local rules for this application.").clicked() {
+                        choice=Some(DirectionChoice::RemoveRules);ui.close();
                     }
                     if ui.button("Advanced rules").clicked() {
                         choice = Some(DirectionChoice::Advanced); ui.close();

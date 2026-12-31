@@ -3,6 +3,21 @@
 use fluorite_ipc::model;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    // This distinct operation only reads an exact rule, including non-fixture
+    // rules. Every mutation remains guarded by the disposable fixture prefix.
+    if args.len() == 2 && args[0] == "--read-only" {
+        let start = std::time::Instant::now();
+        let r = model::review_profile_rule(&args[1])?;
+        println!(
+            "Read-only review: direction={} action={} enabled={} profiles={} elapsed_ms={}",
+            r.direction,
+            r.action,
+            r.enabled,
+            r.profiles,
+            start.elapsed().as_millis()
+        );
+        return Ok(());
+    }
     if args.len() < 2 || !args[1].starts_with("fluorite-profile-lab-20261231-") {
         return Err("explicit disposable fixture rule ID required".into());
     }
@@ -32,6 +47,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if (if r.profiles == 0 { 7 } else { r.profiles }) != desired {
                 return Err("profile readback mismatch".into());
             }
+        }
+        "--delete" if args.len() == 4 => {
+            model::delete_rule(id, &args[2], args[3].parse::<u32>()?)?;
+            println!("Verified exact removal");
+        }
+        "--remove" if args.len() == 2 => {
+            let r = model::review_profile_rule(id)?;
+            model::delete_rule(id, &r.version, r.profiles)?;
+            println!("Verified exact removal");
         }
         "--change" if args.len() == 3 => {
             let desired = args[2].parse::<u32>()?;
