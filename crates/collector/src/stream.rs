@@ -3,7 +3,8 @@
 //! A finite test with late/lost data is explicitly unqualified. Persistent
 //! production gap invalidation is required before installing the service.
 use crate::{
-    attribution::{Action, Network, Totals, Transition, intervals, lookup_interval},
+    attribution::{Action, Totals, Transition, intervals, lookup_interval},
+    destination::{Net, Recent},
     identity::{self, Choice, DeviceMap, Observation, Resolver, lifetimes},
 };
 use fluorite_history::{
@@ -78,7 +79,7 @@ impl Clock {
     }
 }
 pub(crate) enum Event {
-    Net(Network),
+    Net(Net),
     Classic(Transition),
     Modern(Transition),
     Begin {
@@ -117,11 +118,11 @@ impl Ingress {
             unhealthy: Arc::new(AtomicBool::new(false)),
         }
     }
-    pub(crate) fn network(&mut self, n: Network) {
+    pub(crate) fn network(&mut self, n: Net) {
         if let Err(TrySendError::Full(Event::Net(n)) | TrySendError::Disconnected(Event::Net(n))) =
             self.tx.try_send(Event::Net(n))
         {
-            self.summary.dropped.add(n);
+            self.summary.dropped.add(n.network);
             self.unhealthy.store(true, Ordering::Release);
         }
     }
@@ -222,12 +223,13 @@ struct Model {
     first: i64,
     complete_from: i64,
     next: i64,
-    pending: BTreeMap<i64, Vec<Network>>,
+    pending: BTreeMap<i64, Vec<Net>>,
     pending_count: usize,
     classic: Vec<Transition>,
     modern: Vec<Transition>,
     observations: Vec<Observation>,
     counts: Counts,
+    recent: Recent,
 }
 impl Model {
     fn new(clock: Clock) -> Self {
@@ -243,12 +245,13 @@ impl Model {
             modern: vec![],
             observations: vec![],
             counts: Counts::default(),
+            recent: Recent::default(),
         }
     }
-    fn net(&mut self, n: Network) -> io::Result<()> {
-        let second = self.clock.second(n.time);
+    fn net(&mut self, n: Net) -> io::Result<()> {
+        let second = self.clock.second(n.network.time);
         if second < self.next {
-            self.counts.late.add(n);
+            self.counts.late.add(n.network);
             return Err(io::Error::other("Network event arrived after finalization"));
         }
         if self.pending_count >= PENDING {
@@ -309,10 +312,12 @@ impl Model {
         );
         let mut result = Vec::new();
         for second in self.next..until {
+            self.recent.advance(second);
             let mut apps = HashMap::<Option<&str>, Totals>::new();
             if let Some(events) = self.pending.remove(&second) {
                 self.pending_count -= events.len();
-                for n in events {
+                for event in events {
+                    let n = event.network;
                     let key = match resolver.path(n.pid, n.time) {
                         Choice::Path(path, _) => {
                             self.counts.known.add(n);
@@ -329,6 +334,7 @@ impl Model {
                         }
                     };
                     apps.entry(key).or_default().add(n);
+                    self.recent.observe(key, event);
                 }
             }
             if apps.len() > 2048 {
@@ -574,6 +580,7 @@ impl History {
 }
 struct StreamReport {
     counts: Counts,
+    recent: Recent,
     first: i64,
     end: i64,
     committed: u64,
@@ -603,8 +610,8 @@ fn aggregate(rx: Receiver<Event>, path: PathBuf, clock: Clock) -> Result<StreamR
             Ok(Event::Net(n)) => {
                 if let Err(e) = model.net(n) {
                     let mut dropped = Totals::default();
-                    dropped.add(n);
-                    let start = clock.second(n.time);
+                    dropped.add(n.network);
+                    let start = clock.second(n.network.time);
                     let reason = if start < model.next {
                         Reason::LateEvent
                     } else {
@@ -692,6 +699,7 @@ fn aggregate(rx: Receiver<Event>, path: PathBuf, clock: Clock) -> Result<StreamR
     let (committed, confirmed, health_checks, queries, max_query_ms) = history.finish(end + 1)?;
     Ok(StreamReport {
         counts: model.counts,
+        recent: model.recent,
         first: model.first,
         end: end + 1,
         committed,
@@ -734,6 +742,7 @@ fn verify_store(
     capture: &crate::etw::Capture,
     fixture: Option<&identity::Fixture>,
     load_bytes: Option<u64>,
+    cases: &[crate::traffic::TestCase],
 ) -> Result<bool> {
     let db = Timeline::open(path, Policy::default())?;
     let graph = db.graph(r.first, r.end, 1, None)?;
@@ -768,6 +777,19 @@ fn verify_store(
     let mut known_plus_unknown = r.counts.known;
     known_plus_unknown.merge(expected_unknown);
     let reconciled = got_unknown == expected_unknown && known_plus_unknown == total;
+    let detail = r.recent.detail(None);
+    let mut detailed = detail.listed;
+    detailed.merge(detail.overflow);
+    let detail_ok = detail.start == r.first
+        && detail.end == r.end
+        && detailed == detail.all
+        && detail.all == total;
+    println!(
+        "Recent endpoint accounting: {} app/peer minute rows, {} unique peers, {} overflow events; conserved {detail_ok}",
+        detail.rows,
+        detail.peers.len(),
+        detail.overflow.events
+    );
     let known_bytes = r.counts.known.sent + r.counts.known.received;
     println!(
         "Canonical path coverage {:.4}%; Unknown bytes {}; conflicts {}; late events {}; late metadata {}; capacity errors {}",
@@ -799,11 +821,37 @@ fn verify_store(
             let tx = graph.points.iter().map(|p| p.sent).sum::<u64>();
             let rx = graph.points.iter().map(|p| p.received).sum::<u64>();
             let ok = tx == expected && rx == expected;
+            let endpoints = r.recent.detail(Some(path));
+            let endpoint_ok = endpoints.listed.sent == expected
+                && endpoints.listed.received == expected
+                && !endpoints.peers.is_empty();
+            case_ok &= endpoint_ok;
+            println!(
+                "Same-basename app endpoint totals: {} distinct peers, exact per-app TX/RX {endpoint_ok}",
+                endpoints.peers.len()
+            );
             case_ok &= ok;
             println!(
                 "Same-basename distinct-path history: expected each direction {expected}, stored {tx}/{rx}: {}",
                 if ok { "MATCH" } else { "DIFFERENCE" }
             );
+        }
+        if load_bytes.is_none() {
+            if cases.len() != 4 {
+                return Err(io::Error::other("Incorrect endpoint fixture count").into());
+            }
+            for (case, path) in cases.iter().zip(paths.iter()) {
+                let endpoints = r.recent.detail(Some(path));
+                let peer = crate::destination::Peer {
+                    transport: case.protocol,
+                    address: case.server,
+                };
+                let exact = endpoints.peers.get(&peer).is_some_and(|n| {
+                    n.sent == case.expected_each_way && n.received == case.expected_each_way
+                });
+                case_ok &= exact;
+                println!("Controlled client remote IP/port/protocol TX/RX match: {exact}");
+            }
         }
         if load_bytes.is_none() {
             let path = std::env::current_exe()?;
@@ -814,6 +862,18 @@ fn verify_store(
                 )
                 .ok_or_else(|| io::Error::other("Invalid executable path"))?,
             )?;
+            let endpoints = r.recent.detail(app.as_str().strip_prefix("app:"));
+            for case in cases {
+                let peer = crate::destination::Peer {
+                    transport: case.protocol,
+                    address: case.client,
+                };
+                let exact = endpoints.peers.get(&peer).is_some_and(|n| {
+                    n.sent == case.expected_each_way && n.received == case.expected_each_way
+                });
+                case_ok &= exact;
+                println!("Controlled startup server remote IP/port/protocol TX/RX match: {exact}");
+            }
             let graph = db.graph(r.first, r.end, 1, Some(&app))?;
             let expected = 2 * (1048576u64 + 65536);
             let tx = graph.points.iter().map(|p| p.sent).sum::<u64>();
@@ -836,6 +896,7 @@ fn verify_store(
         .streaming
         .ok_or_else(|| io::Error::other("No ingress summary"))?;
     let clean = stored_match
+        && detail_ok
         && reconciled
         && case_ok
         && observed == r.committed
@@ -898,6 +959,7 @@ fn run_inner(seconds: u64, controlled: bool, load_rate: Option<u64>) -> Result<b
         }
         result
     });
+    let mut cases = Vec::new();
     let captured = crate::etw::capture_stream(Ingress::new(tx), || {
         let mut duration = seconds;
         if let Some(f) = &fixture {
@@ -906,7 +968,7 @@ fn run_inner(seconds: u64, controlled: bool, load_rate: Option<u64>) -> Result<b
                 crate::traffic::run_load(paths[0], paths[1], seconds, rate, &failed)?;
                 duration = 2;
             } else {
-                crate::traffic::run_with_executables(f.paths())?;
+                cases = crate::traffic::run_with_executables(f.paths())?;
             }
         }
         let deadline = Instant::now() + Duration::from_secs(duration);
@@ -930,13 +992,14 @@ fn run_inner(seconds: u64, controlled: bool, load_rate: Option<u64>) -> Result<b
         &capture,
         fixture.as_ref(),
         load_rate.map(|rate| rate * seconds * 1048576),
+        &cases,
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::Direction;
+    use crate::{attribution::Network, net::Direction};
     fn clock() -> Clock {
         Clock {
             anchor: 1000,
@@ -959,12 +1022,18 @@ mod tests {
             label: label.map(str::to_owned),
         }
     }
-    fn event(pid: u32, time: i64, bytes: u32) -> Network {
-        Network {
-            pid,
-            time,
-            direction: Direction::Send,
-            bytes,
+    fn event(pid: u32, time: i64, bytes: u32) -> Net {
+        Net {
+            network: Network {
+                pid,
+                time,
+                direction: Direction::Send,
+                bytes,
+            },
+            peer: crate::destination::Peer {
+                transport: crate::net::Protocol::Tcp,
+                address: "192.0.2.1:443".parse().unwrap(),
+            },
         }
     }
     #[test]

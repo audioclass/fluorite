@@ -243,11 +243,14 @@ unsafe extern "system" fn callback(record: *mut EVENT_RECORD) {
         data,
     );
     if let (Some(ingress), Decode::Data(event)) = (consumer.stream.as_mut(), &decoded) {
-        ingress.network(Network {
-            pid: event.flow.pid,
-            time: record.EventHeader.TimeStamp,
-            direction: event.flow.direction,
-            bytes: event.bytes,
+        ingress.network(crate::destination::Net {
+            network: Network {
+                pid: event.flow.pid,
+                time: record.EventHeader.TimeStamp,
+                direction: event.flow.direction,
+                bytes: event.bytes,
+            },
+            peer: crate::destination::Peer::from_flow(event.flow),
         });
     }
     if let (Some(audit), Decode::Data(event)) = (consumer.audit.as_mut(), &decoded) {
@@ -315,7 +318,11 @@ fn capture_inner<T>(
     let (tx, rx) = mpsc::sync_channel(1);
     let consumer = thread::spawn(move || -> io::Result<Consumer> {
         let mut state = Box::new(Consumer {
-            stats: Stats::new(MAX_FLOWS),
+            stats: if stream.is_some() {
+                Stats::totals_only()
+            } else {
+                Stats::new(MAX_FLOWS)
+            },
             audit: if audit && stream.is_none() {
                 Some(Audit::new())
             } else {

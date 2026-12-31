@@ -45,9 +45,9 @@ impl ChildGuard {
 
 #[derive(Debug)]
 pub struct TestCase {
-    protocol: Protocol,
-    server: SocketAddr,
-    client: SocketAddr,
+    pub(crate) protocol: Protocol,
+    pub(crate) server: SocketAddr,
+    pub(crate) client: SocketAddr,
     pub client_pid: u32,
     pub expected_each_way: u64,
 }

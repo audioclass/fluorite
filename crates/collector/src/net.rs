@@ -117,6 +117,7 @@ pub struct Stats {
     pub unsupported: u64,
     pub truncated: u64,
     limit: usize,
+    detail: bool,
 }
 
 impl Stats {
@@ -129,15 +130,25 @@ impl Stats {
             unsupported: 0,
             truncated: 0,
             limit,
+            detail: true,
         }
     }
 
+    pub fn totals_only() -> Self {
+        Self {
+            detail: false,
+            ..Self::new(0)
+        }
+    }
     pub fn observe(&mut self, decoded: Decode) {
         match decoded {
             Decode::Data(event) => {
                 match event.flow.direction {
                     Direction::Send => self.sent.add(event.bytes),
                     Direction::Receive => self.received.add(event.bytes),
+                }
+                if !self.detail {
+                    return;
                 }
                 if let Some(counts) = self.flows.get_mut(&event.flow) {
                     counts.add(event.bytes);

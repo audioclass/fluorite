@@ -203,6 +203,35 @@ impl Worker {
             .map_err(|_| io::Error::other("Timeline worker disconnected"))?;
         Ok(rx.recv()?.map_err(io::Error::other)?)
     }
+    // IPC callers may not wait indefinitely or fill the writer queue.
+    pub fn read_graph(&self, start: i64, end: i64, step: i64, app: Option<AppId>) -> Result<Graph> {
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Timeline worker closed"))?
+            .try_send(Request::Graph {
+                start,
+                end,
+                step,
+                app,
+                reply,
+            })
+            .map_err(|_| io::Error::other("Timeline busy"))?;
+        Ok(rx
+            .recv_timeout(std::time::Duration::from_secs(2))?
+            .map_err(io::Error::other)?)
+    }
+    pub fn read_status(&self) -> Result<[TierStatus; 4]> {
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Timeline worker closed"))?
+            .try_send(Request::Status(reply))
+            .map_err(|_| io::Error::other("Timeline busy"))?;
+        Ok(rx
+            .recv_timeout(std::time::Duration::from_secs(2))?
+            .map_err(io::Error::other)?)
+    }
     pub fn change_retention(&self, seconds: i64, now: i64) -> Result<[TierStatus; 4]> {
         let (reply, rx) = mpsc::channel();
         self.tx

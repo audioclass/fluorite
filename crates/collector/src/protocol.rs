@@ -1,0 +1,284 @@
+use fluorite_history::{
+    AppId,
+    timeline::{Graph, MAX_GRAPH_POINTS, TierStatus, worker::Worker},
+};
+use std::io;
+
+pub const REQUEST_MAX: usize = 1050;
+pub const RESPONSE_MAX: usize = 24 + MAX_GRAPH_POINTS * 64;
+const MAGIC: [u8; 4] = *b"FLU1";
+pub const HEADER: usize = 9;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Request {
+    Status,
+    Peers {
+        app: Option<AppId>,
+    },
+    Graph {
+        start: i64,
+        end: i64,
+        step: i64,
+        app: Option<AppId>,
+    },
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "Invalid fluorite request")
+}
+pub fn header(input: &[u8], limit: usize) -> io::Result<(u8, usize)> {
+    if input.len() != HEADER || input[..4] != MAGIC {
+        return Err(invalid());
+    }
+    let len = u32::from_le_bytes(input[5..9].try_into().unwrap()) as usize;
+    if len > limit {
+        return Err(invalid());
+    }
+    Ok((input[4], len))
+}
+pub fn frame(kind: u8, body: &[u8], limit: usize) -> io::Result<Vec<u8>> {
+    if body.len() > limit {
+        return Err(invalid());
+    }
+    let mut out = Vec::with_capacity(HEADER + body.len());
+    out.extend(MAGIC);
+    out.push(kind);
+    out.extend((body.len() as u32).to_le_bytes());
+    out.extend(body);
+    Ok(out)
+}
+fn selector(kind: u8, bytes: &[u8]) -> io::Result<Option<AppId>> {
+    match (kind, bytes) {
+        (0, []) => Ok(None),
+        (1, []) => Ok(Some(AppId::unknown())),
+        (2, bytes) => Ok(Some(
+            AppId::verified(std::str::from_utf8(bytes).map_err(|_| invalid())?)
+                .map_err(|_| invalid())?,
+        )),
+        _ => Err(invalid()),
+    }
+}
+pub fn parse(kind: u8, body: &[u8]) -> io::Result<Request> {
+    match (kind, body) {
+        (1, []) => Ok(Request::Status),
+        (3, [selector_kind, bytes @ ..]) if body.len() <= REQUEST_MAX => Ok(Request::Peers {
+            app: selector(*selector_kind, bytes)?,
+        }),
+        (2, [_, ..]) if (25..=REQUEST_MAX).contains(&body.len()) => {
+            let int = |at| i64::from_le_bytes(body[at..at + 8].try_into().unwrap());
+            let (start, end, step) = (int(0), int(8), int(16));
+            if start < 0
+                || end <= start
+                || end - start > fluorite_history::timeline::YEAR
+                || step <= 0
+                || start % step != 0
+                || (end - start) % step != 0
+                || (end - start) / step > MAX_GRAPH_POINTS as i64
+            {
+                return Err(invalid());
+            }
+            let app = selector(body[24], &body[25..])?;
+            Ok(Request::Graph {
+                start,
+                end,
+                step,
+                app,
+            })
+        }
+        _ => Err(invalid()),
+    }
+}
+fn status_body(tiers: [TierStatus; 4]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(160);
+    for t in tiers {
+        out.extend(t.resolution.to_le_bytes());
+        out.extend(t.available_from.to_le_bytes());
+        out.extend(t.rows.to_le_bytes());
+        out.extend(t.age_evicted_rows.to_le_bytes());
+        out.extend(t.capacity_evicted_rows.to_le_bytes());
+    }
+    out
+}
+fn graph_body(g: Graph) -> Vec<u8> {
+    let mut out = Vec::with_capacity(20 + g.points.len() * 64);
+    out.extend(g.step.to_le_bytes());
+    out.extend(g.source_resolution.to_le_bytes());
+    out.extend((g.points.len() as u32).to_le_bytes());
+    for p in g.points {
+        out.extend(p.start.to_le_bytes());
+        for n in [
+            p.sent,
+            p.received,
+            p.events,
+            p.peak_sent_per_second,
+            p.peak_received_per_second,
+            p.observed_seconds,
+            p.complete_seconds,
+        ] {
+            out.extend(n.to_le_bytes());
+        }
+    }
+    out
+}
+fn peer_body(
+    worker: &Worker,
+    recent: &crate::destination::Recent,
+    app: Option<AppId>,
+) -> io::Result<Vec<u8>> {
+    use crate::attribution::Totals;
+    let selected = app
+        .as_ref()
+        .map(|id| id.as_str().strip_prefix("app:").unwrap_or(id.as_str()));
+    let d = recent.detail(selected);
+    if d.end <= d.start {
+        return Err(invalid());
+    }
+    let all_apps = selected.is_none();
+    let g = worker
+        .read_graph(d.start, d.end, 1, app)
+        .map_err(|_| invalid())?;
+    let mut total = Totals::default();
+    let mut observed = 0;
+    let mut complete = 0;
+    for p in g.points {
+        total.merge(Totals {
+            sent: p.sent,
+            received: p.received,
+            events: p.events,
+        });
+        observed += p.observed_seconds;
+        complete += p.complete_seconds;
+    }
+    // The endpoint window and durable worker must represent the same
+    // finalized seconds. A lagging worker never produces implied zero data.
+    if observed != (d.end - d.start) as u64 || (all_apps && d.all != total) {
+        return Err(invalid());
+    }
+    let other = Totals {
+        sent: total.sent.checked_sub(d.listed.sent).ok_or_else(invalid)?,
+        received: total
+            .received
+            .checked_sub(d.listed.received)
+            .ok_or_else(invalid)?,
+        events: total
+            .events
+            .checked_sub(d.listed.events)
+            .ok_or_else(invalid)?,
+    };
+    let mut rows: Vec<_> = d.peers.into_iter().collect();
+    rows.sort_unstable_by_key(|(p, t)| {
+        (
+            std::cmp::Reverse(t.sent.saturating_add(t.received)),
+            p.address,
+            match p.transport {
+                crate::net::Protocol::Tcp => 0,
+                crate::net::Protocol::Udp => 1,
+            },
+        )
+    });
+    if rows.len() > 2560 {
+        return Err(invalid());
+    }
+    let mut out = Vec::with_capacity(84 + rows.len() * 44);
+    out.extend(d.start.to_le_bytes());
+    out.extend(d.end.to_le_bytes());
+    for n in [
+        observed,
+        complete,
+        total.sent,
+        total.received,
+        total.events,
+        other.sent,
+        other.received,
+        other.events,
+    ] {
+        out.extend(n.to_le_bytes());
+    }
+    out.extend((rows.len() as u32).to_le_bytes());
+    for (p, t) in rows {
+        out.push(match p.transport {
+            crate::net::Protocol::Tcp => 6,
+            crate::net::Protocol::Udp => 17,
+        });
+        match p.address.ip() {
+            std::net::IpAddr::V4(ip) => {
+                out.push(4);
+                out.extend(ip.octets());
+                out.extend([0; 12]);
+            }
+            std::net::IpAddr::V6(ip) => {
+                out.push(6);
+                out.extend(ip.octets());
+            }
+        }
+        out.extend(p.address.port().to_le_bytes());
+        for n in [t.sent, t.received, t.events] {
+            out.extend(n.to_le_bytes());
+        }
+    }
+    Ok(out)
+}
+// Read-only, no SQL, files, executable launch, policy or firewall actions.
+// The sole worker owns the connection. Errors deliberately contain no paths.
+pub fn dispatch(
+    worker: &Worker,
+    recent: Option<&crate::destination::Recent>,
+    req: Request,
+) -> io::Result<Vec<u8>> {
+    let result: fluorite_history::Result<Vec<u8>> = match req {
+        Request::Status => worker.read_status().map(status_body),
+        Request::Peers { app } => recent
+            .ok_or_else(|| invalid().into())
+            .and_then(|r| peer_body(worker, r, app).map_err(Into::into)),
+        Request::Graph {
+            start,
+            end,
+            step,
+            app,
+        } => worker.read_graph(start, end, step, app).map(graph_body),
+    };
+    match result {
+        Ok(body) => frame(0, &body, RESPONSE_MAX),
+        Err(_) => frame(1, &[], RESPONSE_MAX),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reject_unknown_and_malformed_requests() {
+        assert_eq!(parse(1, &[]).unwrap(), Request::Status);
+        assert!(parse(1, &[0]).is_err());
+        assert!(parse(99, &[]).is_err());
+        assert!(header(b"FLU2\x01\0\0\0\0", REQUEST_MAX).is_err());
+        let mut h = frame(1, &[], REQUEST_MAX).unwrap();
+        h[5..9].copy_from_slice(&((REQUEST_MAX + 1) as u32).to_le_bytes());
+        assert!(header(&h, REQUEST_MAX).is_err());
+    }
+    fn graph(start: i64, end: i64, step: i64, app: u8) -> Vec<u8> {
+        let mut b = Vec::new();
+        for n in [start, end, step] {
+            b.extend(n.to_le_bytes());
+        }
+        b.push(app);
+        b
+    }
+    #[test]
+    fn validate_ranges_and_app_selector() {
+        assert!(parse(2, &graph(0, 4096, 1, 0)).is_ok());
+        assert!(parse(2, &graph(0, 4097, 1, 0)).is_err());
+        assert!(parse(2, &graph(0, i64::MAX, 1, 0)).is_err());
+        assert!(parse(2, &graph(1, 30, 5, 0)).is_err());
+        assert!(parse(2, &graph(0, 30, 0, 0)).is_err());
+        assert!(parse(2, &graph(0, 30, 5, 3)).is_err());
+        let mut b = graph(0, 30, 5, 2);
+        b.extend(b"C:\\a.exe");
+        assert!(matches!(
+            parse(2, &b).unwrap(),
+            Request::Graph { app: Some(_), .. }
+        ));
+        b.push(0);
+        assert!(parse(2, &b).is_err());
+    }
+}

@@ -3,6 +3,8 @@ mod attribution;
 #[cfg(windows)]
 mod bench;
 #[cfg(windows)]
+mod destination;
+#[cfg(windows)]
 mod etw;
 #[cfg(windows)]
 mod identity;
@@ -10,7 +12,11 @@ mod identity;
 mod metrics;
 mod net;
 #[cfg(windows)]
+mod pipe;
+#[cfg(windows)]
 mod process_etw;
+#[cfg(windows)]
+mod protocol;
 #[cfg(windows)]
 mod stream;
 #[cfg(windows)]
@@ -151,6 +157,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let args: Vec<String> = std::env::args().collect();
     let command = args.get(1).map(String::as_str);
+    if command == Some("ipc-selftest") {
+        return pipe::selftest();
+    }
+    if command == Some("ipc-client-test") {
+        let pid = args
+            .get(2)
+            .ok_or_else(|| io::Error::other("Missing test PID"))?
+            .parse()?;
+        let op = args
+            .get(3)
+            .ok_or_else(|| io::Error::other("Missing test operation"))?
+            .parse()?;
+        return Ok(pipe::client_test(pid, op)?);
+    }
     if command == Some("load-server") {
         let blocks: u64 = args
             .get(2)
