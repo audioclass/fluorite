@@ -174,6 +174,16 @@ impl Ingress {
             }
         }
     }
+    pub(crate) fn manifest(&mut self, record: &EVENT_RECORD) {
+        match identity::decode_manifest(record, &self.map) {
+            Ok(Some(e)) => self.send_meta(Event::Modern(e)),
+            Ok(None) => {}
+            Err(_) => {
+                self.summary.metadata_errors += 1;
+                self.unhealthy.store(true, Ordering::Release);
+            }
+        }
+    }
     pub(crate) fn unsupported(&mut self) {
         self.summary.unsupported += 1;
         self.unhealthy.store(true, Ordering::Release);
@@ -242,6 +252,7 @@ struct Counts {
 }
 struct Model {
     clock: Clock,
+    manifest: bool,
     first: i64,
     complete_from: i64,
     next: i64,
@@ -258,6 +269,7 @@ impl Model {
         let first = clock.second(clock.anchor);
         Self {
             clock,
+            manifest: false,
             first,
             complete_from: first + 1,
             next: first,
@@ -291,6 +303,12 @@ impl Model {
             return Err(io::Error::other(
                 "Lifecycle event arrived after finalization",
             ));
+        }
+        if self.manifest && modern && e.action == Action::Rundown && self.next > self.first {
+            // Enumeration was explicitly requested once at startup. A later
+            // rundown cannot recreate an owner whose ended evidence was
+            // already compacted. Leave unattributable bytes Unknown.
+            return Ok(());
         }
         let dest = if modern {
             &mut self.modern
@@ -326,12 +344,17 @@ impl Model {
                 "Clock gap exceeds bounded finalization interval",
             ));
         }
-        let resolver = Resolver::new(
-            self.classic.clone(),
-            self.modern.clone(),
-            self.observations.clone(),
-            self.clock.freq / 100,
-        );
+        let resolver = (!self.manifest).then(|| {
+            Resolver::new(
+                self.classic.clone(),
+                self.modern.clone(),
+                self.observations.clone(),
+                self.clock.freq / 100,
+            )
+        });
+        let manifest = self
+            .manifest
+            .then(|| identity::manifest_intervals(self.modern.clone()));
         let mut result = Vec::new();
         for second in self.next..until {
             self.recent.advance(second);
@@ -340,7 +363,17 @@ impl Model {
                 self.pending_count -= events.len();
                 for event in events {
                     let n = event.network;
-                    let key = match resolver.path(n.pid, n.time) {
+                    let choice = if let Some(r) = &resolver {
+                        r.path(n.pid, n.time)
+                    } else if let Some(life) = manifest
+                        .as_ref()
+                        .and_then(|m| lookup_interval(m, n.pid, n.time))
+                    {
+                        Choice::Path(life.label.as_str(), true)
+                    } else {
+                        Choice::Unknown
+                    };
+                    let key = match choice {
                         Choice::Path(path, _) => {
                             self.counts.known.add(n);
                             Some(path)
@@ -419,7 +452,11 @@ impl Model {
             .filter(|t| clock.second(t.time) < cutoff)
             .cloned()
             .collect();
-        let open_modern = intervals(prior);
+        let open_modern = if self.manifest {
+            identity::manifest_intervals(prior)
+        } else {
+            intervals(prior)
+        };
         self.modern.retain(|e| {
             clock.second(e.time) >= cutoff
                 || open_modern.get(&e.pid).is_some_and(|v| {
@@ -619,12 +656,18 @@ struct StreamReport {
     queries: u64,
     max_query_ms: f64,
 }
-fn aggregate(rx: Receiver<Event>, path: PathBuf, clock: Clock, live: bool) -> Result<StreamReport> {
+fn aggregate(
+    rx: Receiver<Event>,
+    path: PathBuf,
+    clock: Clock,
+    live: bool,
+    manifest: bool,
+) -> Result<StreamReport> {
     let mut owner = crate::lifecycle::Owner::acquire(
         path.parent()
             .ok_or_else(|| io::Error::other("History parent missing"))?,
     )?;
-    aggregate_owned(rx, &mut owner, clock, live, None, None)
+    aggregate_owned(rx, &mut owner, clock, live, None, None, manifest)
 }
 fn aggregate_owned(
     rx: Receiver<Event>,
@@ -633,8 +676,10 @@ fn aggregate_owned(
     live: bool,
     service: Option<&crate::service::Config>,
     ready: Option<SyncSender<()>>,
+    manifest: bool,
 ) -> Result<StreamReport> {
     let mut model = Model::new(clock);
+    model.manifest = manifest;
     let mut history = History::new(owner)?;
     let interface = if let Some(c) = service {
         Some(crate::pipe::LivePipe::start_service(
@@ -850,7 +895,7 @@ pub fn service_epoch(
     thread::scope(|scope| {
         let f = &failed;
         let aggregator = scope.spawn(move || {
-            let result = aggregate_owned(rx, owner, clock, false, Some(c), Some(ready))
+            let result = aggregate_owned(rx, owner, clock, false, Some(c), Some(ready), false)
                 .map_err(|e| e.to_string());
             if result.is_err() {
                 f.store(true, Ordering::Release);
@@ -1120,27 +1165,37 @@ fn verify_store(
 }
 /// No persistent service, firewall changes, or exported traffic data.
 pub fn run(seconds: u64, controlled: bool) -> Result<bool> {
-    run_inner(seconds, controlled, None, false)
+    run_inner(seconds, controlled, None, false, false)
 }
 pub fn run_load(seconds: u64, rate: u64) -> Result<bool> {
     if !(10..=120).contains(&seconds) || !(1..=128).contains(&rate) {
         return Err(io::Error::other("Invalid streaming load parameters").into());
     }
-    run_inner(seconds, true, Some(rate), false)
+    run_inner(seconds, true, Some(rate), false, false)
 }
 pub fn run_live_ordinary(seconds: u64) -> Result<bool> {
     if !(30..=120).contains(&seconds) {
         return Err(io::Error::other("Live interface ordinary test needs 30-120 seconds").into());
     }
-    run_inner(seconds, false, None, true)
+    run_inner(seconds, false, None, true, false)
 }
 pub fn run_live(seconds: u64, rate: u64) -> Result<bool> {
     if !(30..=120).contains(&seconds) || !(1..=128).contains(&rate) {
         return Err(io::Error::other("Invalid live interface parameters").into());
     }
-    run_inner(seconds, true, Some(rate), true)
+    run_inner(seconds, true, Some(rate), true, false)
 }
-fn run_inner(seconds: u64, controlled: bool, load_rate: Option<u64>, live: bool) -> Result<bool> {
+pub fn run_manifest(seconds: u64, controlled: bool) -> Result<bool> {
+    run_inner(seconds, controlled, None, false, true)
+}
+
+fn run_inner(
+    seconds: u64,
+    controlled: bool,
+    load_rate: Option<u64>,
+    live: bool,
+    manifest: bool,
+) -> Result<bool> {
     if !(10..=180).contains(&seconds) {
         return Err(io::Error::other("Streaming test duration must be 10-180 seconds").into());
     }
@@ -1158,7 +1213,7 @@ fn run_inner(seconds: u64, controlled: bool, load_rate: Option<u64>, live: bool)
     let failed = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&failed);
     let aggregator = thread::spawn(move || {
-        let result = aggregate(rx, worker_path, clock, live).map_err(|e| e.to_string());
+        let result = aggregate(rx, worker_path, clock, live, manifest).map_err(|e| e.to_string());
         if result.is_err() {
             signal.store(true, Ordering::Release);
         }
@@ -1166,7 +1221,7 @@ fn run_inner(seconds: u64, controlled: bool, load_rate: Option<u64>, live: bool)
     });
     let mut cases = Vec::new();
     let mut client = None;
-    let captured = crate::etw::capture_stream(Ingress::new(tx), || {
+    let captured = crate::etw::capture_stream_backend(Ingress::new(tx), manifest, || {
         let mut duration = seconds;
         if live {
             client = Some(crate::pipe::LiveClient::start(seconds - 10)?);
@@ -1196,7 +1251,8 @@ fn run_inner(seconds: u64, controlled: bool, load_rate: Option<u64>, live: bool)
     if let Some(c) = client {
         c.finish()?;
     }
-    let report = aggregated?;
+    let ((capture, ()), report) =
+        reconcile_service_results(captured, aggregated.map_err(|e| e.to_string()))?;
     if live
         && report
             .live_stats
@@ -1204,7 +1260,6 @@ fn run_inner(seconds: u64, controlled: bool, load_rate: Option<u64>, live: bool)
     {
         return Err(io::Error::other("Live interface recovery unqualified").into());
     }
-    let (capture, ()) = captured?;
     verify_store(
         &path,
         &report,
@@ -1226,7 +1281,7 @@ fn lifecycle_epoch(path: &Path) -> Result<StreamReport> {
     let failed = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&failed);
     let aggregator = thread::spawn(move || {
-        let result = aggregate(rx, worker_path, clock, true).map_err(|e| e.to_string());
+        let result = aggregate(rx, worker_path, clock, true, false).map_err(|e| e.to_string());
         if result.is_err() {
             signal.store(true, Ordering::Release);
         }
@@ -1612,6 +1667,62 @@ mod tests {
         assert!(s[1].apps.is_empty());
         assert!(!s[1].complete);
     }
+    #[test]
+    fn manifest_lifetime_survives_compaction_and_cannot_resurrect() {
+        let mut m = Model::new(clock());
+        m.manifest = true;
+        let first = r"C:\first\same.exe";
+        let second = r"C:\second\same.exe";
+        m.metadata(
+            transition(7, 1100, 1, Action::Rundown, Some(first)),
+            true,
+            false,
+        )
+        .unwrap();
+        m.net(event(7, 1050, 2)).unwrap(); // earlier than enumeration remains Unknown
+        m.net(event(7, 1500, 10)).unwrap();
+        m.finalize(3601, None).unwrap();
+        assert_eq!(m.counts.known.sent, 10);
+        assert_eq!(m.counts.unknown.sent, 2);
+        assert_eq!(m.modern.len(), 1);
+        m.net(event(7, 2500, 11)).unwrap();
+        m.metadata(transition(7, 2600, 1, Action::End, None), true, false)
+            .unwrap();
+        m.finalize(3602, None).unwrap();
+        assert_eq!(m.counts.known.sent, 21);
+        assert!(m.modern.is_empty());
+        m.metadata(
+            transition(7, 3100, 1, Action::Rundown, Some(first)),
+            true,
+            false,
+        )
+        .unwrap();
+        m.net(event(7, 3200, 5)).unwrap(); // delayed enumeration cannot resurrect closed owner
+        m.metadata(
+            transition(7, 3300, 2, Action::Start, Some(second)),
+            true,
+            false,
+        )
+        .unwrap();
+        m.net(event(7, 3500, 13)).unwrap();
+        let out = m.finalize(3603, None).unwrap();
+        assert!(
+            out[0]
+                .apps
+                .iter()
+                .any(|a| a.app == AppId::unknown() && a.sent == 5)
+        );
+        assert!(
+            out[0]
+                .apps
+                .iter()
+                .any(|a| a.app == AppId::verified(second).unwrap() && a.sent == 13)
+        );
+        assert_eq!(m.counts.known.sent, 34);
+        assert_eq!(m.counts.unknown.sent, 7);
+        assert!(m.classic.is_empty());
+    }
+
     #[test]
     fn callback_queue_overflow_returns_explicit_loss_totals() {
         let (tx, rx) = mpsc::sync_channel(1);

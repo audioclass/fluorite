@@ -25,6 +25,8 @@ use windows_sys::{
     core::GUID,
 };
 
+const MANIFEST_NETWORK: GUID = GUID::from_u128(0x7dd42a49_5329_4832_8dfd_43d979153a88);
+const MANIFEST_NETWORK_KEYWORDS: u64 = 0x30;
 const TCP: GUID = GUID::from_u128(0x9a280ac0_c8e0_11d1_84e2_00c04fb998a2);
 const UDP: GUID = GUID::from_u128(0xbf3a50c5_a9c9_4988_a005_2df0b7c80f80);
 const MAX_FLOWS: usize = 16_384;
@@ -198,10 +200,27 @@ struct Session {
     stopped: bool,
     lease: Option<TraceLease>,
     audit: bool,
+    manifest: bool,
 }
 
 impl Session {
     fn start(audit: bool, paths: bool, service_dir: Option<&Path>) -> io::Result<Self> {
+        Self::start_backend(audit, paths, service_dir, false)
+    }
+
+    fn start_backend(
+        audit: bool,
+        paths: bool,
+        service_dir: Option<&Path>,
+        manifest: bool,
+    ) -> io::Result<Self> {
+        if manifest && service_dir.is_some() {
+            // Installed candidate requires separately verified fixed-session
+            // ACL and ownership lifecycle. Keep that path unavailable.
+            return Err(io::Error::other(
+                "Manifest service installation not yet qualified",
+            ));
+        }
         let mut guid = GUID::from_u128(0);
         // SAFETY: valid output pointer to GUID.
         let hr = unsafe { CoCreateGuid(&mut guid) };
@@ -226,6 +245,10 @@ impl Session {
             .map(|dir| TraceLease::prepare(dir, &guid))
             .transpose()?;
         let mut props = Properties::new(&name, guid, audit);
+        if manifest {
+            props.header.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+            props.header.EnableFlags = 0;
+        }
         if service_dir.is_some() {
             props.header.LogFileMode |= EVENT_TRACE_STOP_ON_HYBRID_SHUTDOWN;
         }
@@ -245,7 +268,25 @@ impl Session {
             stopped: false,
             lease,
             audit,
+            manifest,
         };
+        if manifest {
+            let status = unsafe {
+                EnableTraceEx2(
+                    session.handle,
+                    &MANIFEST_NETWORK,
+                    EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                    TRACE_LEVEL_INFORMATION as u8,
+                    MANIFEST_NETWORK_KEYWORDS,
+                    0,
+                    0,
+                    ptr::null(),
+                )
+            };
+            if status != 0 {
+                return Err(win_error("EnableTraceEx2 (manifest network)", status));
+            }
+        }
         if paths {
             let status = unsafe {
                 EnableTraceEx2(
@@ -269,8 +310,34 @@ impl Session {
         Ok(session)
     }
 
+    fn request_rundown(&self) -> io::Result<()> {
+        let status = unsafe {
+            EnableTraceEx2(
+                self.handle,
+                &identity::PROVIDER,
+                EVENT_CONTROL_CODE_CAPTURE_STATE,
+                TRACE_LEVEL_INFORMATION as u8,
+                identity::PROCESS_KEYWORD,
+                0,
+                0,
+                ptr::null(),
+            )
+        };
+        if status != 0 {
+            return Err(win_error(
+                "EnableTraceEx2 (manifest process rundown)",
+                status,
+            ));
+        }
+        Ok(())
+    }
+
     fn control(&self, code: u32) -> io::Result<EVENT_TRACE_PROPERTIES> {
         let mut props = Properties::new(&self.name, self.guid, self.audit);
+        if self.manifest {
+            props.header.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+            props.header.EnableFlags = 0;
+        }
         // SAFETY: valid owned session handle and writable properties storage.
         let status = unsafe { ControlTraceW(self.handle, ptr::null(), &mut props.header, code) };
         if status == 0 {
@@ -303,6 +370,7 @@ impl Drop for Session {
 }
 
 struct Consumer {
+    manifest: bool,
     stats: Stats,
     audit: Option<Audit>,
     metadata_error: Option<String>,
@@ -322,7 +390,11 @@ unsafe extern "system" fn callback(record: *mut EVENT_RECORD) {
     };
     if same_guid(&record.EventHeader.ProviderId, &identity::PROVIDER) {
         if let Some(ingress) = consumer.stream.as_mut() {
-            ingress.modern(record);
+            if consumer.manifest {
+                ingress.manifest(record);
+            } else {
+                ingress.modern(record);
+            }
         } else if let Some(evidence) = consumer.identity.as_mut() {
             evidence.modern_event(record);
         }
@@ -356,10 +428,14 @@ unsafe extern "system" fn callback(record: *mut EVENT_RECORD) {
         }
         return;
     }
-    let protocol = if same_guid(&record.EventHeader.ProviderId, &TCP) {
-        Protocol::Tcp
-    } else if same_guid(&record.EventHeader.ProviderId, &UDP) {
-        Protocol::Udp
+    let provider = &record.EventHeader.ProviderId;
+    let manifest_network = consumer.manifest && same_guid(provider, &MANIFEST_NETWORK);
+    let protocol = if !consumer.manifest && same_guid(provider, &TCP) {
+        Some(Protocol::Tcp)
+    } else if !consumer.manifest && same_guid(provider, &UDP) {
+        Some(Protocol::Udp)
+    } else if manifest_network {
+        None
     } else {
         return;
     };
@@ -375,12 +451,12 @@ unsafe extern "system" fn callback(record: *mut EVENT_RECORD) {
             )
         }
     };
-    let decoded = decode(
-        protocol,
-        record.EventHeader.EventDescriptor.Version,
-        record.EventHeader.EventDescriptor.Opcode,
-        data,
-    );
+    let d = record.EventHeader.EventDescriptor;
+    let decoded = if let Some(protocol) = protocol {
+        decode(protocol, d.Version, d.Opcode, data)
+    } else {
+        crate::net::decode_manifest(d.Version, d.Id, data)
+    };
     if let (Some(ingress), Decode::Data(event)) = (consumer.stream.as_mut(), &decoded) {
         ingress.network(crate::destination::Net {
             network: Network {
@@ -440,6 +516,15 @@ pub fn capture_stream<T>(
 ) -> io::Result<(Capture, T)> {
     capture_inner(true, true, Some(ingress), None, work)
 }
+/// The finite manifest candidate allocates no installed-session ACL.
+pub fn capture_stream_backend<T>(
+    ingress: stream::Ingress,
+    manifest: bool,
+    work: impl FnOnce() -> io::Result<T>,
+) -> io::Result<(Capture, T)> {
+    capture_inner_backend(true, true, Some(ingress), None, manifest, work)
+}
+
 pub fn capture_service_stream<T>(
     ingress: stream::Ingress,
     dir: &Path,
@@ -455,9 +540,20 @@ fn capture_inner<T>(
     service_dir: Option<&Path>,
     work: impl FnOnce() -> io::Result<T>,
 ) -> io::Result<(Capture, T)> {
+    capture_inner_backend(audit, paths, stream, service_dir, false, work)
+}
+
+fn capture_inner_backend<T>(
+    audit: bool,
+    paths: bool,
+    stream: Option<stream::Ingress>,
+    service_dir: Option<&Path>,
+    manifest: bool,
+    work: impl FnOnce() -> io::Result<T>,
+) -> io::Result<(Capture, T)> {
     let health = stream.as_ref().map(stream::Ingress::health_signal);
     let start_before = identity::qpc()?;
-    let mut session = Session::start(audit, paths, service_dir)?;
+    let mut session = Session::start_backend(audit, paths, service_dir, manifest)?;
     if let Some(ref signal) = health {
         signal.begin(start_before, identity::qpc()?)?;
     }
@@ -466,6 +562,7 @@ fn capture_inner<T>(
     let (tx, rx) = mpsc::sync_channel(1);
     let consumer = thread::spawn(move || -> io::Result<Consumer> {
         let mut state = Box::new(Consumer {
+            manifest,
             stats: if stream.is_some() {
                 Stats::totals_only()
             } else {
@@ -529,6 +626,20 @@ fn capture_inner<T>(
     };
     // Give the consumer a scheduling opportunity before starting test traffic.
     thread::sleep(Duration::from_millis(250));
+    if manifest {
+        if let Err(error) = session.request_rundown() {
+            if session.stop().is_err() {
+                unsafe {
+                    CloseTrace(handle);
+                }
+            }
+            let _ = consumer.join();
+            return Err(error);
+        }
+        // The provider emits enumeration records after capture-state; permit
+        // the regular ETW flush before generating a controlled workload.
+        thread::sleep(Duration::from_millis(1000));
+    }
     let result = if let Some(signal) = health {
         // Query only our own trace periodically. No callback is blocked by
         // database work or a health checkpoint.

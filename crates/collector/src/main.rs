@@ -359,6 +359,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             clean
         }
+        Some("manifest-stream-test") | Some("manifest-stream-capture") => {
+            let controlled = command == Some("manifest-stream-test");
+            let seconds: u64 = args
+                .get(2)
+                .map(String::as_str)
+                .unwrap_or(if controlled { "15" } else { "60" })
+                .parse()?;
+            let clean = stream::run_manifest(seconds, controlled)?;
+            metrics::print(start.elapsed())?;
+            println!(
+                "Manifest candidate collector/history comparison: {}",
+                if clean { "PASS" } else { "NOT QUALIFIED" }
+            );
+            clean
+        }
         Some("stream-test") | Some("stream-capture") => {
             let controlled = command == Some("stream-test");
             let seconds: u64 = args

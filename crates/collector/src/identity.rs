@@ -178,6 +178,31 @@ pub(crate) fn decode_modern(
         2 => Action::End,
         _ => return Ok(None),
     };
+    decode_process_transition(record, map, action)
+}
+
+/// Manifest-only candidate: event 15 is an observation during rundown,
+/// not an assertion that the process was alive since the capture began.
+pub(crate) fn decode_manifest(
+    record: &EVENT_RECORD,
+    map: &DeviceMap,
+) -> io::Result<Option<Transition>> {
+    let d = record.EventHeader.EventDescriptor;
+    let action = match d.Id {
+        1 if d.Version <= 4 => Action::Start,
+        2 if d.Version <= 2 => Action::End,
+        15 if d.Version <= 2 => Action::Rundown,
+        1 | 2 | 15 => return Err(io::Error::other("Unsupported manifest process version")),
+        _ => return Ok(None),
+    };
+    decode_process_transition(record, map, action)
+}
+
+fn decode_process_transition(
+    record: &EVENT_RECORD,
+    map: &DeviceMap,
+    action: Action,
+) -> io::Result<Option<Transition>> {
     let time = record.EventHeader.TimeStamp;
     if time <= 0 {
         return Err(io::Error::other("Invalid modern process timestamp"));
@@ -199,7 +224,7 @@ pub(crate) fn decode_modern(
     if key == 0 {
         return Err(io::Error::other("Modern creation key zero"));
     }
-    let label = if action == Action::Start {
+    let label = if action != Action::End {
         let mut buffer = [0u8; 4096];
         property(record, "ImageName", &mut buffer)
             .ok()
@@ -231,6 +256,27 @@ pub(crate) fn decode_modern(
         action,
         label,
     }))
+}
+
+/// A rundown can establish an as-yet-unseen lifetime, but must not
+/// overwrite a prior start/exit for that PID. In particular, a delayed
+/// enumeration record must never revive an already-exited process.
+/// At an identical timestamp keep all records so the interval model can
+/// conservatively reject an ambiguous boundary.
+pub(crate) fn manifest_intervals(
+    mut events: Vec<Transition>,
+) -> HashMap<u32, Vec<crate::attribution::Interval>> {
+    events.sort_unstable_by_key(|e| (e.pid, e.time));
+    let mut last = None;
+    let mut first_time = 0;
+    events.retain(|e| {
+        if last != Some(e.pid) {
+            last = Some(e.pid);
+            first_time = e.time;
+        }
+        e.action != Action::Rundown || e.time == first_time
+    });
+    intervals(events)
 }
 
 pub struct Evidence {
@@ -751,5 +797,60 @@ mod tests {
             choose(Some(&a), Some(r"C:\B\app.exe")),
             Choice::Conflict
         ));
+    }
+}
+
+#[cfg(test)]
+mod manifest_lifetime_tests {
+    use super::*;
+
+    fn e(time: i64, key: u64, action: Action, path: Option<&str>) -> Transition {
+        Transition {
+            pid: 42,
+            time,
+            key,
+            action,
+            label: path.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn enumeration_does_not_backdate_or_resurrect_owners() {
+        let a = r"C:\first\same.exe";
+        let b = r"C:\second\same.exe";
+        let by_pid = manifest_intervals(vec![
+            e(25, 2, Action::Start, Some(b)),
+            e(10, 1, Action::Rundown, Some(a)),
+            e(20, 1, Action::End, None),
+            e(30, 1, Action::Rundown, Some(a)),
+            e(35, 1, Action::End, None),
+            e(40, 2, Action::End, None),
+        ]);
+        assert!(lookup_interval(&by_pid, 42, 9).is_none());
+        assert_eq!(lookup_interval(&by_pid, 42, 15).unwrap().label, a);
+        assert!(lookup_interval(&by_pid, 42, 22).is_none());
+        assert_eq!(lookup_interval(&by_pid, 42, 36).unwrap().label, b);
+        assert!(lookup_interval(&by_pid, 42, 40).is_none());
+    }
+
+    #[test]
+    fn unresolvable_path_or_ambiguous_start_stays_unknown() {
+        let a = r"C:\first\same.exe";
+        let b = r"C:\second\same.exe";
+        let by_pid = manifest_intervals(vec![
+            e(10, 1, Action::Start, None),
+            e(15, 1, Action::Rundown, Some(a)),
+            e(20, 1, Action::End, None),
+            e(25, 2, Action::Start, Some(b)),
+            e(25, 3, Action::Rundown, Some(a)),
+        ]);
+        assert!(lookup_interval(&by_pid, 42, 16).is_none());
+        // A later rundown is ignored; a properly timestamped start is usable.
+        assert_eq!(lookup_interval(&by_pid, 42, 26).unwrap().label, b);
+        let ambiguous = manifest_intervals(vec![
+            e(10, 1, Action::Rundown, Some(a)),
+            e(10, 2, Action::Start, Some(b)),
+        ]);
+        assert!(lookup_interval(&ambiguous, 42, 11).is_none());
     }
 }

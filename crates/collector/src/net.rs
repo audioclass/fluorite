@@ -52,6 +52,31 @@ pub fn decode(protocol: Protocol, version: u8, opcode: u8, data: &[u8]) -> Decod
     if version != 2 {
         return Decode::UnsupportedVersion;
     }
+    decode_payload(protocol, v6, direction, data)
+}
+
+/// Experimental manifest-based network provider. Event IDs differ for UDP;
+/// v0 exposes the same documented PID/size/address/port prefix. The existing
+/// TCP receive orientation remains a hypothesis until the live peer fixture.
+pub fn decode_manifest(version: u8, id: u16, data: &[u8]) -> Decode {
+    let (protocol, v6, direction) = match id {
+        10 => (Protocol::Tcp, false, Direction::Send),
+        11 => (Protocol::Tcp, false, Direction::Receive),
+        26 => (Protocol::Tcp, true, Direction::Send),
+        27 => (Protocol::Tcp, true, Direction::Receive),
+        42 => (Protocol::Udp, false, Direction::Send),
+        43 => (Protocol::Udp, false, Direction::Receive),
+        58 => (Protocol::Udp, true, Direction::Send),
+        59 => (Protocol::Udp, true, Direction::Receive),
+        _ => return Decode::Ignored,
+    };
+    if version != 0 {
+        return Decode::UnsupportedVersion;
+    }
+    decode_payload(protocol, v6, direction, data)
+}
+
+fn decode_payload(protocol: Protocol, v6: bool, direction: Direction, data: &[u8]) -> Decode {
     let width = if v6 { 16 } else { 4 };
     if data.len() < 8 + width * 2 + 4 {
         return Decode::Truncated;
@@ -257,5 +282,54 @@ mod tests {
         assert_eq!(stats.over_cap.events, 1);
         assert_eq!(stats.over_cap.bytes, 4096);
         assert_eq!(stats.flows.values().next().unwrap().events, 2);
+    }
+}
+
+#[cfg(test)]
+mod manifest_tests {
+    use super::*;
+    #[test]
+    fn every_manifest_direction_and_address_family_is_explicit() {
+        for (id, protocol, v6, direction) in [
+            (10, Protocol::Tcp, false, Direction::Send),
+            (11, Protocol::Tcp, false, Direction::Receive),
+            (26, Protocol::Tcp, true, Direction::Send),
+            (27, Protocol::Tcp, true, Direction::Receive),
+            (42, Protocol::Udp, false, Direction::Send),
+            (43, Protocol::Udp, false, Direction::Receive),
+            (58, Protocol::Udp, true, Direction::Send),
+            (59, Protocol::Udp, true, Direction::Receive),
+        ] {
+            let mut data = Vec::new();
+            data.extend(1234u32.to_le_bytes());
+            data.extend(4096u32.to_le_bytes());
+            let len = if v6 { 16 } else { 4 };
+            data.extend(vec![1; len]);
+            data.extend(vec![2; len]);
+            data.extend(443u16.to_be_bytes());
+            data.extend(40000u16.to_be_bytes());
+            let Decode::Data(e) = decode_manifest(0, id, &data) else {
+                panic!("manifest data event did not decode");
+            };
+            assert_eq!(e.flow.pid, 1234);
+            assert_eq!(e.bytes, 4096);
+            assert_eq!(e.flow.protocol, protocol);
+            assert_eq!(e.flow.direction, direction);
+            assert_eq!(e.flow.source.is_ipv6(), v6);
+            let reversed = protocol == Protocol::Tcp && direction == Direction::Receive;
+            assert_eq!(e.flow.source.port(), if reversed { 443 } else { 40000 });
+            assert_eq!(
+                e.flow.destination.port(),
+                if reversed { 40000 } else { 443 }
+            );
+            assert_eq!(decode_manifest(1, id, &data), Decode::UnsupportedVersion);
+            assert_eq!(
+                decode_manifest(0, id, &data[..data.len() - 1]),
+                Decode::Truncated
+            );
+        }
+        for id in [12, 13, 14, 15, 16, 17, 18, 28, 29, 30, 31, 32, 34, 49, 255] {
+            assert_eq!(decode_manifest(0, id, &[]), Decode::Ignored);
+        }
     }
 }
