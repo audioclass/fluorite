@@ -2332,10 +2332,7 @@ impl ProtectView {
             let eligible = data
                 .apps
                 .iter()
-                .filter(|a| {
-                    a.activity == RecentActivity::Observed
-                        || (a.traffic_listed && a.row.traffic != [0; 3])
-                })
+                .filter(|a| a.activity == RecentActivity::Observed)
                 .map(|a| a.row.key.clone());
             let visible: Vec<_> = self.visible.iter().map(|p| format!("app:{p}")).collect();
             sparks.poll(self.scope, Range::Live, eligible, &visible);
@@ -2450,7 +2447,7 @@ impl ProtectView {
                                     }
                                 }
                                 let graph_rect=egui::Rect::from_center_size(rects[4].center(),Vec2::new(rects[4].width().min(158.0),22.0));
-                                if let Some(sparks)=&self.sparks {sparks.paint(ui,graph_rect,&a.row.key);} else {spark(ui,graph_rect,None);}
+                                if a.activity==RecentActivity::Observed && let Some(sparks)=&self.sparks {sparks.paint_active(ui,graph_rect,&a.row.key);}
                                 for (index,color,num) in [(5,MINT,a.row.traffic[1]),(6,LILAC,a.row.traffic[0])] {
                                     let mut cell=cell_ui(ui,index,rects[index]);
                                     let value=if a.traffic_listed {size(num)}else{"-".into()};
@@ -2712,7 +2709,7 @@ fn protect_continuous_scroll_and_search_keep_exact_identity() {
                     title: format!("Example {n:03}"),
                     ..Default::default()
                 },
-                activity: RecentActivity::Unknown,
+                activity: RecentActivity::Observed,
                 rules: [DirectionRules::default(); 2],
                 traffic_listed: true,
             }
@@ -4231,4 +4228,34 @@ fn firewall_discards_old_window_reply_after_range_change() {
     assert!(view.data.is_none());
     assert!(!view.waiting);
     assert!(view.next <= Instant::now());
+}
+
+#[cfg(test)]
+#[test]
+fn firewall_spark_cache_only_includes_recent_activity_not_historical_totals() {
+    let ctx = egui::Context::default();
+    let mut view = ProtectView::new(ctx.clone(), true);
+    let apps = &mut view.data.as_mut().unwrap().apps;
+    apps[0].activity = RecentActivity::Observed;
+    apps[1].activity = RecentActivity::NoneAttributed;
+    apps[2].activity = RecentActivity::Unknown;
+    let keys: Vec<_> = apps.iter().take(3).map(|a| a.row.key.clone()).collect();
+    assert!(apps[1].row.traffic != [0; 3]);
+    ctx.run_ui(egui::RawInput::default(), |ui| {
+        view.ui(ui);
+    })
+    .drop_without_applying_deltas();
+    let cache = view.sparks.as_ref().unwrap();
+    assert!(cache.contains(&keys[0]));
+    assert!(!cache.contains(&keys[1]));
+    assert!(!cache.contains(&keys[2]));
+    view.data.as_mut().unwrap().apps[0].activity = RecentActivity::NoneAttributed;
+    view.data.as_mut().unwrap().apps[1].activity = RecentActivity::Observed;
+    ctx.run_ui(egui::RawInput::default(), |ui| {
+        view.ui(ui);
+    })
+    .drop_without_applying_deltas();
+    let cache = view.sparks.as_ref().unwrap();
+    assert!(!cache.contains(&keys[0]));
+    assert!(cache.contains(&keys[1]));
 }

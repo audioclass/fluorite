@@ -339,6 +339,17 @@ impl SparkCache {
     pub(super) fn len(&self) -> usize {
         self.graphs.len()
     }
+    /// Firewall suppresses empty or not-yet-loaded charts entirely. The
+    /// Overview table retains its existing presentation.
+    pub(super) fn paint_active(&self, ui: &mut egui::Ui, rect: egui::Rect, key: &str) {
+        if self
+            .graphs
+            .get(key)
+            .is_some_and(|c| c.graph.points.iter().any(|p| p.rx > 0 || p.tx > 0))
+        {
+            self.paint(ui, rect, key);
+        }
+    }
     pub(super) fn paint(&self, ui: &mut egui::Ui, rect: egui::Rect, key: &str) {
         let cached = self.graphs.get(key);
         let response = protect::spark(ui, rect, cached.map(|c| &c.graph));
