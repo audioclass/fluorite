@@ -2,7 +2,7 @@
 
 A lightweight, open-source network monitor and firewall for Windows, built in Rust.
 
-**Status:** Early engineering prototype. Not a firewall yet; do not replace existing protection.
+**Status:** Early engineering prototype. Native collector and firewall control primitives are qualified in a disposable VM; the native GUI is a development preview. Do not replace existing protection yet.
 
 fluorite aims to make network activity understandable without leaving a large graphical application in memory. It uses Windows-native facilities, keeps data local, and will work alongside Windows Defender Firewall.
 
@@ -10,7 +10,7 @@ See [requirements and milestones](docs/requirements.md) and [validation plan](do
 
 ## Development
 
-Windows x64, stable Rust 1.89 or newer (MSVC toolchain), Windows SDK.
+Windows x64, stable Rust 1.95 or newer for the full GUI workspace (MSVC toolchain), Windows SDK. The collector/history/IPC crates retain their 1.89 minimum.
 
 ```powershell
 cargo test --workspace --locked
@@ -86,3 +86,11 @@ bytes are written provisionally until ETW health checks confirm their
 coverage; durable gap and abrupt-epoch recovery are also validated on
 scratch databases. Production service ownership, restart, access control,
 and UI remain to be qualified.
+
+## Native UI development preview
+
+The `fluorite-ui` process uses egui with the native Glow renderer, default fonts and accessibility, not an embedded browser or background UI runtime. It exits when the window closes. The GUI reads typed and bounded responses using the same pinned shared IPC crate as the installed-service qualification client. To inspect the layout without installing a service or changing firewall rules:
+
+    cargo run -p fluorite-ui --release --locked -- --demo
+
+Demo data is clearly marked and does not originate from the network or the installed rule stores. The normal mode queries the authorized collector; unavailable and incomplete data are explicitly represented. Rule list/editing UI, tray, retention settings, production Ask to Connect mode and installer still require integration and qualification.

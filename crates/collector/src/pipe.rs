@@ -1,14 +1,17 @@
 //! Isolated named-pipe transport qualification. No service is registered.
 //! The installed client must independently resolve and pin its SCM server.
 use crate::protocol;
+pub(crate) use fluorite_ipc::query_named;
+use fluorite_ipc::{
+    ACCESS, DEADLINE, Handle, check, exchange, open, operation, read, receive, wide, write,
+};
 use std::{
     io, ptr,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
-        LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     Security::{
         Authorization::{
@@ -17,16 +20,13 @@ use windows_sys::Win32::{
         GetTokenInformation, RevertToSelf, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
     },
     Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES,
-        FILE_READ_DATA, FILE_WRITE_DATA, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
-        SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, SYNCHRONIZE, WriteFile,
+        FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
     },
     System::{
         IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
         Pipes::{
-            ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId,
-            ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-            PIPE_TYPE_BYTE, PIPE_WAIT,
+            ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, ImpersonateNamedPipeClient,
+            PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
         },
         Threading::{
             CreateEventW, GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
@@ -34,25 +34,6 @@ use windows_sys::Win32::{
         },
     },
 };
-const ACCESS: u32 = FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
-const DEADLINE: Duration = Duration::from_secs(4);
-struct Handle(HANDLE);
-impl Handle {
-    fn new(h: HANDLE) -> io::Result<Self> {
-        if h.is_null() || h == INVALID_HANDLE_VALUE {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(Self(h))
-        }
-    }
-}
-impl Drop for Handle {
-    fn drop(&mut self) {
-        unsafe {
-            CloseHandle(self.0);
-        }
-    }
-}
 struct Local(*mut core::ffi::c_void);
 impl Drop for Local {
     fn drop(&mut self) {
@@ -60,16 +41,6 @@ impl Drop for Local {
             LocalFree(self.0);
         }
     }
-}
-fn check(ok: i32) -> io::Result<()> {
-    if ok == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(Some(0)).collect()
 }
 fn sid(token: HANDLE) -> io::Result<String> {
     let mut len = 0;
@@ -125,96 +96,6 @@ fn authenticate(pipe: HANDLE, allowed: &str) -> io::Result<()> {
         ));
     }
     Ok(())
-}
-fn pending(h: HANDLE, over: &OVERLAPPED, deadline: Instant) -> io::Result<u32> {
-    let ms = deadline
-        .saturating_duration_since(Instant::now())
-        .as_millis()
-        .min(u32::MAX as u128) as u32;
-    let wait = unsafe { WaitForSingleObject(over.hEvent, ms) };
-    if wait != WAIT_OBJECT_0 {
-        let error = if wait == WAIT_TIMEOUT {
-            io::Error::new(io::ErrorKind::TimedOut, "Pipe deadline")
-        } else {
-            io::Error::last_os_error()
-        };
-        // Cancellation is asynchronous. Drain the operation before releasing
-        // its stack OVERLAPPED, event handle or borrowed byte buffer.
-        unsafe {
-            CancelIoEx(h, over);
-            let mut ignored = 0;
-            GetOverlappedResult(h, over, &mut ignored, 1);
-        }
-        return Err(error);
-    }
-    let mut done = 0;
-    check(unsafe { GetOverlappedResult(h, over, &mut done, 0) })?;
-    Ok(done)
-}
-fn operation(
-    h: HANDLE,
-    deadline: Instant,
-    invoke: impl FnOnce(*mut OVERLAPPED, *mut u32) -> i32,
-    connect: bool,
-) -> io::Result<u32> {
-    if Instant::now() >= deadline {
-        return Err(io::Error::new(io::ErrorKind::TimedOut, "Pipe deadline"));
-    }
-    let ev = Handle::new(unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) })?;
-    let mut over: OVERLAPPED = unsafe { std::mem::zeroed() };
-    over.hEvent = ev.0;
-    let mut done = 0;
-    if invoke(&mut over, &mut done) != 0 {
-        return Ok(done);
-    }
-    let error = io::Error::last_os_error();
-    match error.raw_os_error().map(|v| v as u32) {
-        Some(ERROR_IO_PENDING) => pending(h, &over, deadline),
-        Some(ERROR_PIPE_CONNECTED) if connect => Ok(0),
-        _ => Err(error),
-    }
-}
-fn read(h: HANDLE, buf: &mut [u8], deadline: Instant) -> io::Result<()> {
-    let mut offset = 0;
-    while offset < buf.len() {
-        let b = &mut buf[offset..];
-        let n = operation(
-            h,
-            deadline,
-            |ov, d| unsafe { ReadFile(h, b.as_mut_ptr(), b.len() as u32, d, ov) },
-            false,
-        )? as usize;
-        if n == 0 || n > b.len() {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Pipe closed"));
-        }
-        offset += n;
-    }
-    Ok(())
-}
-fn write(h: HANDLE, buf: &[u8], deadline: Instant) -> io::Result<()> {
-    let mut offset = 0;
-    while offset < buf.len() {
-        let b = &buf[offset..];
-        let n = operation(
-            h,
-            deadline,
-            |ov, d| unsafe { WriteFile(h, b.as_ptr(), b.len() as u32, d, ov) },
-            false,
-        )? as usize;
-        if n == 0 || n > b.len() {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "Pipe closed"));
-        }
-        offset += n;
-    }
-    Ok(())
-}
-fn receive(h: HANDLE, limit: usize, deadline: Instant) -> io::Result<(u8, Vec<u8>)> {
-    let mut head = [0; protocol::HEADER];
-    read(h, &mut head, deadline)?;
-    let (kind, len) = protocol::header(&head, limit)?;
-    let mut body = vec![0; len];
-    read(h, &mut body, deadline)?;
-    Ok((kind, body))
 }
 fn create(name: &str, allowed: &str) -> io::Result<Handle> {
     create_for(name, allowed, None)
@@ -297,39 +178,17 @@ fn serve_connected(
     deadline: Instant,
     dispatch: impl FnOnce(protocol::Request) -> io::Result<Vec<u8>>,
 ) -> io::Result<()> {
-    let (kind, body) = receive(h.0, protocol::REQUEST_MAX, deadline)?;
+    let (kind, body) = receive(h, protocol::REQUEST_MAX, deadline)?;
     authenticate(h.0, allowed)?;
     let req = protocol::parse(kind, &body)?;
     let reply = dispatch(req)?;
-    write(h.0, &reply, deadline)?;
+    write(h, &reply, deadline)?;
     let mut ack = [0];
-    read(h.0, &mut ack, deadline)?;
+    read(h, &mut ack, deadline)?;
     if ack != [0xAC] {
         return Err(io::Error::other("Invalid reply acknowledgement"));
     }
     Ok(())
-}
-fn open(name: &str, expected_pid: u32) -> io::Result<Handle> {
-    let h = Handle::new(unsafe {
-        CreateFileW(
-            wide(name).as_ptr(),
-            ACCESS,
-            0,
-            ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-            ptr::null_mut(),
-        )
-    })?;
-    let mut pid = 0;
-    check(unsafe { GetNamedPipeServerProcessId(h.0, &mut pid) })?;
-    if pid != expected_pid {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Unexpected pipe server",
-        ));
-    }
-    Ok(h)
 }
 pub(crate) fn service_query(
     pid: u32,
@@ -338,48 +197,6 @@ pub(crate) fn service_query(
     body: &[u8],
 ) -> io::Result<Vec<u8>> {
     query_named(crate::service::PIPE_NAME, pid, verify, kind, body)
-}
-pub(crate) fn query_named(
-    name: &str,
-    pid: u32,
-    verify: impl FnOnce() -> io::Result<()>,
-    kind: u8,
-    body: &[u8],
-) -> io::Result<Vec<u8>> {
-    // The server retains one protected pipe instance. Its acknowledgement may
-    // arrive just before it disconnects the previous client; wait only for busy,
-    // not permission failures or an unexpected server identity.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let h = loop {
-        match open(name, pid) {
-            Ok(h) => break h,
-            Err(e) if e.raw_os_error() == Some(231) && Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(e) => return Err(e),
-        }
-    };
-    verify()?;
-    let (code, response) = exchange(&h, &protocol::frame(kind, body, protocol::REQUEST_MAX)?)?;
-    if code != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            if name == crate::service::PIPE_NAME {
-                "Service data unavailable".to_owned()
-            } else {
-                String::from_utf8(response)
-                    .unwrap_or_else(|_| "Firewall operation unavailable".to_owned())
-            },
-        ));
-    }
-    Ok(response)
-}
-fn exchange(h: &Handle, request: &[u8]) -> io::Result<(u8, Vec<u8>)> {
-    let deadline = Instant::now() + DEADLINE;
-    write(h.0, request, deadline)?;
-    let response = receive(h.0, protocol::RESPONSE_MAX, deadline)?;
-    write(h.0, &[0xAC], deadline)?;
-    Ok(response)
 }
 // One stable pipe instance; reconnect on the same handle rather than
 // surrendering its name between sessions. Only the dedicated transport thread
@@ -479,7 +296,7 @@ pub(crate) fn firewall_serve(
         }
         let deadline = Instant::now() + DEADLINE;
         let result = (|| -> io::Result<()> {
-            let (kind, body) = receive(h.0, protocol::REQUEST_MAX, deadline)?;
+            let (kind, body) = receive(&h, protocol::REQUEST_MAX, deadline)?;
             authenticate(h.0, allowed)?;
             if stop.load(Ordering::Acquire) {
                 return Err(io::Error::other("Firewall broker stopping"));
@@ -494,9 +311,9 @@ pub(crate) fn firewall_serve(
                     protocol::frame(1, &bytes[..bytes.len().min(512)], protocol::RESPONSE_MAX)?
                 }
             };
-            write(h.0, &reply, deadline)?;
+            write(&h, &reply, deadline)?;
             let mut ack = [0];
-            read(h.0, &mut ack, deadline)?;
+            read(&h, &mut ack, deadline)?;
             if ack != [0xAC] {
                 return Err(io::Error::other("Invalid reply acknowledgement"));
             }
@@ -702,7 +519,7 @@ fn connect_live(pid: u32) -> io::Result<Handle> {
 /// while the owner stops, without sending commands or changing configuration.
 pub fn lifecycle_stall() -> io::Result<()> {
     let h = connect_live(std::process::id())?;
-    write(h.0, b"F", Instant::now() + Duration::from_secs(1))?;
+    write(&h, b"F", Instant::now() + Duration::from_secs(1))?;
     std::thread::sleep(Duration::from_millis(4750));
     Ok(())
 }
@@ -844,7 +661,7 @@ pub fn live_client(pid: u32, seconds: u64) -> io::Result<()> {
     // Hold a partially transmitted request longer than the server deadline.
     // The independent collector must continue to finalize and commit.
     let stall = connect_live(pid)?;
-    write(stall.0, b"F", Instant::now() + Duration::from_secs(1))?;
+    write(&stall, b"F", Instant::now() + Duration::from_secs(1))?;
     std::thread::sleep(Duration::from_millis(4750));
     drop(stall);
     let mut verified = 0u64;
@@ -1353,7 +1170,7 @@ mod tests {
                 [vec![0], (-1i64).to_le_bytes().to_vec()].concat()
             );
             let stalled = connect();
-            write(stalled.0, b"F", Instant::now() + DEADLINE).unwrap();
+            write(&stalled, b"F", Instant::now() + DEADLINE).unwrap();
             let now = Instant::now();
             let batch = TimelineBatch::new(
                 [9; 16],
@@ -1501,9 +1318,9 @@ mod tests {
                         if mode == 1 {
                             let mut head = protocol::frame(1, &[], protocol::REQUEST_MAX).unwrap();
                             head[5..9].copy_from_slice(&u32::MAX.to_le_bytes());
-                            write(h.0, &head, Instant::now() + DEADLINE).unwrap();
+                            write(&h, &head, Instant::now() + DEADLINE).unwrap();
                             assert!(
-                                receive(h.0, protocol::RESPONSE_MAX, Instant::now() + DEADLINE)
+                                receive(&h, protocol::RESPONSE_MAX, Instant::now() + DEADLINE)
                                     .is_err()
                             );
                         }

@@ -1,7 +1,7 @@
 //! Bounded asynchronous timeline writer. The sole DB connection owns queries
 //! as well as writes, so dashboard paging cannot pin a second WAL snapshot.
 use super::{
-    Graph, Policy, TierStatus, Timeline, TimelineBatch, TimelineCommit,
+    AppTotals, Graph, Policy, TierStatus, Timeline, TimelineBatch, TimelineCommit,
     health::{Fault, Gap},
 };
 use crate::{AppId, EpochStart, Result};
@@ -70,6 +70,12 @@ fn close(db: &mut Timeline, epoch: [u8; 16], failed: bool) -> Result<Shutdown> {
     })
 }
 enum ReadRequest {
+    AppTotals {
+        start: i64,
+        end: i64,
+        step: i64,
+        reply: Reply<AppTotals>,
+    },
     Graph {
         start: i64,
         end: i64,
@@ -85,6 +91,20 @@ pub struct Reader {
     tx: SyncSender<ReadRequest>,
 }
 impl Reader {
+    pub fn app_totals(&self, start: i64, end: i64, step: i64) -> Result<AppTotals> {
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .try_send(ReadRequest::AppTotals {
+                start,
+                end,
+                step,
+                reply,
+            })
+            .map_err(|_| io::Error::other("Timeline busy"))?;
+        Ok(rx
+            .recv_timeout(std::time::Duration::from_secs(2))?
+            .map_err(io::Error::other)?)
+    }
     pub fn read_graph(&self, start: i64, end: i64, step: i64, app: Option<AppId>) -> Result<Graph> {
         let (reply, rx) = mpsc::channel();
         self.tx
@@ -110,8 +130,16 @@ impl Reader {
             .map_err(io::Error::other)?)
     }
 }
-fn service_read(db: &Timeline, request: ReadRequest) {
+fn service_read(db: &mut Timeline, request: ReadRequest) {
     match request {
+        ReadRequest::AppTotals {
+            start,
+            end,
+            step,
+            reply,
+        } => {
+            let _ = reply.send(db.app_totals(start, end, step).map_err(|e| e.to_string()));
+        }
         ReadRequest::Graph {
             start,
             end,
@@ -140,7 +168,7 @@ fn serve(mut db: Timeline, epoch: [u8; 16], rx: Receiver<Request>, reads: Receiv
             Err(TryRecvError::Disconnected) => break,
             Err(TryRecvError::Empty) => {
                 if let Ok(query) = reads.try_recv() {
-                    service_read(&db, query);
+                    service_read(&mut db, query);
                     continue;
                 }
                 match rx.recv_timeout(std::time::Duration::from_millis(25)) {

@@ -4,16 +4,20 @@ use fluorite_history::{
 };
 use std::io;
 
-pub const REQUEST_MAX: usize = 1050;
-pub const RESPONSE_MAX: usize = 24 + MAX_GRAPH_POINTS * 64;
-const MAGIC: [u8; 4] = *b"FLU1";
-pub const HEADER: usize = 9;
-
+#[cfg(test)]
+use fluorite_ipc::header;
+pub use fluorite_ipc::{REQUEST_MAX, RESPONSE_MAX, frame};
+const _: () = assert!(RESPONSE_MAX == 24 + MAX_GRAPH_POINTS * 64);
 #[derive(Debug, PartialEq, Eq)]
 pub enum Request {
     Status,
     LiveWindow,
     LiveState,
+    Apps {
+        start: i64,
+        end: i64,
+        step: i64,
+    },
     Peers {
         app: Option<AppId>,
     },
@@ -27,27 +31,6 @@ pub enum Request {
 
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "Invalid fluorite request")
-}
-pub fn header(input: &[u8], limit: usize) -> io::Result<(u8, usize)> {
-    if input.len() != HEADER || input[..4] != MAGIC {
-        return Err(invalid());
-    }
-    let len = u32::from_le_bytes(input[5..9].try_into().unwrap()) as usize;
-    if len > limit {
-        return Err(invalid());
-    }
-    Ok((input[4], len))
-}
-pub fn frame(kind: u8, body: &[u8], limit: usize) -> io::Result<Vec<u8>> {
-    if body.len() > limit {
-        return Err(invalid());
-    }
-    let mut out = Vec::with_capacity(HEADER + body.len());
-    out.extend(MAGIC);
-    out.push(kind);
-    out.extend((body.len() as u32).to_le_bytes());
-    out.extend(body);
-    Ok(out)
 }
 fn selector(kind: u8, bytes: &[u8]) -> io::Result<Option<AppId>> {
     match (kind, bytes) {
@@ -65,6 +48,19 @@ pub fn parse(kind: u8, body: &[u8]) -> io::Result<Request> {
         (1, []) => Ok(Request::Status),
         (4, []) => Ok(Request::LiveWindow),
         (5, []) => Ok(Request::LiveState),
+        (6, bytes) if bytes.len() == 24 => {
+            let mut g = body.to_vec();
+            g.push(0);
+            match parse(2, &g)? {
+                Request::Graph {
+                    start,
+                    end,
+                    step,
+                    app: None,
+                } => Ok(Request::Apps { start, end, step }),
+                _ => Err(invalid()),
+            }
+        }
         (3, [selector_kind, bytes @ ..]) if body.len() <= REQUEST_MAX => Ok(Request::Peers {
             app: selector(*selector_kind, bytes)?,
         }),
@@ -120,6 +116,24 @@ fn graph_body(g: Graph) -> Vec<u8> {
             p.complete_seconds,
         ] {
             out.extend(n.to_le_bytes());
+        }
+    }
+    out
+}
+fn app_body(g: fluorite_history::timeline::AppTotals) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend(g.source_resolution.to_le_bytes());
+    out.extend(g.observed.to_le_bytes());
+    out.extend(g.complete.to_le_bytes());
+    for x in g.total.into_iter().chain(g.other) {
+        out.extend(x.to_le_bytes());
+    }
+    out.extend((g.rows.len() as u32).to_le_bytes());
+    for row in g.rows {
+        out.extend((row.key.len() as u16).to_le_bytes());
+        out.extend(row.key.as_bytes());
+        for x in [row.sent, row.received, row.events] {
+            out.extend(x.to_le_bytes());
         }
     }
     out
@@ -233,6 +247,7 @@ pub fn dispatch(
 ) -> io::Result<Vec<u8>> {
     let result: fluorite_history::Result<Vec<u8>> = match req {
         Request::Status => worker.read_status().map(status_body),
+        Request::Apps { start, end, step } => worker.app_totals(start, end, step).map(app_body),
         Request::LiveState => {
             let state = if recent.is_some() {
                 1

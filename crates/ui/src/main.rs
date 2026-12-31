@@ -1,0 +1,772 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+use eframe::egui::{self, Color32, FontId, RichText, Stroke, Vec2};
+use fluorite_ipc::model::{self, AppRow, AppSelector, Apps, Graph, LiveState, Point};
+use std::{
+    sync::mpsc::{self, Receiver, SyncSender},
+    time::{Duration, Instant},
+};
+
+const BG: Color32 = Color32::from_rgb(13, 17, 25);
+const PANEL: Color32 = Color32::from_rgb(20, 26, 37);
+const ELEVATED: Color32 = Color32::from_rgb(26, 34, 48);
+const BORDER: Color32 = Color32::from_rgb(42, 52, 69);
+const TEXT: Color32 = Color32::from_rgb(227, 235, 246);
+const MUTED: Color32 = Color32::from_rgb(143, 157, 176);
+const MINT: Color32 = Color32::from_rgb(106, 223, 188);
+const LILAC: Color32 = Color32::from_rgb(174, 139, 243);
+const AMBER: Color32 = Color32::from_rgb(245, 185, 111);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Range {
+    Live,
+    Hour,
+    Day,
+    Month,
+    Year,
+}
+impl Range {
+    const ALL: [Self; 5] = [Self::Live, Self::Hour, Self::Day, Self::Month, Self::Year];
+    fn label(self) -> &'static str {
+        match self {
+            Self::Live => "5m",
+            Self::Hour => "1h",
+            Self::Day => "24h",
+            Self::Month => "30d",
+            Self::Year => "1y",
+        }
+    }
+    fn values(self) -> (i64, i64) {
+        match self {
+            Self::Live => (300, 1),
+            Self::Hour => (3600, 5),
+            Self::Day => (86400, 60),
+            Self::Month => (30 * 86400, 3600),
+            Self::Year => (366 * 86400, 10800),
+        }
+    }
+}
+struct ViewRequest {
+    generation: u64,
+    range: Range,
+    app: AppSelector,
+}
+#[derive(Clone)]
+struct Snapshot {
+    graph: Graph,
+    apps: Apps,
+    end: i64,
+    fetch_time: Instant,
+    live: bool,
+}
+struct Reply {
+    generation: u64,
+    result: Result<Snapshot, String>,
+}
+fn fetch(req: &ViewRequest) -> Result<Snapshot, String> {
+    let (state, end) = model::live_state().map_err(|e| e.to_string())?;
+    let raw = end.ok_or_else(|| "Waiting for the first finalized sample".to_owned())?;
+    let (length, step) = req.range.values();
+    let end = raw - raw.rem_euclid(step);
+    let start = end
+        .checked_sub(length)
+        .ok_or_else(|| "No history".to_owned())?;
+    let graph = model::graph(start, end, step, &req.app).map_err(|e| e.to_string())?;
+    let apps = model::apps(start, end, step).map_err(|e| e.to_string())?;
+    Ok(Snapshot {
+        graph,
+        apps,
+        end,
+        fetch_time: Instant::now(),
+        live: state == LiveState::Available,
+    })
+}
+fn start_worker() -> (SyncSender<ViewRequest>, Receiver<Reply>) {
+    let (tx, rx) = mpsc::sync_channel::<ViewRequest>(1);
+    let (out, results) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        while let Ok(req) = rx.recv() {
+            let reply = Reply {
+                generation: req.generation,
+                result: fetch(&req),
+            };
+            if out.send(reply).is_err() {
+                break;
+            }
+        }
+    });
+    (tx, results)
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Traffic,
+    Firewall,
+    Settings,
+}
+struct Fluorite {
+    page: Page,
+    range: Range,
+    selection: AppSelector,
+    selected_name: Option<String>,
+    search: String,
+    generation: u64,
+    waiting: bool,
+    next: Instant,
+    requests: Option<SyncSender<ViewRequest>>,
+    results: Option<Receiver<Reply>>,
+    snapshot: Option<Snapshot>,
+    error: Option<String>,
+    demo: bool,
+}
+fn text(s: impl Into<String>) -> RichText {
+    RichText::new(s).color(TEXT)
+}
+fn muted(s: impl Into<String>) -> RichText {
+    RichText::new(s).color(MUTED)
+}
+fn name(key: &str) -> String {
+    if key == "@unknown" {
+        "Unknown application".into()
+    } else {
+        key.strip_prefix("app:")
+            .unwrap_or(key)
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(key)
+            .to_owned()
+    }
+}
+fn size(v: u64) -> String {
+    for (unit, n) in [
+        ("TB", 1_000_000_000_000u64),
+        ("GB", 1_000_000_000),
+        ("MB", 1_000_000),
+        ("KB", 1000),
+    ] {
+        if v >= n {
+            return format!("{:.1} {unit}", v as f64 / n as f64);
+        }
+    }
+    format!("{v} B")
+}
+fn rate(v: u64) -> String {
+    format!("{}/s", size(v))
+}
+fn demo_snapshot(range: Range, selected: &AppSelector) -> Snapshot {
+    let (duration, step) = range.values();
+    let raw = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let end = raw - raw.rem_euclid(step);
+    let start = end - duration;
+    let count = (duration / step) as usize;
+    let mut points = Vec::with_capacity(count);
+    for i in 0..count {
+        let t = i as f64 / count.max(1) as f64;
+        let burst = |center: f64, width: f64| (-((t - center) / width).powi(2)).exp();
+        let rx = ((0.04
+            + (0.5 + 0.5 * (i as f64 * 0.19).sin()) * 0.045
+            + burst(0.22, 0.045) * 0.8
+            + burst(0.54, 0.06) * 0.36
+            + burst(0.80, 0.025) * 0.55)
+            * 6_000_000.0) as u64;
+        let tx = ((0.02
+            + (0.5 + 0.5 * (i as f64 * 0.35).sin()) * 0.012
+            + burst(0.44, 0.045) * 0.12
+            + burst(0.79, 0.035) * 0.08)
+            * 6_000_000.0) as u64;
+        let factor = if matches!(selected, AppSelector::All) {
+            1
+        } else {
+            4
+        };
+        points.push(Point {
+            start: start + i as i64 * step,
+            tx: tx * step as u64 / factor,
+            rx: rx * step as u64 / factor,
+            events: 125,
+            peak_tx: tx / factor,
+            peak_rx: rx / factor,
+            observed: step as u64,
+            complete: step as u64,
+        });
+    }
+    let total = points.iter().fold([0u64; 3], |mut a, p| {
+        a[0] += p.tx;
+        a[1] += p.rx;
+        a[2] += p.events;
+        a
+    });
+    let mut rows = Vec::new();
+    let mut other = total;
+    let names = [
+        "Browser",
+        "Game client",
+        "Cloud sync",
+        "Voice chat",
+        "System",
+    ];
+    for (i, label) in names.iter().enumerate() {
+        let weight = [57, 19, 11, 7, 4][i];
+        let traffic = total.map(|v| v * weight / 100);
+        for k in 0..3 {
+            other[k] -= traffic[k];
+        }
+        rows.push(AppRow {
+            key: format!("app:C:\\Demo\\{label}.exe"),
+            traffic,
+        });
+    }
+    Snapshot {
+        graph: Graph {
+            step,
+            resolution: step,
+            points,
+        },
+        apps: Apps {
+            resolution: step,
+            observed: duration as u64,
+            complete: duration as u64,
+            total,
+            other,
+            rows,
+        },
+        end,
+        fetch_time: Instant::now(),
+        live: true,
+    }
+}
+impl Fluorite {
+    fn new(cc: &eframe::CreationContext<'_>, demo: bool) -> Self {
+        let mut visuals = egui::Visuals::dark();
+        visuals.window_fill = BG;
+        visuals.panel_fill = BG;
+        visuals.override_text_color = Some(TEXT);
+        visuals.widgets.inactive.bg_fill = ELEVATED;
+        visuals.widgets.inactive.weak_bg_fill = ELEVATED;
+        visuals.widgets.hovered.bg_fill = BORDER;
+        visuals.widgets.active.bg_fill = BORDER;
+        visuals.selection.bg_fill = Color32::from_rgb(63, 77, 92);
+        cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
+        cc.egui_ctx.set_visuals(visuals);
+        // Load the user's standard Windows UI font, not a bundled third-party font.
+        if let Some(windir) = std::env::var_os("WINDIR")
+            && let Ok(data) = std::fs::read(
+                std::path::PathBuf::from(windir)
+                    .join("Fonts")
+                    .join("segoeui.ttf"),
+            )
+        {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert(
+                "Segoe UI".into(),
+                std::sync::Arc::new(egui::FontData::from_owned(data)),
+            );
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, "Segoe UI".into());
+            cc.egui_ctx.set_fonts(fonts);
+        }
+        cc.egui_ctx.style_mut_of(egui::Theme::Dark, |s| {
+            s.spacing.item_spacing = Vec2::new(10.0, 8.0);
+            s.text_styles
+                .insert(egui::TextStyle::Body, FontId::proportional(15.0));
+            s.text_styles
+                .insert(egui::TextStyle::Button, FontId::proportional(15.0));
+        });
+        let (requests, results) = if demo {
+            (None, None)
+        } else {
+            let (t, r) = start_worker();
+            (Some(t), Some(r))
+        };
+        Self {
+            page: Page::Traffic,
+            range: Range::Live,
+            selection: AppSelector::All,
+            selected_name: None,
+            search: String::new(),
+            generation: 0,
+            waiting: false,
+            next: Instant::now(),
+            requests,
+            results,
+            snapshot: demo.then(|| demo_snapshot(Range::Live, &AppSelector::All)),
+            error: None,
+            demo,
+        }
+    }
+    fn change(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.next = Instant::now();
+        self.snapshot = None;
+        self.error = None;
+        if self.demo {
+            self.snapshot = Some(demo_snapshot(self.range, &self.selection));
+        }
+    }
+    fn poll(&mut self) {
+        if let Some(rx) = &self.results {
+            while let Ok(reply) = rx.try_recv() {
+                self.waiting = false;
+                if reply.generation == self.generation {
+                    match reply.result {
+                        Ok(s) => {
+                            self.snapshot = Some(s);
+                            self.error = None
+                        }
+                        Err(e) => self.error = Some(e),
+                    }
+                }
+            }
+        }
+        if !self.waiting && self.page == Page::Traffic && Instant::now() >= self.next {
+            if let Some(tx) = &self.requests {
+                let r = ViewRequest {
+                    generation: self.generation,
+                    range: self.range,
+                    app: self.selection.clone(),
+                };
+                if tx.try_send(r).is_ok() {
+                    self.waiting = true;
+                }
+            }
+            self.next = Instant::now() + Duration::from_secs(1);
+        }
+    }
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        ui.vertical(|ui| {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(18.0, 24.0), egui::Sense::hover());
+                let c = rect.center();
+                ui.painter().add(egui::Shape::convex_polygon(
+                    vec![
+                        c + Vec2::new(0.0, -9.0),
+                        c + Vec2::new(8.0, 0.0),
+                        c + Vec2::new(0.0, 9.0),
+                        c + Vec2::new(-8.0, 0.0),
+                    ],
+                    LILAC,
+                    Stroke::NONE,
+                ));
+                ui.label(RichText::new("fluorite").size(27.0).strong().color(LILAC));
+            });
+            ui.label(muted("NETWORK MONITOR"));
+            ui.add_space(30.0);
+            for (page, label) in [
+                (Page::Traffic, "Traffic"),
+                (Page::Firewall, "Firewall"),
+                (Page::Settings, "Settings"),
+            ] {
+                let selected = self.page == page;
+                let b = egui::Button::new(text(label).size(16.0))
+                    .fill(if selected { ELEVATED } else { PANEL })
+                    .stroke(Stroke::new(if selected { 1.0 } else { 0.0 }, BORDER))
+                    .min_size(Vec2::new(154.0, 42.0));
+                if ui.add(b).clicked() {
+                    self.page = page;
+                    self.next = Instant::now();
+                }
+                ui.add_space(6.0);
+            }
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                ui.label(muted("v0.1 | development preview").size(11.0));
+                ui.label(
+                    RichText::new(if self.demo {
+                        "DEMO DATA"
+                    } else {
+                        "LOCAL DATA ONLY"
+                    })
+                    .size(11.0)
+                    .color(if self.demo { AMBER } else { MINT }),
+                );
+            });
+        });
+    }
+    fn traffic(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Traffic").size(30.0).strong());
+                ui.label(muted("Live network activity and retained history"));
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let fresh = self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.live && s.fetch_time.elapsed() < Duration::from_secs(7));
+                let (badge, color) = if self.demo {
+                    ("DEMO DATA", AMBER)
+                } else if self.error.is_some() {
+                    ("UNAVAILABLE", AMBER)
+                } else if fresh {
+                    ("COLLECTING", MINT)
+                } else {
+                    ("CONNECTING", MUTED)
+                };
+                ui.label(RichText::new(badge).color(color).size(12.0).strong());
+            });
+        });
+        ui.add_space(16.0);
+        ui.horizontal(|ui| {
+            for r in Range::ALL {
+                if ui.selectable_label(self.range == r, r.label()).clicked() && r != self.range {
+                    self.range = r;
+                    self.change();
+                }
+            }
+            if let Some(label) = &self.selected_name {
+                ui.separator();
+                ui.label(text(label));
+                if ui.small_button("Clear").clicked() {
+                    self.selection = AppSelector::All;
+                    self.selected_name = None;
+                    self.change();
+                }
+            }
+        });
+        ui.add_space(10.0);
+        let snapshot = self.snapshot.clone();
+        if let Some(s) = snapshot {
+            let total = s.graph.points.iter().fold([0u64; 2], |mut acc, p| {
+                acc[0] = acc[0].saturating_add(p.tx);
+                acc[1] = acc[1].saturating_add(p.rx);
+                acc
+            });
+            let observed = s.graph.points.iter().map(|p| p.observed).sum::<u64>();
+            let complete = s.graph.points.iter().map(|p| p.complete).sum::<u64>();
+            let elapsed = s
+                .graph
+                .step
+                .saturating_mul(s.graph.points.len() as i64)
+                .max(1) as u64;
+            ui.columns(3, |cols| {
+                card(
+                    &mut cols[0],
+                    "DOWNLOAD",
+                    size(total[1]),
+                    "Received in selected range",
+                    MINT,
+                );
+                card(
+                    &mut cols[1],
+                    "UPLOAD",
+                    size(total[0]),
+                    "Sent in selected range",
+                    LILAC,
+                );
+                card(
+                    &mut cols[2],
+                    "COVERAGE",
+                    format!("{:.1}%", 100.0 * complete as f64 / elapsed as f64),
+                    &format!("{} observed seconds", observed),
+                    if complete == elapsed { MINT } else { AMBER },
+                );
+            });
+            ui.add_space(14.0);
+            panel().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(text("Network activity").strong().size(17.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new("Upload").color(LILAC));
+                        ui.label(RichText::new("Download").color(MINT));
+                    });
+                });
+                ui.label(
+                    muted(format!(
+                        "{} second bins · gaps are not zero traffic",
+                        s.graph.step
+                    ))
+                    .size(11.0),
+                );
+                draw_graph(ui, &s.graph);
+            });
+            if let Some(err) = &self.error {
+                ui.label(
+                    RichText::new(format!("Showing last available data · {err}")).color(AMBER),
+                );
+            }
+            ui.add_space(14.0);
+            let mut chosen = None;
+            panel().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(text("Applications").size(17.0).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.search)
+                                .hint_text("Search apps")
+                                .desired_width(195.0),
+                        );
+                    });
+                });
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical()
+                    .max_height(212.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new("apps")
+                            .num_columns(3)
+                            .min_col_width((ui.available_width() - 55.0).max(210.0) / 3.0)
+                            .striped(true)
+                            .spacing([16.0, 7.0])
+                            .show(ui, |ui| {
+                                ui.label(muted("APPLICATION").size(11.0));
+                                ui.label(RichText::new("DOWNLOAD").size(11.0).color(MINT));
+                                ui.label(RichText::new("UPLOAD").size(11.0).color(LILAC));
+                                ui.end_row();
+                                for row in &s.apps.rows {
+                                    let label = name(&row.key);
+                                    if !self.search.is_empty()
+                                        && !row
+                                            .key
+                                            .to_lowercase()
+                                            .contains(&self.search.to_lowercase())
+                                    {
+                                        continue;
+                                    }
+                                    if ui
+                                        .selectable_label(
+                                            self.selected_name.as_ref() == Some(&label),
+                                            &label,
+                                        )
+                                        .on_hover_text(&row.key)
+                                        .clicked()
+                                    {
+                                        chosen = Some((row.selector(), label));
+                                    }
+                                    ui.label(text(size(row.traffic[1])));
+                                    ui.label(text(size(row.traffic[0])));
+                                    ui.end_row();
+                                }
+                                if s.apps.other != [0; 3] {
+                                    ui.label(muted("Other applications"));
+                                    ui.label(text(size(s.apps.other[1])));
+                                    ui.label(text(size(s.apps.other[0])));
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            });
+            if let Some((sel, label)) = chosen {
+                self.selection = sel;
+                self.selected_name = Some(label);
+                self.change();
+            }
+            ui.add_space(7.0);
+            let raw = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            let age = raw.saturating_sub(s.end).max(0);
+            let last = if self.demo {
+                "Illustrative data only".to_owned()
+            } else if age < 60 {
+                format!("Latest finalized bin: {age}s ago")
+            } else {
+                format!("Latest finalized bin: {}m ago", age / 60)
+            };
+            ui.label(muted(format!("{last} | Stored locally")).size(12.0));
+        } else {
+            panel().show(ui, |ui| {
+                ui.add_space(35.0);
+                ui.heading("Waiting for network data");
+                ui.label(muted(
+                    self.error
+                        .as_deref()
+                        .unwrap_or("Connecting to the authorized collector service…"),
+                ));
+                ui.add_space(30.0);
+            });
+        }
+    }
+    fn other_page(&mut self, ui: &mut egui::Ui) {
+        match self.page {
+            Page::Firewall => {
+                ui.heading("Firewall");
+                ui.label(muted("Windows Firewall is the source of truth."));
+                ui.add_space(18.0);
+                panel().show(ui,|ui|{ui.heading("Rule management");ui.label("Native rule inventory and exact reviewed local edits have been qualified separately.");ui.label(muted("The production rule list, direction controls and effective-status explanations are being connected. Ask to Connect is not enabled."));});
+            }
+            Page::Settings => {
+                ui.heading("Settings");
+                ui.label(muted("Local-only, no telemetry or subscription."));
+                ui.add_space(18.0);
+                panel().show(ui,|ui|{ui.heading("History");ui.label("Collection uses fixed resolution tiers with an adjustable retention horizon.");ui.label(muted("Retention controls and service status are being connected."));});
+            }
+            Page::Traffic => {}
+        }
+    }
+}
+fn panel() -> egui::Frame {
+    egui::Frame::new()
+        .fill(PANEL)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(10.0)
+        .inner_margin(14.0)
+}
+fn card(ui: &mut egui::Ui, title: &str, value: String, note: &str, color: Color32) {
+    panel().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.label(muted(title).size(11.0).strong());
+        ui.add_space(6.0);
+        ui.label(RichText::new(value).size(25.0).strong().color(color));
+        ui.label(muted(note).size(11.0));
+    });
+}
+fn draw_graph(ui: &mut egui::Ui, graph: &Graph) {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 238.0), egui::Sense::hover());
+    let p = ui.painter_at(rect);
+    let chart = egui::Rect::from_min_max(
+        rect.min + Vec2::new(56.0, 10.0),
+        rect.max - Vec2::new(10.0, 22.0),
+    );
+    let max = graph
+        .points
+        .iter()
+        .map(|x| x.rx.max(x.tx) / graph.step.max(1) as u64)
+        .max()
+        .unwrap_or(1)
+        .max(1) as f32;
+    for j in 0..5 {
+        let y = egui::lerp(chart.y_range(), j as f32 / 4.0);
+        let label = rate((max as f64 * (1.0 - j as f64 / 4.0)) as u64);
+        p.text(
+            egui::pos2(chart.left() - 5.0, y),
+            egui::Align2::RIGHT_CENTER,
+            label,
+            FontId::proportional(10.0),
+            MUTED,
+        );
+        p.line_segment(
+            [egui::pos2(chart.left(), y), egui::pos2(chart.right(), y)],
+            Stroke::new(1.0, BORDER.gamma_multiply(0.65)),
+        );
+    }
+    let to_pos = |i: usize, v: u64| {
+        egui::pos2(
+            egui::lerp(
+                chart.x_range(),
+                i as f32 / (graph.points.len().saturating_sub(1).max(1)) as f32,
+            ),
+            chart.bottom() - chart.height() * ((v / graph.step.max(1) as u64) as f32 / max),
+        )
+    };
+    for (is_rx, color) in [(true, MINT), (false, LILAC)] {
+        let mut segment = Vec::new();
+        for (i, x) in graph.points.iter().enumerate() {
+            if x.complete == graph.step as u64 {
+                segment.push(to_pos(i, if is_rx { x.rx } else { x.tx }));
+            } else {
+                if segment.len() > 1 {
+                    p.add(egui::Shape::line(
+                        std::mem::take(&mut segment),
+                        Stroke::new(1.8, color),
+                    ));
+                }
+                segment.clear();
+            }
+        }
+        if segment.len() > 1 {
+            p.add(egui::Shape::line(segment, Stroke::new(1.8, color)));
+        }
+    }
+    let total_seconds = graph.step.saturating_mul(graph.points.len() as i64);
+    let period = if total_seconds < 3600 {
+        format!("{}m ago", total_seconds / 60)
+    } else if total_seconds < 86400 {
+        format!("{}h ago", total_seconds / 3600)
+    } else {
+        format!("{}d ago", total_seconds / 86400)
+    };
+    p.text(
+        chart.left_bottom() + Vec2::new(0.0, 5.0),
+        egui::Align2::LEFT_TOP,
+        period,
+        FontId::proportional(11.0),
+        MUTED,
+    );
+    p.text(
+        chart.right_bottom() + Vec2::new(0.0, 5.0),
+        egui::Align2::RIGHT_TOP,
+        "Latest bin",
+        FontId::proportional(11.0),
+        MUTED,
+    );
+    if let Some(pos) = response.hover_pos()
+        && !graph.points.is_empty()
+        && chart.contains(pos)
+    {
+        let i = (((pos.x - chart.left()) / chart.width()) * (graph.points.len() - 1) as f32).round()
+            as usize;
+        let x = graph.points[i];
+        let px = to_pos(i, 0).x;
+        p.line_segment(
+            [egui::pos2(px, chart.top()), egui::pos2(px, chart.bottom())],
+            Stroke::new(1.0, MUTED),
+        );
+        let label = if x.complete == graph.step as u64 {
+            format!(
+                "RX {}   TX {}",
+                rate(x.rx / graph.step as u64),
+                rate(x.tx / graph.step as u64)
+            )
+        } else {
+            "Incomplete coverage".to_owned()
+        };
+        p.text(
+            egui::pos2(chart.right(), chart.top()),
+            egui::Align2::RIGHT_TOP,
+            label,
+            FontId::proportional(12.0),
+            TEXT,
+        );
+    }
+}
+impl eframe::App for Fluorite {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.poll();
+        ui.ctx().request_repaint_after(Duration::from_millis(500));
+        egui::Frame::new()
+            .fill(BG)
+            .inner_margin(16.0)
+            .show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(178.0, ui.available_height()),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| self.sidebar(ui),
+                    );
+                    ui.separator();
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(ui.available_width(), ui.available_height()),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                if self.page == Page::Traffic {
+                                    self.traffic(ui)
+                                } else {
+                                    self.other_page(ui)
+                                }
+                            });
+                        },
+                    );
+                });
+            });
+    }
+}
+fn main() -> eframe::Result<()> {
+    let demo = std::env::args().any(|a| a == "--demo");
+    eframe::run_native(
+        "fluorite",
+        eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_inner_size([1180.0, 820.0])
+                .with_min_inner_size([850.0, 640.0]),
+            renderer: eframe::Renderer::Glow,
+            ..Default::default()
+        },
+        Box::new(|cc| Ok(Box::new(Fluorite::new(cc, demo)))),
+    )
+}

@@ -742,6 +742,105 @@ impl Timeline {
         })
     }
 }
+
+#[derive(Debug, Clone)]
+pub struct AppTotal {
+    pub key: String,
+    pub sent: u64,
+    pub received: u64,
+    pub events: u64,
+}
+#[derive(Debug, Clone)]
+pub struct AppTotals {
+    pub source_resolution: i64,
+    pub observed: u64,
+    pub complete: u64,
+    pub total: [u64; 3],
+    pub other: [u64; 3],
+    pub rows: Vec<AppTotal>,
+}
+pub const MAX_APP_TOTALS: usize = 100;
+
+impl Timeline {
+    /// One exact retained tier; the top named apps and explicit Unknown are
+    /// disjoint, with omitted named totals preserved as Other. Bound the
+    /// expensive grouping operation so a dashboard cannot stall capture.
+    pub fn app_totals(&mut self, start: i64, end: i64, step: i64) -> Result<AppTotals> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        self.conn
+            .progress_handler(1000, Some(move || std::time::Instant::now() >= deadline))?;
+        let result = (|| {
+            let graph = self.graph(start, end, step, None)?;
+            let source = STEPS
+                .iter()
+                .position(|x| *x == graph.source_resolution)
+                .ok_or_else(|| err("Invalid rollup tier"))?;
+            let mut result = AppTotals {
+                source_resolution: graph.source_resolution,
+                observed: 0,
+                complete: 0,
+                total: [0; 3],
+                other: [0; 3],
+                rows: Vec::new(),
+            };
+            for p in graph.points {
+                result.observed = result
+                    .observed
+                    .checked_add(p.observed_seconds)
+                    .ok_or_else(|| err("Coverage overflow"))?;
+                result.complete = result
+                    .complete
+                    .checked_add(p.complete_seconds)
+                    .ok_or_else(|| err("Coverage overflow"))?;
+                for (sum, n) in result.total.iter_mut().zip([p.sent, p.received, p.events]) {
+                    *sum = sum
+                        .checked_add(n)
+                        .ok_or_else(|| err("App rollup overflow"))?;
+                }
+            }
+            let mut query=self.conn.prepare("SELECT apps.key,SUM(usage.tx),SUM(usage.rx),SUM(usage.events) FROM usage JOIN apps ON apps.id=usage.app WHERE tier=?1 AND bucket>=?2 AND bucket<?3 AND app>1 GROUP BY app ORDER BY SUM(usage.tx)+SUM(usage.rx) DESC,apps.key LIMIT ?4")?;
+            let rows = query.query_map(
+                params![source as i64, start, end, MAX_APP_TOTALS as i64],
+                |r| {
+                    Ok(AppTotal {
+                        key: r.get(0)?,
+                        sent: r.get(1)?,
+                        received: r.get(2)?,
+                        events: r.get(3)?,
+                    })
+                },
+            )?;
+            for row in rows {
+                result.rows.push(row?);
+            }
+            let unknown: (u64,u64,u64)=self.conn.query_row("SELECT COALESCE(SUM(tx),0),COALESCE(SUM(rx),0),COALESCE(SUM(events),0) FROM usage WHERE tier=?1 AND bucket>=?2 AND bucket<?3 AND app=1",params![source as i64,start,end],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+            if unknown != (0, 0, 0) {
+                result.rows.push(AppTotal {
+                    key: "@unknown".into(),
+                    sent: unknown.0,
+                    received: unknown.1,
+                    events: unknown.2,
+                });
+            }
+            result.other = result.total;
+            for row in &result.rows {
+                for (sum, n) in result
+                    .other
+                    .iter_mut()
+                    .zip([row.sent, row.received, row.events])
+                {
+                    *sum = sum
+                        .checked_sub(n)
+                        .ok_or_else(|| err("App totals exceed global total"))?;
+                }
+            }
+            Ok(result)
+        })();
+        self.conn.progress_handler(0, None::<fn() -> bool>)?;
+        result
+    }
+}
+
 fn prune(tx: &Transaction<'_>, tier: i64, floor: i64) -> Result<u64> {
     let deleted = tx.execute(
         "DELETE FROM usage WHERE tier=?1 AND bucket<?2",
@@ -824,6 +923,34 @@ mod tests {
             .max()
             .unwrap_or(0)
     }
+    #[test]
+    fn bounded_app_totals_preserve_unknown_and_other() {
+        let p = Scratch::new();
+        let mut db = setup(&p, Policy::default());
+        let mut rows = Vec::new();
+        for i in 1..=105 {
+            rows.push(obs(app(&format!("app-{i}")), i));
+        }
+        rows.push(obs(AppId::unknown(), 200));
+        db.write(&batch(1, 101, vec![sec(100, true, rows)]))
+            .unwrap();
+        let totals = db.app_totals(100, 101, 1).unwrap();
+        assert_eq!(totals.observed, 1);
+        assert_eq!(totals.complete, 1);
+        assert_eq!(totals.total, [5765, 5765, 106]);
+        assert_eq!(totals.rows.len(), 101);
+        assert_eq!(totals.other, [15, 15, 5]);
+        assert!(
+            totals
+                .rows
+                .iter()
+                .any(|r| r.key == "@unknown" && r.sent == 200)
+        );
+        assert_eq!(totals.rows.first().unwrap().sent, 105);
+        assert!(db.app_totals(101, 100, 1).is_err());
+        assert_eq!(db.graph(100, 101, 1, None).unwrap().points[0].sent, 5765);
+    }
+
     #[test]
     fn exact_zoom_totals_peaks_and_missing_vs_zero() {
         let p = Scratch::new();

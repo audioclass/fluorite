@@ -1,5 +1,6 @@
 //! Native SCM entry point. This module cannot install/change a service,
 //! alter firewall rules or grant privileges. The first install is a VM test.
+pub use fluorite_ipc::{COLLECTOR as SERVICE_NAME, READ_PIPE as PIPE_NAME, pinned_server};
 use std::{
     io,
     path::PathBuf,
@@ -12,19 +13,10 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
-    Foundation::{
-        CloseHandle, ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_SPECIFIC_ERROR, HANDLE, WAIT_TIMEOUT,
-    },
-    System::{
-        Services::*,
-        Threading::{
-            GetProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-            WaitForSingleObject,
-        },
-    },
+    Foundation::{ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_SPECIFIC_ERROR},
+    System::Services::*,
 };
-pub const SERVICE_NAME: &str = "fluorite";
-pub const PIPE_NAME: &str = r"\\.\pipe\fluorite-read-v1";
+
 use windows_sys::core::GUID;
 
 static OPERATOR: OnceLock<String> = OnceLock::new();
@@ -346,89 +338,6 @@ pub fn dispatch(operator: &str, manifest_guid: Option<GUID>) -> io::Result<()> {
     }
     Ok(())
 }
-struct Sc(SC_HANDLE);
-impl Sc {
-    fn new(h: SC_HANDLE) -> io::Result<Self> {
-        if h.is_null() {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(Self(h))
-        }
-    }
-}
-impl Drop for Sc {
-    fn drop(&mut self) {
-        unsafe {
-            CloseServiceHandle(self.0);
-        }
-    }
-}
-struct Process(HANDLE);
-impl Drop for Process {
-    fn drop(&mut self) {
-        unsafe {
-            CloseHandle(self.0);
-        }
-    }
-}
-fn running_pid(service: &Sc) -> io::Result<u32> {
-    let mut state: SERVICE_STATUS_PROCESS = unsafe { std::mem::zeroed() };
-    let mut written = 0;
-    check(unsafe {
-        QueryServiceStatusEx(
-            service.0,
-            SC_STATUS_PROCESS_INFO,
-            (&raw mut state).cast(),
-            size_of::<SERVICE_STATUS_PROCESS>() as u32,
-            &mut written,
-        )
-    })?;
-    if state.dwCurrentState != SERVICE_RUNNING
-        || state.dwServiceType != SERVICE_WIN32_OWN_PROCESS
-        || state.dwProcessId == 0
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "Service is not running",
-        ));
-    }
-    Ok(state.dwProcessId)
-}
-pub fn pinned_server<T>(
-    name: &str,
-    work: impl FnOnce(u32, &dyn Fn() -> io::Result<()>) -> io::Result<T>,
-) -> io::Result<T> {
-    let manager = Sc::new(unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT) })?;
-    let service =
-        Sc::new(unsafe { OpenServiceW(manager.0, wide(name).as_ptr(), SERVICE_QUERY_STATUS) })?;
-    let pid = running_pid(&service)?;
-    let process = unsafe {
-        OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-            0,
-            pid,
-        )
-    };
-    if process.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    let process = Process(process);
-    let verify = || {
-        if unsafe { GetProcessId(process.0) } != pid
-            || unsafe { WaitForSingleObject(process.0, 0) } != WAIT_TIMEOUT
-            || running_pid(&service)? != pid
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "SCM server identity changed",
-            ));
-        }
-        Ok(())
-    };
-    verify()?;
-    work(pid, &verify)
-}
-
 pub fn read_test() -> io::Result<()> {
     pinned_server(SERVICE_NAME, |pid, verify| {
         let state = crate::pipe::service_query(pid, verify, 5, &[])?;

@@ -1,0 +1,12 @@
+[package]
+name = "fluorite-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version = "1.95"
+publish = false
+
+[dependencies]
+fluorite-ipc = { path = "../ipc" }
+eframe = { version = "=0.38.1", default-features = false, features = ["glow", "default_fonts", "accesskit"] }

@@ -24,3 +24,7 @@ A native, lightweight Windows alternative to GlassWire: live throughput and hist
 
 ## Non-goals
 AV replacement, VPN, custom kernel driver, packet capture or decryption, system-wide hardware dashboard.
+
+## Visual direction (owner-approved)
+- Clean, modern and self-evident; informed by GlassWire but not a copy. Use a restrained dark slate surface, spacious layout, fluorite-inspired violet/teal accents, readable typography and explicit status. The primary navigation should be concise, with Traffic, Firewall and Settings immediately apparent. Charts, app totals and block/allow actions should be easy to understand at a glance. No decorative clutter or artificial progress; visibly distinguish demo, stale, unavailable and incomplete data.
+- Keep the native graphical window in a separate process that exits when closed. The tray and collector remain lightweight independently. Qualify actual idle/active memory and CPU, responsiveness, graph accuracy, accessibility, DPI and window resizing before calling the UI production-ready.
