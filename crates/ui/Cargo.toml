@@ -9,4 +9,9 @@ publish = false
 
 [dependencies]
 fluorite-ipc = { path = "../ipc" }
-eframe = { version = "=0.38.1", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
+eframe = { version = "=0.38.1", default-features = false, features = ["wgpu_no_default_features", "default_fonts", "accesskit"] }
+wgpu = { version = "30.0", default-features = false, features = ["dx12", "wgsl", "std"] }
+
+
+windows-sys = { version = "0.61.2", features = ["Win32_UI_WindowsAndMessaging"] }
+

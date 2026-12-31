@@ -774,21 +774,75 @@ impl eframe::App for Fluorite {
             });
     }
 }
-fn main() -> eframe::Result<()> {
+fn run_ui() -> eframe::Result<()> {
     let demo = std::env::args().any(|a| a == "--demo");
+
+    // Only Direct3D 12 is compiled on Windows. Prefer a low-power hardware
+    // adapter; Windows' WARP CPU adapter is eligible if no hardware can
+    // present. We use the OS shader compiler, without extra DXC DLLs.
+    let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    setup.instance_descriptor.backends = wgpu::Backends::DX12;
+    setup
+        .instance_descriptor
+        .backend_options
+        .dx12
+        .shader_compiler = wgpu::Dx12Compiler::Fxc;
+    setup.power_preference = wgpu::PowerPreference::LowPower;
+    setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters, surface| {
+        adapters
+            .iter()
+            .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
+            .min_by_key(|a| match a.get_info().device_type {
+                wgpu::DeviceType::IntegratedGpu => 0,
+                wgpu::DeviceType::DiscreteGpu => 1,
+                wgpu::DeviceType::VirtualGpu => 2,
+                wgpu::DeviceType::Other => 3,
+                wgpu::DeviceType::Cpu => 4,
+            })
+            .cloned()
+            .ok_or_else(|| "No Direct3D 12 adapter can present the window.".into())
+    }));
+    let wgpu_options = eframe::WgpuConfiguration {
+        wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(setup),
+        ..Default::default()
+    };
+
     eframe::run_native(
         "fluorite",
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_inner_size([1180.0, 820.0])
                 .with_min_inner_size([850.0, 640.0]),
-            renderer: eframe::Renderer::Glow,
+            renderer: eframe::Renderer::Wgpu,
+            wgpu_options,
             ..Default::default()
         },
         Box::new(|cc| Ok(Box::new(Fluorite::new(cc, demo)))),
     )
 }
 
+fn main() {
+    if let Err(e) = run_ui() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+        let caption: Vec<u16> = "fluorite".encode_utf16().chain([0]).collect();
+        let message: Vec<u16> = format!(
+            "Unable to open the fluorite window. Monitoring continues independently.\n\n{e}"
+        )
+        .encode_utf16()
+        .chain([0])
+        .collect();
+        eprintln!("{e}");
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                message.as_ptr(),
+                caption.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+        std::process::exit(1);
+    }
+}
 fn profile_names(mask: u32) -> String {
     if mask == 0 {
         return "All profiles".into();
