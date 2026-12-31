@@ -2,7 +2,7 @@
 
 A lightweight, open-source network monitor and firewall for Windows, built in Rust.
 
-**Status:** Early engineering prototype. Native collector and firewall control primitives are qualified in a disposable VM; the native GUI is a development preview. Do not replace existing protection yet.
+**Status:** Early engineering prototype. Native collector and firewall control primitives are qualified in a disposable VM; the native GUI and standalone native tray are development previews. Do not replace existing protection yet.
 
 fluorite aims to make network activity understandable without leaving a large graphical application in memory. It uses Windows-native facilities, keeps data local, and will work alongside Windows Defender Firewall.
 
@@ -10,7 +10,7 @@ See [requirements and milestones](docs/requirements.md) and [validation plan](do
 
 ## Development
 
-Windows x64, stable Rust 1.95 or newer for the full GUI workspace (MSVC toolchain), Windows SDK. The collector/history/IPC crates retain their 1.89 minimum.
+Windows x64, stable Rust 1.95 or newer for the full GUI workspace (MSVC toolchain), Windows SDK. The collector/history/IPC/tray crates retain their 1.89 minimum.
 
 ```powershell
 cargo test --workspace --locked
@@ -30,7 +30,7 @@ In an elevated PowerShell, run these **diagnostics only**:
 
 These start a uniquely named real-time ETW system session, count documented version-2 TCP/UDP send/receive events, and stop their owned session on normal completion. No driver, service, firewall changes, or trace files are installed. Forced process termination is not a supported shutdown method for this proof of concept; allow the bounded test to finish. An access-denied error means the process lacks the needed ETW privileges, not that Windows Firewall must be disabled.
 
-The probe reports raw ETW byte fields, bounded endpoint/PID key counts, loss counters and process memory/CPU. It does not print live addresses, paths, or PIDs. The controlled test compares the same endpoints and test process PIDs against known application byte counts; any mismatch is reported as unqualified. ETW byte semantics and orientation are not assumed correct until measured. The optional process-lifetime diagnostic passes synthetic regressions, live startup and short-lived process fixtures, and a bounded ordinary-traffic audit. Full executable paths passed the controlled Unicode-path fixture and the bounded ordinary-traffic audit. The continuous collector also passed an end-to-end scratch-database test with exact bytes and application totals. Durable service recovery, secure IPC, UI and filtering remain future steps.
+The probe reports raw ETW byte fields, bounded endpoint/PID key counts, loss counters and process memory/CPU. It does not print live addresses, paths, or PIDs. The controlled test compares the same endpoints and test process PIDs against known application byte counts; any mismatch is reported as unqualified. ETW byte semantics and orientation are not assumed correct until measured. The optional process-lifetime diagnostic passes synthetic regressions, live startup and short-lived process fixtures, and a bounded ordinary-traffic audit. Full executable paths passed the controlled Unicode-path fixture and the bounded ordinary-traffic audit. The continuous collector also passed an end-to-end scratch-database test with exact bytes and application totals. Durable service recovery, authenticated IPC and native filtering have since passed VM tests; see the validation record. The main UI and tray remain development previews.
 
 ## Multi-resolution history foundation
 
