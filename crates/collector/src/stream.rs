@@ -620,13 +620,30 @@ struct StreamReport {
     max_query_ms: f64,
 }
 fn aggregate(rx: Receiver<Event>, path: PathBuf, clock: Clock, live: bool) -> Result<StreamReport> {
-    let mut model = Model::new(clock);
     let mut owner = crate::lifecycle::Owner::acquire(
         path.parent()
             .ok_or_else(|| io::Error::other("History parent missing"))?,
     )?;
-    let mut history = History::new(&mut owner)?;
-    let interface = if live {
+    aggregate_owned(rx, &mut owner, clock, live, None, None)
+}
+fn aggregate_owned(
+    rx: Receiver<Event>,
+    owner: &mut crate::lifecycle::Owner,
+    clock: Clock,
+    live: bool,
+    service: Option<&crate::service::Config>,
+    ready: Option<SyncSender<()>>,
+) -> Result<StreamReport> {
+    let mut model = Model::new(clock);
+    let mut history = History::new(owner)?;
+    let interface = if let Some(c) = service {
+        Some(crate::pipe::LivePipe::start_service(
+            crate::service::PIPE_NAME.to_owned(),
+            history.worker.reader()?,
+            c.operator.clone(),
+            c.sid.clone(),
+        )?)
+    } else if live {
         Some(crate::pipe::LivePipe::start(
             crate::pipe::live_name(std::process::id()),
             history.worker.reader()?,
@@ -634,6 +651,10 @@ fn aggregate(rx: Receiver<Event>, path: PathBuf, clock: Clock, live: bool) -> Re
     } else {
         None
     };
+    if let Some(tx) = ready {
+        tx.send(())
+            .map_err(|_| io::Error::other("Capture startup cancelled"))?;
+    }
     let mut last_poll = Instant::now();
     let mut last_clock = clock;
     let mut last_graph = Instant::now();
@@ -800,6 +821,74 @@ fn aggregate(rx: Receiver<Event>, path: PathBuf, clock: Clock, live: bool) -> Re
         health_checks,
         queries,
         max_query_ms,
+    })
+}
+// One service-owned capture epoch, controlled by the SCM supervisor. The
+// owner lease persists across epochs; all ETW and writer threads join before
+// the next one starts. The service never starts test traffic or test clients.
+pub fn service_epoch(
+    owner: &mut crate::lifecycle::Owner,
+    c: &crate::service::Config,
+    control: &crate::service::Control,
+    generation: u64,
+) -> Result<()> {
+    let clock = Clock::sample()?;
+    let (tx, rx) = mpsc::sync_channel(CHANNEL);
+    let (ready, wait) = mpsc::sync_channel(1);
+    let failed = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let f = &failed;
+        let aggregator = scope.spawn(move || {
+            let result = aggregate_owned(rx, owner, clock, false, Some(c), Some(ready))
+                .map_err(|e| e.to_string());
+            if result.is_err() {
+                f.store(true, Ordering::Release);
+            }
+            result
+        });
+        if wait.recv_timeout(Duration::from_secs(5)).is_err() {
+            drop(tx);
+            let result = aggregator
+                .join()
+                .map_err(|_| io::Error::other("Service aggregator panicked"))?;
+            return Err(io::Error::other(
+                result
+                    .err()
+                    .unwrap_or_else(|| "Service capture startup unavailable".into()),
+            )
+            .into());
+        }
+        let captured = crate::etw::capture_service_stream(Ingress::new(tx), &c.dir, || {
+            if !control.interrupted(generation) {
+                control.mark_ready();
+            }
+            while !control.interrupted(generation) {
+                if failed.load(Ordering::Acquire) {
+                    return Err(io::Error::other("Service capture fault"));
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            Ok(())
+        });
+        let report = aggregator
+            .join()
+            .map_err(|_| io::Error::other("Service aggregator panicked"))?
+            .map_err(io::Error::other)?;
+        let (capture, ()) = captured?;
+        let ingress = capture
+            .streaming
+            .ok_or_else(|| io::Error::other("Service capture end unavailable"))?;
+        if ingress.dropped.events != 0
+            || ingress.metadata_dropped != 0
+            || ingress.metadata_errors != 0
+            || ingress.unsupported != 0
+            || capture.events_lost != 0
+            || capture.realtime_buffers_lost != 0
+            || report.live_stats.is_none()
+        {
+            return Err(io::Error::other("Service capture ended with loss").into());
+        }
+        Ok(())
     })
 }
 struct Scratch(PathBuf);

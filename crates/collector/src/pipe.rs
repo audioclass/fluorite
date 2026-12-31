@@ -97,7 +97,7 @@ fn sid(token: HANDLE) -> io::Result<String> {
     }
     String::from_utf16(unsafe { std::slice::from_raw_parts(s, n) }).map_err(io::Error::other)
 }
-fn own_sid() -> io::Result<String> {
+pub(crate) fn own_sid() -> io::Result<String> {
     let mut token = ptr::null_mut();
     check(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) })?;
     sid(Handle::new(token)?.0)
@@ -217,6 +217,9 @@ fn receive(h: HANDLE, limit: usize, deadline: Instant) -> io::Result<(u8, Vec<u8
     Ok((kind, body))
 }
 fn create(name: &str, allowed: &str) -> io::Result<Handle> {
+    create_for(name, allowed, None)
+}
+fn create_for(name: &str, allowed: &str, owner: Option<&str>) -> io::Result<Handle> {
     // Do not grant GENERIC_WRITE to the UI: FILE_APPEND_DATA aliases
     // FILE_CREATE_PIPE_INSTANCE. Production service owns the server object.
     if !allowed.starts_with("S-1-")
@@ -226,7 +229,20 @@ fn create(name: &str, allowed: &str) -> io::Result<Handle> {
     {
         return Err(io::Error::other("Invalid allowed SID"));
     }
-    let sddl = wide(&format!("D:P(A;;GA;;;SY)(A;;0x{ACCESS:X};;;{allowed})"));
+    let sddl = if let Some(service) = owner {
+        if !service.starts_with("S-1-5-80-")
+            || !service
+                .bytes()
+                .all(|c| c.is_ascii_digit() || c == b'S' || c == b'-')
+        {
+            return Err(io::Error::other("Invalid service owner SID"));
+        }
+        wide(&format!(
+            "O:{service}D:P(A;;GA;;;SY)(A;;GA;;;{service})(A;;0x{ACCESS:X};;;{allowed})"
+        ))
+    } else {
+        wide(&format!("D:P(A;;GA;;;SY)(A;;0x{ACCESS:X};;;{allowed})"))
+    };
     let mut sd = ptr::null_mut();
     check(unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -315,6 +331,23 @@ fn open(name: &str, expected_pid: u32) -> io::Result<Handle> {
     }
     Ok(h)
 }
+pub(crate) fn service_query(
+    pid: u32,
+    verify: impl FnOnce() -> io::Result<()>,
+    kind: u8,
+    body: &[u8],
+) -> io::Result<Vec<u8>> {
+    let h = open(crate::service::PIPE_NAME, pid)?;
+    verify()?;
+    let (code, response) = exchange(&h, &protocol::frame(kind, body, protocol::REQUEST_MAX)?)?;
+    if code != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "Service data unavailable",
+        ));
+    }
+    Ok(response)
+}
 fn exchange(h: &Handle, request: &[u8]) -> io::Result<(u8, Vec<u8>)> {
     let deadline = Instant::now() + DEADLINE;
     write(h.0, request, deadline)?;
@@ -392,7 +425,22 @@ fn accept_live(h: HANDLE, stop: &AtomicBool) -> io::Result<bool> {
 }
 impl LivePipe {
     pub fn start(name: String, reader: Reader) -> io::Result<Self> {
-        let allowed = own_sid()?;
+        Self::start_with(name, reader, own_sid()?, None)
+    }
+    pub fn start_service(
+        name: String,
+        reader: Reader,
+        operator: String,
+        service_sid: String,
+    ) -> io::Result<Self> {
+        Self::start_with(name, reader, operator, Some(service_sid))
+    }
+    fn start_with(
+        name: String,
+        reader: Reader,
+        allowed: String,
+        owner: Option<String>,
+    ) -> io::Result<Self> {
         let shared = Arc::new(Mutex::new(Published::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let snapshots = Arc::clone(&shared);
@@ -401,7 +449,7 @@ impl LivePipe {
         let join = std::thread::Builder::new()
             .name("fluorite-local-read-interface".into())
             .spawn(move || {
-                let h = match create(&name, &allowed) {
+                let h = match create_for(&name, &allowed, owner.as_deref()) {
                     Ok(h) => {
                         let _ = ready.send(Ok(()));
                         h
@@ -602,7 +650,12 @@ fn live_window(pid: u32) -> io::Result<(i64, i64)> {
     Ok((start, end))
 }
 fn verify_live_peers(pid: u32) -> io::Result<i64> {
-    let b = live_query(pid, 3, &[0])?;
+    verify_peer_queries(|kind, body| live_query(pid, kind, body))
+}
+pub(crate) fn verify_peer_queries(
+    mut query: impl FnMut(u8, &[u8]) -> io::Result<Vec<u8>>,
+) -> io::Result<i64> {
+    let b = query(3, &[0])?;
     if b.len() < 84 {
         return Err(io::Error::other("Short peer reply"));
     }
@@ -631,7 +684,7 @@ fn verify_live_peers(pid: u32) -> io::Result<i64> {
         req.extend(n.to_le_bytes());
     }
     req.push(0);
-    let g = live_query(pid, 2, &req)?;
+    let g = query(2, &req)?;
     let points = (end - start) as usize;
     if g.len() != 20 + 64 * points
         || u64_at(&g, 0)? != 1

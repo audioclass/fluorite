@@ -20,6 +20,10 @@ mod process_etw;
 #[cfg(windows)]
 mod protocol;
 #[cfg(windows)]
+mod service;
+#[cfg(windows)]
+mod service_security;
+#[cfg(windows)]
 mod stream;
 #[cfg(windows)]
 mod traffic;
@@ -172,6 +176,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if command == Some("ipc-live-selftest") {
         return pipe::live_selftest();
+    }
+    if command == Some("trace-lease-test") {
+        return Ok(etw::test_service_trace_lease()?);
+    }
+    if command == Some("service") {
+        let operator = args
+            .get(2)
+            .ok_or_else(|| io::Error::other("Missing configured operator SID"))?;
+        if args.len() != 3 {
+            return Err(io::Error::other("Invalid service arguments").into());
+        }
+        return Ok(service::dispatch(operator)?);
+    }
+    if command == Some("service-read-test") {
+        if args.len() != 2 {
+            return Err(io::Error::other("Invalid service read arguments").into());
+        }
+        return Ok(service::read_test()?);
     }
     if command == Some("ipc-selftest") {
         return pipe::selftest();

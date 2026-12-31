@@ -9,7 +9,9 @@ use crate::{
 use std::{
     ffi::c_void,
     io,
+    io::{Read, Write},
     mem::{offset_of, size_of},
+    path::{Path, PathBuf},
     ptr, slice,
     sync::mpsc,
     thread,
@@ -17,7 +19,7 @@ use std::{
 };
 use windows_sys::{
     Win32::{
-        Foundation::GetLastError,
+        Foundation::{ERROR_WMI_INSTANCE_NOT_FOUND, GetLastError},
         System::{Com::CoCreateGuid, Diagnostics::Etw::*},
     },
     core::GUID,
@@ -67,32 +69,150 @@ fn win_error(operation: &str, status: u32) -> io::Error {
     ))
 }
 
+// Persist only our random identity before starting an owned service trace.
+// The service's locked, ACL-checked directory is the only caller. No list of
+// other logger sessions is ever enumerated or stopped by prefix.
+const TRACE_LEASE: &str = "trace-owner.bin";
+fn guid_bytes(g: &GUID) -> [u8; 16] {
+    let mut b = [0; 16];
+    b[..4].copy_from_slice(&g.data1.to_le_bytes());
+    b[4..6].copy_from_slice(&g.data2.to_le_bytes());
+    b[6..8].copy_from_slice(&g.data3.to_le_bytes());
+    b[8..].copy_from_slice(&g.data4);
+    b
+}
+fn service_logger(g: &GUID) -> Vec<u16> {
+    let encoded = guid_bytes(g)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    format!("fluorite-service-{encoded}")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect()
+}
+fn parse_lease(b: &[u8]) -> io::Result<GUID> {
+    if b.len() != 20 || &b[..4] != b"FTR1" || b[4..] == [0; 16] {
+        return Err(io::Error::other(
+            "Malformed trace ownership record; refusing recovery",
+        ));
+    }
+    Ok(GUID {
+        data1: u32::from_le_bytes(b[4..8].try_into().unwrap()),
+        data2: u16::from_le_bytes(b[8..10].try_into().unwrap()),
+        data3: u16::from_le_bytes(b[10..12].try_into().unwrap()),
+        data4: b[12..20].try_into().unwrap(),
+    })
+}
+struct TraceLease(PathBuf);
+impl TraceLease {
+    fn prepare(dir: &Path, g: &GUID) -> io::Result<Self> {
+        let path = dir.join(TRACE_LEASE);
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        f.write_all(b"FTR1")?;
+        f.write_all(&guid_bytes(g))?;
+        f.sync_all()?;
+        Ok(Self(path))
+    }
+    fn clear(self) -> io::Result<()> {
+        std::fs::remove_file(self.0)
+    }
+}
+fn recovery_handle(expected: &GUID, p: &EVENT_TRACE_PROPERTIES) -> io::Result<CONTROLTRACE_HANDLE> {
+    let handle = unsafe { p.Wnode.Anonymous1.HistoricalContext };
+    if !same_guid(expected, &p.Wnode.Guid)
+        || handle == 0
+        || p.LogFileMode != (EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE)
+        || p.EnableFlags != (EVENT_TRACE_FLAG_NETWORK_TCPIP | EVENT_TRACE_FLAG_PROCESS)
+        || p.LogFileNameOffset != 0
+    {
+        return Err(io::Error::other(
+            "Trace ownership mismatch; refusing to stop session",
+        ));
+    }
+    Ok(CONTROLTRACE_HANDLE { Value: handle })
+}
+fn recover_service_trace(dir: &Path) -> io::Result<()> {
+    let path = dir.join(TRACE_LEASE);
+    let mut file = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    (&mut file).take(21).read_to_end(&mut bytes)?;
+    drop(file);
+    let guid = parse_lease(&bytes)?;
+    let name = service_logger(&guid);
+    // Query with ZERO input GUID; compare returned identity and recover
+    // only the returned session handle. Do not issue any stop by name.
+    let mut properties = Properties::new(&name, GUID::from_u128(0), false);
+    let status = unsafe {
+        ControlTraceW(
+            CONTROLTRACE_HANDLE { Value: 0 },
+            name.as_ptr(),
+            &mut properties.header,
+            EVENT_TRACE_CONTROL_QUERY,
+        )
+    };
+    if status == ERROR_WMI_INSTANCE_NOT_FOUND {
+        return TraceLease(path).clear();
+    }
+    if status != 0 {
+        return Err(win_error("Query previously owned service trace", status));
+    }
+    let handle = recovery_handle(&guid, &properties.header)?;
+    let mut stop = Properties::new(&name, guid, true);
+    let status = unsafe {
+        ControlTraceW(
+            handle,
+            ptr::null(),
+            &mut stop.header,
+            EVENT_TRACE_CONTROL_STOP,
+        )
+    };
+    if status != 0 {
+        return Err(win_error("Stop previously owned service trace", status));
+    }
+    TraceLease(path).clear()
+}
 struct Session {
     handle: CONTROLTRACE_HANDLE,
     name: Vec<u16>,
     guid: GUID,
     stopped: bool,
+    lease: Option<TraceLease>,
     audit: bool,
 }
 
 impl Session {
-    fn start(audit: bool, paths: bool) -> io::Result<Self> {
+    fn start(audit: bool, paths: bool, service_dir: Option<&Path>) -> io::Result<Self> {
         let mut guid = GUID::from_u128(0);
         // SAFETY: valid output pointer to GUID.
         let hr = unsafe { CoCreateGuid(&mut guid) };
         if hr < 0 {
             return Err(io::Error::other(format!("CoCreateGuid failed: {hr:#x}")));
         }
-        let name: Vec<u16> = format!(
-            "fluorite-probe-{}-{:08x}{:04x}{:04x}",
-            std::process::id(),
-            guid.data1,
-            guid.data2,
-            guid.data3
-        )
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
+        let name: Vec<u16> = if service_dir.is_some() {
+            service_logger(&guid)
+        } else {
+            format!(
+                "fluorite-probe-{}-{:08x}{:04x}{:04x}",
+                std::process::id(),
+                guid.data1,
+                guid.data2,
+                guid.data3
+            )
+            .encode_utf16()
+            .chain(Some(0))
+            .collect()
+        };
+        let lease = service_dir
+            .map(|dir| TraceLease::prepare(dir, &guid))
+            .transpose()?;
         let mut props = Properties::new(&name, guid, audit);
         let mut handle = CONTROLTRACE_HANDLE { Value: 0 };
         // SAFETY: properties owns enough storage for the NUL-terminated name.
@@ -108,6 +228,7 @@ impl Session {
             name,
             guid,
             stopped: false,
+            lease,
             audit,
         };
         if paths {
@@ -148,6 +269,9 @@ impl Session {
         let result = self.control(EVENT_TRACE_CONTROL_STOP);
         if result.is_ok() {
             self.stopped = true;
+            if let Some(lease) = self.lease.take() {
+                lease.clear()?;
+            }
         }
         result
     }
@@ -283,33 +407,42 @@ pub struct Capture {
 
 /// Run work while collecting. Stop and join before returning any work error.
 pub fn capture<T>(work: impl FnOnce() -> io::Result<T>) -> io::Result<(Capture, T)> {
-    capture_inner(false, false, None, work)
+    capture_inner(false, false, None, None, work)
 }
 
 /// Attribution diagnostics retain a bounded timestamped window; ordinary
 /// captures do not allocate this additional buffer.
 pub fn capture_attribution<T>(work: impl FnOnce() -> io::Result<T>) -> io::Result<(Capture, T)> {
-    capture_inner(true, false, None, work)
+    capture_inner(true, false, None, None, work)
 }
 
 pub fn capture_identity<T>(work: impl FnOnce() -> io::Result<T>) -> io::Result<(Capture, T)> {
-    capture_inner(true, true, None, work)
+    capture_inner(true, true, None, None, work)
 }
 pub fn capture_stream<T>(
     ingress: stream::Ingress,
     work: impl FnOnce() -> io::Result<T>,
 ) -> io::Result<(Capture, T)> {
-    capture_inner(true, true, Some(ingress), work)
+    capture_inner(true, true, Some(ingress), None, work)
+}
+pub fn capture_service_stream<T>(
+    ingress: stream::Ingress,
+    dir: &Path,
+    work: impl FnOnce() -> io::Result<T>,
+) -> io::Result<(Capture, T)> {
+    recover_service_trace(dir)?;
+    capture_inner(true, true, Some(ingress), Some(dir), work)
 }
 fn capture_inner<T>(
     audit: bool,
     paths: bool,
     stream: Option<stream::Ingress>,
+    service_dir: Option<&Path>,
     work: impl FnOnce() -> io::Result<T>,
 ) -> io::Result<(Capture, T)> {
     let health = stream.as_ref().map(stream::Ingress::health_signal);
     let start_before = identity::qpc()?;
-    let mut session = Session::start(audit, paths)?;
+    let mut session = Session::start(audit, paths, service_dir)?;
     if let Some(ref signal) = health {
         signal.begin(start_before, identity::qpc()?)?;
     }
@@ -452,4 +585,68 @@ fn capture_inner<T>(
         },
         result?,
     ))
+}
+
+// Elevated diagnostic with a unique scratch journal and only its own trace.
+// Keep the original Session guard alive: if recovery fails, its original
+// handle still stops that exact trace on drop.
+pub fn test_service_trace_lease() -> io::Result<()> {
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0.join(TRACE_LEASE));
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+    let dir = Scratch(std::env::temp_dir().join(format!(
+        "fluorite-trace-lease-{}-{}",
+        std::process::id(),
+        identity::qpc()?
+    )));
+    std::fs::create_dir(&dir.0)?;
+    let mut session = Session::start(true, true, Some(&dir.0))?;
+    let bytes = std::fs::read(dir.0.join(TRACE_LEASE))?;
+    if !same_guid(&parse_lease(&bytes)?, &session.guid) {
+        return Err(io::Error::other("Diagnostic trace lease mismatch"));
+    }
+    recover_service_trace(&dir.0)?;
+    session.stopped = true;
+    session.lease.take();
+    let mut query = Properties::new(&session.name, GUID::from_u128(0), false);
+    let absent = unsafe {
+        ControlTraceW(
+            CONTROLTRACE_HANDLE { Value: 0 },
+            session.name.as_ptr(),
+            &mut query.header,
+            EVENT_TRACE_CONTROL_QUERY,
+        )
+    };
+    if absent != ERROR_WMI_INSTANCE_NOT_FOUND || dir.0.join(TRACE_LEASE).exists() {
+        return Err(io::Error::other("Owned trace was not fully recovered"));
+    }
+    println!(
+        "Recovered exactly the owned, journaled ETW session; confirmed absent and ownership record cleared."
+    );
+    Ok(())
+}
+#[cfg(test)]
+mod lease_tests {
+    use super::*;
+    #[test]
+    fn malformed_or_unrelated_trace_identity_cannot_be_recovered() {
+        let guid = GUID::from_u128(0x3d604f1a_fda4_4440_9abb_2354b14e3da2);
+        let bytes = [b"FTR1".as_slice(), &guid_bytes(&guid)].concat();
+        assert!(same_guid(&parse_lease(&bytes).unwrap(), &guid));
+        assert!(parse_lease(&bytes[..19]).is_err());
+        assert!(parse_lease(&[b"FTR1".as_slice(), &[0; 16]].concat()).is_err());
+        let name = service_logger(&guid);
+        let mut p = Properties::new(&name, guid, true);
+        p.header.Wnode.Anonymous1.HistoricalContext = 42;
+        assert_eq!(recovery_handle(&guid, &p.header).unwrap().Value, 42);
+        p.header.Wnode.Guid = GUID::from_u128(1);
+        assert!(recovery_handle(&guid, &p.header).is_err());
+        p.header.Wnode.Guid = guid;
+        p.header.EnableFlags = 0;
+        assert!(recovery_handle(&guid, &p.header).is_err());
+    }
 }
