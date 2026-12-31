@@ -12,7 +12,9 @@ use windows_sys::Win32::{
 };
 
 const INITIAL_ROWS: usize = 12;
-const VISIBLE_LIMIT: usize = 24;
+const VISIBLE_LIMIT: usize = 36;
+const ROW_HEIGHT: f32 = 30.0;
+const COLUMN_GAP: f32 = 10.0;
 const META_LIMIT: usize = 192;
 #[derive(Clone, Default)]
 pub(super) struct Meta {
@@ -667,6 +669,44 @@ fn worker(ctx: egui::Context) -> (SyncSender<Request>, Receiver<WorkerReply>) {
     (tx, results)
 }
 
+// The header and virtualized rows share exact column geometry. No stacked
+// metadata or content-driven row height, even on narrow/DPI-scaled windows.
+fn table_cells(rect: egui::Rect) -> [egui::Rect; 7] {
+    let usable = (rect.width() - 6.0 * COLUMN_GAP).max(1.0);
+    let min = [166.0, 74.0, 101.0, 101.0, 78.0, 65.0, 65.0];
+    let weight = [0.49, 0.10, 0.03, 0.03, 0.17, 0.09, 0.09];
+    let min_total = min.iter().sum::<f32>();
+    let extra = (usable - min_total).max(0.0);
+    let fit = (usable / min_total).min(1.0);
+    let mut x = rect.left();
+    std::array::from_fn(|i| {
+        let width = min[i] * fit + extra * weight[i];
+        let cell =
+            egui::Rect::from_min_size(egui::pos2(x, rect.top()), Vec2::new(width, rect.height()));
+        x += width + COLUMN_GAP;
+        cell
+    })
+}
+fn cell_ui(ui: &mut egui::Ui, index: usize, rect: egui::Rect) -> egui::Ui {
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(index)
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    child.set_clip_rect(ui.clip_rect().intersect(rect));
+    child
+}
+fn cell_label(ui: &mut egui::Ui, value: RichText) -> egui::Response {
+    ui.add(egui::Label::new(value).wrap_mode(egui::TextWrapMode::Truncate))
+}
+fn app_title_color(activity: RecentActivity) -> Color32 {
+    match activity {
+        RecentActivity::Observed => MINT,
+        RecentActivity::NoneAttributed => TEXT,
+        RecentActivity::Unknown => MUTED,
+    }
+}
 pub enum Navigation {
     None,
     Rules(Option<String>),
@@ -841,7 +881,7 @@ impl ProtectView {
                 ui.label(text("Applications").size(19.0).strong());
                 ui.label(muted("Traffic in last 5 minutes").size(12.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                    if ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search executable / known title").desired_width(220.0)).changed(){self.next=Instant::now();}
+                    if ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search applications").desired_width(220.0)).changed(){self.next=Instant::now();}
                 });
             });
             ui.horizontal_wrapped(|ui| {
@@ -856,60 +896,67 @@ impl ProtectView {
                 if self.textures.len()>META_LIMIT{self.textures.clear();}
                 let needle = self.search.trim().to_lowercase();
                 let rows: Vec<_> = d.apps.iter().filter(|a| matches_search(a,&needle) && self.activity_filter.is_none_or(|state| a.activity==state)).collect();
-                ui.columns(5, |cols| {
-                    for (col, heading) in cols.iter_mut().zip(["APPLICATION","INBOUND","OUTBOUND","RECENT TRAFFIC","DETAILS"]) {
-                        let tooltip = if heading == "RECENT TRAFFIC" { "Includes localhost activity; graph shows the last 40 seconds." } else { "Select an application to see its details." }; col.label(muted(heading).size(11.0).strong()).on_hover_text(tooltip);
-                    }
-                });
+                // Reserve the same width for the header and scroller, including
+                // the scroll bar gutter. Each row is one horizontally aligned line.
+                let table_width = (ui.available_width() - 12.0).max(1.0);
+                let (head, _) = ui.allocate_exact_size(Vec2::new(table_width, 22.0), egui::Sense::hover());
+                for (i,(rect,heading)) in table_cells(head).into_iter().zip(["APPLICATION","VERSION","INBOUND","OUTBOUND","TRAFFIC","DOWNLOAD","UPLOAD"]).enumerate() {
+                    let mut cell=cell_ui(ui,i,rect);
+                    let color=match i {5=>MINT,6=>LILAC,_=>MUTED};
+                    cell_label(&mut cell,RichText::new(heading).color(color).size(10.5).strong())
+                        .on_hover_text(match i {4=>"Last 40 seconds of activity.",5|6=>"Measured bytes in the last five minutes, including localhost.",_=>heading});
+                }
                 ui.separator();
                 let mut visible = Vec::new();
                 if rows.is_empty() {
-                    ui.label(muted(if d.apps.is_empty() {"No listed applications with recent observed traffic."} else {"No retained applications match this search."}));
+                    ui.label(muted(if d.apps.is_empty() {"No known applications."} else {"No retained applications match this search."}));
                 } else {
-                    egui::ScrollArea::vertical().id_salt("protect-scroll").max_height(520.0)
-                    .show_rows(ui, 58.0, rows.len(), |ui, range| {
+                    let available = (ui.clip_rect().bottom() - ui.cursor().top() - 52.0).max(120.0);
+                    egui::ScrollArea::vertical().id_salt("protect-scroll").auto_shrink([false,false]).max_height(available)
+                    .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
                         for i in range {
                             let a = rows[i];
                             if visible.len() < VISIBLE_LIMIT {visible.push(a.path.clone());}
                             let selected=self.selected.as_deref()==Some(&a.path);
                             ui.push_id(&a.path, |ui| {
-                                ui.allocate_ui(Vec2::new(ui.available_width(),58.0), |ui| {
-                                    ui.columns(5, |cols| {
-                                        cols[0].horizontal(|ui|{
-                                            if let Some(image)=&a.meta.icon{
-                                                let key=a.path.clone();
-                                                let texture=self.textures.entry(key.clone()).or_insert_with(||ui.ctx().load_texture(key,image.clone(),egui::TextureOptions::LINEAR));
-                                                ui.image((texture.id(),Vec2::splat(29.0)));
-                                            }else{
-                                                let(r,_)=ui.allocate_exact_size(Vec2::splat(29.0),egui::Sense::hover());
-                                                let tint=app_color(&a.path);ui.painter().rect_filled(r,7.0,tint.gamma_multiply(0.18));
-                                                ui.painter().text(r.center(),egui::Align2::CENTER_CENTER,a.meta.title.chars().next().unwrap_or('?').to_uppercase().to_string(),FontId::proportional(17.0),tint);
-                                            }
-                                            ui.vertical(|ui|{
-                                                if ui.add(egui::Button::selectable(selected,&a.meta.title).wrap_mode(egui::TextWrapMode::Truncate)).on_hover_text(&a.path).clicked(){chosen=Some(a.path.clone())}
-                                                let detail=if a.meta.version.is_empty(){name(&a.path)}else{a.meta.version.clone()};
-                                                ui.add(egui::Label::new(muted(&detail).size(11.0)).wrap_mode(egui::TextWrapMode::Truncate)).on_hover_text(detail);
-                                                ui.add(egui::Label::new(RichText::new(a.activity.label()).size(10.0).color(if a.activity==RecentActivity::Observed { MINT } else { MUTED })).wrap_mode(egui::TextWrapMode::Truncate)).on_hover_text(a.activity.label());
-                                            });
-                                        });
-                                        for (i, col) in cols[1..3].iter_mut().enumerate() {
-                                            let label = a.rules[i].label(d.policy_ok,d.profile,i);
-                                            if let Some(choice) = direction_menu(col, i, label, a.rules[i].owned, !busy && d.policy_ok && !self.demo) {
-                                                match choice {
-                                                    DirectionChoice::Operation(op) => requested = Some((a.path.clone(), op)),
-                                                    DirectionChoice::Advanced => advanced = Some(a.path.clone()),
-                                                }
-                                            }
+                                let (row,_) = ui.allocate_exact_size(Vec2::new(table_width.min(ui.available_width()), ROW_HEIGHT),egui::Sense::hover());
+                                let bg = if selected {ELEVATED} else if i % 2 == 1 { ELEVATED.gamma_multiply(0.40) } else { Color32::TRANSPARENT };
+                                ui.painter().rect_filled(row,4.0,bg);
+                                let rects=table_cells(row);
+                                let mut name_ui=cell_ui(ui,0,rects[0]);
+                                if let Some(image)=&a.meta.icon {
+                                    let key=a.path.clone();
+                                    let texture=self.textures.entry(key.clone()).or_insert_with(||name_ui.ctx().load_texture(key,image.clone(),egui::TextureOptions::LINEAR));
+                                    name_ui.image((texture.id(),Vec2::splat(22.0)));
+                                } else {
+                                    let(r,_)=name_ui.allocate_exact_size(Vec2::splat(22.0),egui::Sense::hover());
+                                    let tint=app_color(&a.path);name_ui.painter().rect_filled(r,5.0,tint.gamma_multiply(0.18));
+                                    name_ui.painter().text(r.center(),egui::Align2::CENTER_CENTER,a.meta.title.chars().next().unwrap_or('?').to_uppercase().to_string(),FontId::proportional(13.0),tint);
+                                }
+                                let title=RichText::new(&a.meta.title).color(app_title_color(a.activity)).size(12.5);
+                                if name_ui.add(egui::Button::selectable(selected,title).wrap_mode(egui::TextWrapMode::Truncate))
+                                    .on_hover_text(format!("{}\n{}\n{} - click for details",a.meta.title,a.path,a.activity.label())).clicked(){chosen=Some(a.path.clone())}
+                                let mut version=cell_ui(ui,1,rects[1]);
+                                let version_text=if a.meta.version.is_empty() {"-"}else{&a.meta.version};
+                                cell_label(&mut version,muted(version_text).size(11.5)).on_hover_text(version_text);
+                                for (i,rect) in rects[2..4].iter().enumerate() {
+                                    let mut cell=cell_ui(ui,i+2,*rect);
+                                    let label=a.rules[i].label(d.policy_ok,d.profile,i);
+                                    if let Some(choice)=direction_menu(&mut cell,i,label,a.rules[i].owned,!busy&&d.policy_ok&&!self.demo){
+                                        match choice {
+                                            DirectionChoice::Operation(op)=>requested=Some((a.path.clone(),op)),
+                                            DirectionChoice::Advanced=>advanced=Some(a.path.clone()),
                                         }
-                                        cols[3].vertical(|ui|{
-                                            spark(ui,a.graph.as_ref());
-                                            if a.traffic_listed { ui.label(muted(format!("Down {}  Up {}",size(a.row.traffic[1]),size(a.row.traffic[0]))).size(10.0)); } else { ui.label(muted("No recent sample").size(10.0)); }
-                                        });
-                                        cols[4].vertical(|ui| {
-                                            if ui.button("Details").clicked(){chosen=Some(a.path.clone());}
-                                        });
-                                    });
-                                });
+                                    }
+                                }
+                                let graph_rect=egui::Rect::from_center_size(rects[4].center(),Vec2::new(rects[4].width().min(158.0),22.0));
+                                spark(ui,graph_rect,a.graph.as_ref());
+                                for (index,color,num) in [(5,MINT,a.row.traffic[1]),(6,LILAC,a.row.traffic[0])] {
+                                    let mut cell=cell_ui(ui,index,rects[index]);
+                                    let value=if a.traffic_listed {size(num)}else{"-".into()};
+                                    cell_label(&mut cell,RichText::new(&value).size(11.5).color(if a.traffic_listed {color}else{MUTED}))
+                                        .on_hover_text(if a.traffic_listed {format!("{num} bytes measured")}else{"No recent sample".to_owned()});
+                                }
                             });
                         }
                     });
@@ -1006,50 +1053,68 @@ fn direction_menu(
 ) -> Option<DirectionChoice> {
     use model::DirectionalOperation as Op;
     let mut choice = None;
-    let trigger = RichText::new(format!("{}  ▾", label.caption()))
+    let caption = if label == DirectionLabel::WindowsDefault {
+        "Default"
+    } else {
+        label.caption()
+    };
+    let trigger = RichText::new(caption)
         .color(label.color())
         .strong()
         .size(12.0);
     ui.add_enabled_ui(enabled, |ui| {
         ui.scope(|ui| {
             let tint = label.color();
+            let width = ui.available_width().clamp(1.0,118.0);
             let style = ui.style_mut();
             style.visuals.widgets.inactive.bg_fill = tint.gamma_multiply(0.12);
             style.visuals.widgets.inactive.weak_bg_fill = tint.gamma_multiply(0.14);
             style.visuals.widgets.hovered.bg_fill = tint.gamma_multiply(0.24);
             style.visuals.widgets.hovered.weak_bg_fill = tint.gamma_multiply(0.24);
-        ui.menu_button(trigger, |ui| {
-            let block = if index == 0 { Op::BlockInbound } else { Op::BlockOutbound };
-            let allow = if index == 0 { Op::UnblockInbound } else { Op::UnblockOutbound };
-            if owned {
-                if ui.button("Allow (restore permissions)").on_hover_text("Remove only fluorite's directional block. Existing Windows rules are unchanged.").clicked() {
-                    choice = Some(DirectionChoice::Operation(allow)); ui.close();
-                }
-            } else {
-                if ui.button("Block").on_hover_text("Block this application's selected direction on all profiles.").clicked() {
-                    choice = Some(DirectionChoice::Operation(block)); ui.close();
-                }
-                if matches!(label, DirectionLabel::Custom | DirectionLabel::WindowsDefault) && ui.button("Review existing permissions").clicked() {
-                    choice = Some(DirectionChoice::Advanced); ui.close();
-                }
-            }
-            if ui.button("Advanced rules").clicked() {
-                choice = Some(DirectionChoice::Advanced); ui.close();
-            }
-        }).response.on_hover_text(label.explanation());
+            egui::ComboBox::from_id_salt(("direction",index))
+                .selected_text(trigger).width(width).wrap_mode(egui::TextWrapMode::Truncate)
+                .icon(move |ui,rect,_,open| {
+                    let c=rect.center();
+                    let dy=if open {-1.0}else{1.0};
+                    ui.painter().add(egui::Shape::line(vec![c+Vec2::new(-3.5,-2.0*dy),c+Vec2::new(0.0,1.5*dy),c+Vec2::new(3.5,-2.0*dy)],Stroke::new(1.4,tint)));
+                })
+                .show_ui(ui, |ui| {
+                    let block = if index == 0 { Op::BlockInbound } else { Op::BlockOutbound };
+                    let allow = if index == 0 { Op::UnblockInbound } else { Op::UnblockOutbound };
+                    if owned {
+                        if ui.button("Allow (restore permissions)").on_hover_text("Remove only fluorite's directional block. Existing Windows rules are unchanged.").clicked() {
+                            choice = Some(DirectionChoice::Operation(allow)); ui.close();
+                        }
+                    } else {
+                        if ui.button("Block").on_hover_text("Block this application's selected direction on all profiles.").clicked() {
+                            choice = Some(DirectionChoice::Operation(block)); ui.close();
+                        }
+                        if matches!(label, DirectionLabel::Custom | DirectionLabel::WindowsDefault) && ui.button("Review existing permissions").clicked() {
+                            choice = Some(DirectionChoice::Advanced); ui.close();
+                        }
+                    }
+                    if ui.button("Advanced rules").clicked() {
+                        choice = Some(DirectionChoice::Advanced); ui.close();
+                    }
+                }).response.on_hover_text(label.explanation());
         });
     });
     choice
 }
-fn spark(ui: &mut egui::Ui, g: Option<&Graph>) {
-    let (r, _) = ui.allocate_exact_size(Vec2::new(112.0, 27.0), egui::Sense::hover());
+fn spark(ui: &mut egui::Ui, r: egui::Rect, g: Option<&Graph>) {
+    // The chart is drawn inside its row, not a stacked widget.
+    let _response = ui.interact(
+        r,
+        ui.scope_id().with("recent-traffic"),
+        egui::Sense::hover(),
+    );
     let p = ui.painter_at(r);
     p.rect_filled(r, 4.0, ELEVATED);
     let Some(g) = g else {
         p.text(
             r.center(),
             egui::Align2::CENTER_CENTER,
-            "Detail pending",
+            "-",
             FontId::proportional(10.0),
             MUTED,
         );
@@ -1159,6 +1224,89 @@ fn protect_continuous_scroll_and_search_keep_exact_identity() {
     output.drop_without_applying_deltas();
 }
 
+#[cfg(test)]
+#[test]
+fn compact_rows_share_baseline_and_fit_window() {
+    for width in [720.0, 850.0, 1320.0, 1900.0] {
+        let row = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, ROW_HEIGHT));
+        let cells = table_cells(row);
+        assert_eq!(cells[0].left(), row.left());
+        assert!((cells.last().unwrap().right() - row.right()).abs() < 0.1);
+        assert!(cells.windows(2).all(|w| w[0].right() < w[1].left()));
+        assert!(cells.iter().all(|r| r.center().y == row.center().y));
+    }
+    fn shape_text(shape: &egui::Shape, target: &str) -> Option<egui::Rect> {
+        match shape {
+            egui::Shape::Text(t) if t.galley.text().starts_with(target) => {
+                Some(t.galley.rect.translate(t.pos.to_vec2()))
+            }
+            egui::Shape::Vec(v) => v.iter().find_map(|s| shape_text(s, target)),
+            _ => None,
+        }
+    }
+    for width in [850.0, 1320.0] {
+        let ctx = egui::Context::default();
+        let mut view = ProtectView::new(ctx.clone(), true);
+        let sample = |n: usize| {
+            let path = format!(r"C:\Example\app{n:03}.exe");
+            App {
+                row: AppRow {
+                    key: format!("app:{path}"),
+                    traffic: [3000, 6000, 1],
+                },
+                path,
+                meta: Meta {
+                    title: format!("Sample App {n:03}"),
+                    version: format!("9.8.7.{n:03}"),
+                    ..Default::default()
+                },
+                graph: None,
+                activity: RecentActivity::Observed,
+                rules: [DirectionRules {
+                    allow_profiles: 2,
+                    ..Default::default()
+                }; 2],
+                traffic_listed: true,
+            }
+        };
+        view.data.as_mut().unwrap().apps = (0..100).map(sample).collect();
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(width, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                view.ui(ui);
+            },
+        );
+        let find = |t| {
+            out.shapes
+                .iter()
+                .find_map(|s| shape_text(&s.shape, t))
+                .unwrap_or_else(|| panic!("missing {t}"))
+        };
+        let first = find("Sample App 000");
+        let version = find("9.8.7.000");
+        let allowed = find("Allowed");
+        let traffic = find("6.0 KB");
+        assert!(first.right() < version.left() && version.right() < allowed.left());
+        assert!((first.center().y - version.center().y).abs() < 4.0);
+        assert!((first.center().y - allowed.center().y).abs() < 4.0);
+        assert!((first.center().y - traffic.center().y).abs() < 4.0);
+        assert!(view.visible.len() >= 16 && view.visible.len() <= VISIBLE_LIMIT);
+        println!(
+            "width={width}: {} visible rows; first row y={:.1}",
+            view.visible.len(),
+            first.center().y
+        );
+        out.drop_without_applying_deltas();
+    }
+    assert_eq!(app_title_color(RecentActivity::Observed), MINT);
+    assert_ne!(app_title_color(RecentActivity::NoneAttributed), MINT);
+}
 #[cfg(test)]
 #[test]
 fn recent_activity_never_infers_closed_or_missing_traffic() {

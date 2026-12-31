@@ -1175,16 +1175,41 @@ fn render_segment(
     p.add(egui::Shape::mesh(mesh));
     p.add(egui::Shape::line(pts, Stroke::new(2.0, color)));
 }
+// Choose a closely spaced decimal ceiling over the series actually drawn.
+// In smoothed mode, raw spikes remain in the hover values and history, but
+// need not hold the displayed curve far below the top of the plot.
 fn nice_scale(v: f64) -> f64 {
-    if v <= 1.0 {
+    if !v.is_finite() || v <= 0.0 {
         return 1.0;
     }
     let power = 10.0f64.powf(v.log10().floor());
-    [1.0, 2.0, 5.0, 10.0]
+    [1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0]
         .into_iter()
         .map(|n| n * power)
         .find(|&n| n >= v)
         .unwrap_or(v)
+}
+fn graph_scale(series: &[Vec<Option<f64>>; 2]) -> f64 {
+    nice_scale(
+        series
+            .iter()
+            .flat_map(|s| s.iter().flatten())
+            .copied()
+            .fold(0.0, f64::max),
+    )
+}
+fn axis_rate(v: f64) -> String {
+    if v == 0.0 {
+        return "0 B/s".into();
+    }
+    if v < 1.0 {
+        let decimals = (-v.log10().floor() as usize + 1).min(8);
+        return format!("{v:.decimals$} B/s");
+    }
+    if v < 10.0 {
+        return format!("{v:.1} B/s");
+    }
+    rate(v.round() as u64)
 }
 fn draw_graph(ui: &mut egui::Ui, graph: &Graph, smooth: bool, shift: f32) {
     let height = (ui.ctx().content_rect().height() * 0.32 - 76.0).clamp(128.0, 300.0);
@@ -1198,14 +1223,11 @@ fn draw_graph(ui: &mut egui::Ui, graph: &Graph, smooth: bool, shift: f32) {
         rect.max - Vec2::new(12.0, 27.0),
     );
     let plot = p.with_clip_rect(chart);
-    let max = nice_scale(
-        graph
-            .points
-            .iter()
-            .filter(|x| x.complete == graph.step as u64)
-            .map(|x| x.rx.max(x.tx) as f64 / graph.step.max(1) as f64)
-            .fold(1.0, f64::max),
-    ) as f32;
+    let series = [
+        display_rates(graph, false, smooth),
+        display_rates(graph, true, smooth),
+    ];
+    let max = graph_scale(&series) as f32;
     let span = graph.points.len().saturating_sub(1).max(1) as f32;
     let to_pos = |i: usize, v: f64| {
         egui::pos2(
@@ -1218,7 +1240,7 @@ fn draw_graph(ui: &mut egui::Ui, graph: &Graph, smooth: bool, shift: f32) {
         p.text(
             egui::pos2(chart.left() - 9.0, y),
             egui::Align2::RIGHT_CENTER,
-            rate((max as f64 * (1.0 - j as f64 / 4.0)) as u64),
+            axis_rate(max as f64 * (1.0 - j as f64 / 4.0)),
             FontId::proportional(11.0),
             MUTED,
         );
@@ -1258,9 +1280,9 @@ fn draw_graph(ui: &mut egui::Ui, graph: &Graph, smooth: bool, shift: f32) {
             MUTED,
         );
     }
-    for (rx, color) in [(false, LILAC), (true, MINT)] {
+    for (samples, color) in series.into_iter().zip([LILAC, MINT]) {
         let mut run = Vec::new();
-        for (i, v) in display_rates(graph, rx, smooth).into_iter().enumerate() {
+        for (i, v) in samples.into_iter().enumerate() {
             if let Some(v) = v {
                 run.push(to_pos(i, v));
             } else {
@@ -1301,6 +1323,79 @@ fn draw_graph(ui: &mut egui::Ui, graph: &Graph, smooth: bool, shift: f32) {
             TEXT,
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn overview_autoscale_follows_visible_rates_even_at_idle() {
+    let quiet = Graph {
+        step: 1,
+        resolution: 1,
+        points: vec![
+            Point {
+                rx: 23,
+                tx: 12,
+                complete: 1,
+                ..Default::default()
+            },
+            Point {
+                rx: 19,
+                tx: 10,
+                complete: 1,
+                ..Default::default()
+            },
+            Point {
+                rx: 99_000_000,
+                complete: 0,
+                ..Default::default()
+            },
+        ],
+    };
+    let series = |g, smooth| {
+        [
+            display_rates(g, false, smooth),
+            display_rates(g, true, smooth),
+        ]
+    };
+    let scale = graph_scale(&series(&quiet, false));
+    assert_eq!(scale, 25.0);
+    assert!(23.0 / scale > 0.9);
+    let burst = Graph {
+        step: 1,
+        resolution: 1,
+        points: (0..9)
+            .map(|i| Point {
+                rx: if i == 4 { 100_000 } else { 100 },
+                complete: 1,
+                ..Default::default()
+            })
+            .collect(),
+    };
+    let raw = graph_scale(&series(&burst, false));
+    let smooth_series = series(&burst, true);
+    let smooth = graph_scale(&smooth_series);
+    assert_eq!(raw, 100_000.);
+    assert!(smooth < raw);
+    let max = smooth_series
+        .iter()
+        .flat_map(|v| v.iter().flatten())
+        .copied()
+        .fold(0.0, f64::max);
+    assert!(max <= smooth && max / smooth >= 0.75);
+    let tiny = Graph {
+        step: 10800,
+        resolution: 3600,
+        points: vec![Point {
+            rx: 1,
+            complete: 10800,
+            ..Default::default()
+        }],
+    };
+    let scale = graph_scale(&series(&tiny, false));
+    assert!((1.0 / 10800.0..0.001).contains(&scale));
+    assert_ne!(axis_rate(scale), "0 B/s");
+    assert_eq!(graph_scale(&[vec![None], vec![Some(0.0)]]), 1.0);
+    assert_eq!(burst.points[4].rx, 100_000);
 }
 #[cfg(test)]
 #[test]
