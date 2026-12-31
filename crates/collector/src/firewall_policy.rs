@@ -973,10 +973,14 @@ impl ProfileEditJob {
         let id = id.to_owned();
         let started = Instant::now();
         self.start_with(token, started + PROFILE_REPLY_LIFETIME, move || {
-            let session = Session::local()?;
-            let deadline = started + PROFILE_EDIT_BUDGET;
-            time_check(deadline)?;
-            Ok(session.review_mode(&id, deadline, true)?.profile_reply()?)
+            Ok(retry_policy_read(
+                started + PROFILE_EDIT_BUDGET,
+                |deadline| {
+                    let session = Session::local()?;
+                    time_check(deadline)?;
+                    session.review_mode(&id, deadline, true)?.profile_reply()
+                },
+            )?)
         })
     }
     fn start_with(
@@ -1315,6 +1319,69 @@ mod tests {
         assert!(exact_rule_query("fixture", "* FROM Other").is_err());
     }
     #[test]
+    fn completed_timeout_read_is_retried_but_validation_failure_is_not() {
+        let deadline = Instant::now() + Duration::from_secs(14);
+        let mut calls = 0;
+        let value = retry_policy_read(deadline, |_| {
+            calls += 1;
+            if calls == 1 {
+                Err(io::Error::new(io::ErrorKind::TimedOut, "fixture timeout"))
+            } else {
+                Ok(42)
+            }
+        })
+        .unwrap();
+        assert_eq!(value, 42);
+        assert_eq!(calls, 2);
+        calls = 0;
+        let invalid = retry_policy_read::<()>(deadline, |_| {
+            calls += 1;
+            Err(io::Error::other("invalid fixture"))
+        });
+        assert!(invalid.is_err());
+        assert_eq!(calls, 1);
+    }
+    #[test]
+    fn pending_inventory_is_token_bound_and_mutation_invalidates_it() {
+        let token = [9; 16];
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let mut cache = RuleCache {
+            pending: Some(PendingInventory {
+                token,
+                expires: Instant::now() + Duration::from_secs(30),
+                invalidated: false,
+                receiver,
+                result: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            cache.poll_inventory(&token).unwrap(),
+            [&[0][..], &token].concat()
+        );
+        assert!(cache.poll_inventory(&[8; 16]).is_err());
+        cache.clear();
+        assert!(cache.poll_inventory(&token).is_err());
+        assert!(cache.pending.is_some()); // Never detach an unfinished worker.
+        sender.send(Ok(vec![])).unwrap();
+        cache.collect_inventory();
+        assert!(cache.pending.is_none());
+        assert!(cache.snapshot.is_none());
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        cache.pending = Some(PendingInventory {
+            token,
+            expires: Instant::now() + Duration::from_secs(30),
+            invalidated: false,
+            receiver,
+            result: None,
+        });
+        sender.send(Ok(vec![])).unwrap();
+        let page = cache.poll_inventory(&token).unwrap();
+        assert_eq!(page[0], 1);
+        assert_eq!(&page[1..17], &token);
+        assert_eq!(page.len(), 37);
+    }
+    #[test]
     fn ids_reject_query_and_wildcard_syntax() {
         for id in ["", "a'b", "a*", "x\\y", "x\nz", "a b", "a?b", "a;b"] {
             assert!(!valid_id(id));
@@ -1330,6 +1397,14 @@ const PAGE_BUDGET: usize = 96 * 1024;
 pub struct RuleCache {
     generation: u64,
     snapshot: Option<(Instant, Vec<Vec<u8>>)>,
+    pending: Option<PendingInventory>,
+}
+struct PendingInventory {
+    token: [u8; 16],
+    expires: Instant,
+    invalidated: bool,
+    receiver: std::sync::mpsc::Receiver<io::Result<Vec<Vec<u8>>>>,
+    result: Option<io::Result<Vec<Vec<u8>>>>,
 }
 fn nullable_string(row: &IWbemClassObject, name: PCWSTR) -> io::Result<String> {
     let v = prop(row, name)?;
@@ -1357,6 +1432,9 @@ fn encode_string(b: &mut Vec<u8>, s: &str) -> io::Result<()> {
     Ok(())
 }
 fn list_rules(active: bool) -> io::Result<Vec<Vec<u8>>> {
+    list_rules_until(active, Instant::now() + Duration::from_secs(3))
+}
+fn list_rules_until(active: bool, deadline: Instant) -> io::Result<Vec<Vec<u8>>> {
     let session = Session::store(
         if active {
             "ActiveStore"
@@ -1365,7 +1443,7 @@ fn list_rules(active: bool) -> io::Result<Vec<Vec<u8>>> {
         },
         active,
     )?;
-    let deadline = Instant::now() + Duration::from_millis(3000);
+    time_check(deadline)?;
     let filters = session.rows(
         "SELECT InstanceID,AppPath,Package FROM MSFT_NetApplicationFilter",
         MAX_RULES,
@@ -1432,11 +1510,113 @@ fn list_rules(active: bool) -> io::Result<Vec<Vec<u8>>> {
     result.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     Ok(result.into_iter().map(|(_, b)| b).collect())
 }
+/// Retry only a completed, timed-out read, never an edit or deletion.
+/// Both attempts share a hard deadline and exactly one native worker.
+fn retry_policy_read<T>(
+    deadline: Instant,
+    mut read: impl FnMut(Instant) -> io::Result<T>,
+) -> io::Result<T> {
+    let first = (Instant::now() + Duration::from_secs(7)).min(deadline);
+    match read(first) {
+        Err(e) if e.kind() == io::ErrorKind::TimedOut && Instant::now() < deadline => {
+            read(deadline)
+        }
+        result => result,
+    }
+}
 impl RuleCache {
     pub fn clear(&mut self) {
         self.snapshot = None;
+        if let Some(task) = &mut self.pending {
+            task.invalidated = true;
+        }
+    }
+    fn collect_inventory(&mut self) {
+        if let Some(task) = &mut self.pending {
+            if task.result.is_none() {
+                match task.receiver.try_recv() {
+                    Ok(result) => task.result = Some(result),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        task.result = Some(Err(io::Error::other("Policy inventory worker ended")))
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            if task.result.is_some() && (task.invalidated || Instant::now() >= task.expires) {
+                self.pending = None;
+            }
+        }
+    }
+    pub fn start_inventory(&mut self, body: &[u8]) -> io::Result<Vec<u8>> {
+        let active = match body {
+            [0] => false,
+            [1] => true,
+            _ => return Err(io::Error::other("Invalid policy store selector")),
+        };
+        self.collect_inventory();
+        if self.pending.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Policy inventory already active",
+            ));
+        }
+        self.snapshot = None;
+        let token = bulk_token()?;
+        let started = Instant::now();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("firewall-inventory".into())
+            .spawn(move || {
+                let result = retry_policy_read(started + Duration::from_secs(14), |deadline| {
+                    list_rules_until(active, deadline)
+                });
+                let _ = sender.send(result);
+            })?;
+        self.pending = Some(PendingInventory {
+            token,
+            expires: started + Duration::from_secs(30),
+            invalidated: false,
+            receiver,
+            result: None,
+        });
+        Ok(token.to_vec())
+    }
+    pub fn poll_inventory(&mut self, body: &[u8]) -> io::Result<Vec<u8>> {
+        let token: [u8; 16] = body
+            .try_into()
+            .map_err(|_| io::Error::other("Invalid policy inventory token"))?;
+        self.collect_inventory();
+        let task = self
+            .pending
+            .as_mut()
+            .ok_or_else(|| io::Error::other("Stale policy snapshot"))?;
+        if task.token != token || task.invalidated {
+            return Err(io::Error::other("Stale policy snapshot"));
+        }
+        let mut reply = vec![0];
+        reply.extend(token);
+        let Some(result) = task.result.take() else {
+            return Ok(reply);
+        };
+        self.pending = None;
+        let rows = result?;
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Policy generation overflow"))?;
+        self.snapshot = Some((Instant::now(), rows));
+        reply[0] = 1;
+        reply.extend(self.page(self.generation, 0)?);
+        Ok(reply)
     }
     pub fn refresh(&mut self, body: &[u8]) -> io::Result<Vec<u8>> {
+        self.collect_inventory();
+        if self.pending.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Policy inventory already active",
+            ));
+        }
         self.clear();
         let active = match body {
             [0] => false,

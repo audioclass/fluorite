@@ -905,12 +905,132 @@ fn rule_page(b: &[u8]) -> io::Result<(u64, usize, usize, Vec<RuleRow>)> {
     }
     Ok((generation, total, offset, rows))
 }
+fn transient_policy_read(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::TimedOut
+        || error.raw_os_error() == Some(231)
+        || (error.kind() == io::ErrorKind::WouldBlock
+            && matches!(
+                error.to_string().as_str(),
+                "Policy lookup timeout"
+                    | "Policy inventory deadline"
+                    | "Stale policy snapshot"
+                    | "Policy snapshot expired"
+                    | "No policy snapshot"
+                    | "Policy inventory already active"
+            ))
+}
+fn inventory_first_page(
+    store: PolicyStore,
+    send: impl Fn(u8, &[u8]) -> io::Result<Vec<u8>>,
+    budget: std::time::Duration,
+) -> io::Result<Vec<u8>> {
+    let selector = [if store == PolicyStore::Local { 0 } else { 1 }];
+    let deadline = std::time::Instant::now() + budget;
+    let token = match send(33, &selector) {
+        Ok(b) => b,
+        Err(e)
+            if e.kind() == io::ErrorKind::WouldBlock
+                && e.to_string() == "Unknown firewall request" =>
+        {
+            return send(12, &selector);
+        }
+        Err(e) => return Err(e),
+    };
+    let token: [u8; 16] = token.as_slice().try_into().map_err(|_| fail())?;
+    if token == [0; 16] {
+        return Err(fail());
+    }
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Windows Firewall inventory is still loading",
+            ));
+        }
+        // Read-only polling may safely retry the same token after transport
+        // delays. Never start a second native job for a pending token.
+        let reply = match send(34, &token) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::TimedOut || e.raw_os_error() == Some(231) => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        if reply.get(1..17) != Some(token.as_slice()) {
+            return Err(fail());
+        }
+        match reply.first() {
+            Some(0) if reply.len() == 17 => {
+                std::thread::sleep(std::time::Duration::from_millis(100))
+            }
+            Some(1) if reply.len() >= 37 => return Ok(reply[17..].to_vec()),
+            _ => return Err(fail()),
+        }
+    }
+}
 pub fn firewall_rules(store: PolicyStore) -> io::Result<Vec<RuleRow>> {
+    let first = firewall_rules_once(store);
+    // A transient read failure never triggers a write. Restart the inventory
+    // once; rule mutations retain their strict, explicit, one-shot semantics.
+    match first {
+        Err(ref e) if transient_policy_read(e) => {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            firewall_rules_once(store)
+        }
+        result => result,
+    }
+}
+#[cfg(test)]
+#[test]
+fn inventory_slow_read_retries_only_existing_token() {
+    use std::{cell::Cell, time::Duration};
+    let token = [5; 16];
+    let starts = Cell::new(0);
+    let polls = Cell::new(0);
+    let mut page = 1u64.to_le_bytes().to_vec();
+    page.extend([0; 12]);
+    let result = inventory_first_page(
+        PolicyStore::Local,
+        |kind, body| match kind {
+            33 => {
+                starts.set(starts.get() + 1);
+                assert_eq!(body, [0]);
+                Ok(token.to_vec())
+            }
+            34 => {
+                assert_eq!(body, &token);
+                let n = polls.get();
+                polls.set(n + 1);
+                match n {
+                    0 => Err(io::Error::new(io::ErrorKind::TimedOut, "slow pipe")),
+                    1 => Ok([&[0][..], &token].concat()),
+                    _ => Ok([&[1][..], &token, page.as_slice()].concat()),
+                }
+            }
+            _ => panic!("Unexpected operation"),
+        },
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    assert_eq!(starts.get(), 1);
+    assert_eq!(polls.get(), 3);
+    assert_eq!(result, page);
+    assert!(transient_policy_read(&io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "Policy lookup timeout"
+    )));
+    assert!(!transient_policy_read(&io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "Denied"
+    )));
+}
+fn firewall_rules_once(store: PolicyStore) -> io::Result<Vec<RuleRow>> {
     let result = (|| {
-        let b = request(
-            Endpoint::Firewall,
-            12,
-            &[if store == PolicyStore::Local { 0 } else { 1 }],
+        let b = inventory_first_page(
+            store,
+            |kind, body| request(Endpoint::Firewall, kind, body),
+            std::time::Duration::from_secs(20),
         )?;
         let (generation, total, offset, mut rows) = rule_page(&b)?;
         if offset != 0 {
@@ -1145,7 +1265,16 @@ fn profile_job_raw(
         if std::time::Instant::now() >= deadline {
             return Err(uncertain());
         }
-        let result = send(30, &token).map_err(|e| {
+        let reply = send(30, &token);
+        if !editing
+            && reply.as_ref().is_err_and(|e| {
+                e.kind() == io::ErrorKind::TimedOut || e.raw_os_error() == Some(231)
+            })
+        {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            continue;
+        }
+        let result = reply.map_err(|e| {
             io::Error::other(format!(
                 "{}: {e}",
                 if editing {

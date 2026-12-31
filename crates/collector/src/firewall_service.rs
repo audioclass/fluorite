@@ -134,6 +134,12 @@ fn run(h: SERVICE_STATUS_HANDLE, c: &Config) -> io::Result<()> {
             if matches!(kind, 5 | 28) {
                 cache.invalidate();
             }
+            if kind == 33 {
+                return rules.start_inventory(body);
+            }
+            if kind == 34 {
+                return rules.poll_inventory(body);
+            }
             if kind == 26 {
                 return cache.page(body, false);
             }
