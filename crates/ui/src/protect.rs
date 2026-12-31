@@ -12,11 +12,11 @@ use windows_sys::Win32::{
     },
 };
 
-const INITIAL_ROWS: usize = 12;
 const VISIBLE_LIMIT: usize = 36;
 const ROW_HEIGHT: f32 = 30.0;
 const COLUMN_GAP: f32 = 10.0;
-const META_LIMIT: usize = 192;
+const META_LIMIT: usize = 512;
+const META_WARM_BUDGET: Duration = Duration::from_millis(350);
 #[derive(Clone, Default)]
 pub(super) struct Meta {
     pub(super) title: String,
@@ -1272,7 +1272,13 @@ fn policy_worker(ctx: egui::Context, shared: &SharedPolicy) {
                     std::thread::sleep(Duration::from_millis(100));
                     continue;
                 }
-                let response = model::cached_policy_snapshot_since(hydrator.generation);
+                let mut response = model::cached_policy_snapshot_since(hydrator.generation);
+                if response.as_ref().is_err_and(|e| {
+                    e.kind() == std::io::ErrorKind::WouldBlock
+                        && e.to_string() == "Policy cache generation changed"
+                }) {
+                    response = model::cached_policy_snapshot_since(None);
+                }
                 let now = Instant::now();
                 cache_next = now + CACHE_POLL;
                 if !policy_epoch_current(&shared, epoch) {
@@ -1508,6 +1514,28 @@ fn policy_worker(ctx: egui::Context, shared: &SharedPolicy) {
         }
     });
 }
+fn warm_catalog_metadata(
+    cache: &mut HashMap<String, Meta>,
+    apps: &mut [App],
+    mut load: impl FnMut(&str) -> Meta,
+) {
+    if cache.len() >= META_LIMIT {
+        let known: std::collections::HashSet<_> = apps.iter().map(|a| a.row.key.as_str()).collect();
+        cache.retain(|key, _| known.contains(key.as_str()));
+    }
+    let started = Instant::now();
+    for app in apps.iter_mut() {
+        if !cache.contains_key(&app.row.key)
+            && cache.len() < META_LIMIT
+            && started.elapsed() < META_WARM_BUDGET
+        {
+            cache.insert(app.row.key.clone(), load(&app.path));
+        }
+        if let Some(meta) = cache.get(&app.row.key) {
+            app.meta = meta.clone();
+        }
+    }
+}
 fn worker(
     ctx: egui::Context,
     shared: SharedPolicy,
@@ -1621,35 +1649,10 @@ fn worker(
                     }
                 }
                 sort_apps(&mut apps, req.sort, policy.is_some(), profile);
-                // Never request more than the visible rows (or an initial viewport).
-                // A slow/disconnected collector terminates the detail pass immediately.
-                let mut work_left = VISIBLE_LIMIT;
-                for (i, a) in apps.iter_mut().enumerate() {
-                    if work_left == 0 {
-                        break;
-                    }
-                    let visible = req
-                        .visible
-                        .as_ref()
-                        .map_or(i < INITIAL_ROWS, |rows| rows.iter().any(|p| p == &a.path));
-                    if !visible {
-                        continue;
-                    }
-                    work_left -= 1;
-                    if !cache.contains_key(&a.row.key) {
-                        if cache.len() >= META_LIMIT {
-                            // Retain the current catalog to avoid wholesale cache churn.
-                            cache.retain(|key, _| {
-                                req.visible.as_ref().is_some_and(|rows| {
-                                    rows.iter()
-                                        .any(|p| key.strip_prefix("app:") == Some(p.as_str()))
-                                })
-                            });
-                        }
-                        cache.insert(a.row.key.clone(), metadata(&a.path));
-                    }
-                    a.meta = cache[&a.row.key].clone();
-                }
+                // Warm the entire bounded catalog in one foreground pass on
+                // ordinary machines. Continue on the regular cadence for very
+                // large or slow catalogs, independent of scrolling.
+                warm_catalog_metadata(&mut cache, &mut apps, metadata);
                 Ok(ReplyData::Catalog(Response {
                     apps,
                     policy_ok: policy.is_some(),
@@ -1728,13 +1731,67 @@ pub enum Navigation {
         exact: Option<String>,
     },
 }
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct ScrollQuery {
     sort: AppSort,
     activity: Option<RecentActivity>,
     range: Range,
     scope: TrafficScope,
     search: String,
+}
+#[derive(Default)]
+struct StableRowOrder {
+    query: Option<ScrollQuery>,
+    revision: u64,
+    paths: Vec<String>,
+}
+impl StableRowOrder {
+    fn apply(
+        &mut self,
+        rows: &mut Vec<&App>,
+        query: &ScrollQuery,
+        revision: u64,
+        scrolling: bool,
+        valid: bool,
+        profile: Option<ProfilePolicy>,
+    ) {
+        let compare = |a: &&App, b: &&App| query.sort.compare(a, b, valid, profile);
+        if self.query.as_ref() != Some(query)
+            || self.paths.is_empty()
+            || (!scrolling && self.revision != revision)
+        {
+            rows.sort_unstable_by(compare);
+        } else {
+            // Keep the existing absolute row order while scrolling or while
+            // the current sample is unchanged. New paths are appended in
+            // deterministic order; removed paths disappear without reshuffle.
+            let rank: HashMap<_, _> = self
+                .paths
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p.as_str(), i))
+                .collect();
+            rows.sort_unstable_by(|a, b| {
+                match (rank.get(a.path.as_str()), rank.get(b.path.as_str())) {
+                    (Some(x), Some(y)) => x.cmp(y),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => compare(a, b),
+                }
+            });
+        }
+        // If data arrived during a scroll, consume its revision without
+        // queuing a surprise resort the instant the wheel stops. The next
+        // ordinary sample can update the sort normally.
+        self.revision = revision;
+        if self.query.as_ref() != Some(query) {
+            self.query = Some(query.clone());
+        }
+        if rows.len() != self.paths.len() || rows.iter().zip(&self.paths).any(|(a, b)| a.path != *b)
+        {
+            self.paths = rows.iter().map(|a| a.path.clone()).collect();
+        }
+    }
 }
 struct ScrollAnchor {
     query: ScrollQuery,
@@ -1743,16 +1800,16 @@ struct ScrollAnchor {
     offset: f32,
     nearby: Vec<String>,
 }
-fn membership_signature(rows: &[&App]) -> (usize, u64) {
+fn path_membership<'a>(paths: impl Iterator<Item = &'a str>) -> (usize, u64) {
     use std::hash::{Hash, Hasher};
-    // Order independent: live traffic sorting alone should not reposition the
-    // viewport. Membership change (e.g. removed rule-only app) should.
-    let sig = rows.iter().fold(0u64, |acc, a| {
+    paths.fold((0, 0u64), |(count, sig), path| {
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        a.path.hash(&mut h);
-        acc.wrapping_add(h.finish())
-    });
-    (rows.len(), sig)
+        path.hash(&mut h);
+        (count + 1, sig.wrapping_add(h.finish()))
+    })
+}
+fn membership_signature(rows: &[&App]) -> (usize, u64) {
+    path_membership(rows.iter().map(|a| a.path.as_str()))
 }
 impl ScrollAnchor {
     fn capture(
@@ -1807,6 +1864,7 @@ impl ScrollAnchor {
 pub struct ProtectView {
     policy: Option<SharedPolicy>,
     policy_catalog_at: Option<Instant>,
+    policy_catalog_membership: Option<(usize, u64)>,
     sparks: Option<app_overview::SparkCache>,
     tx: Option<SyncSender<Request>>,
     rx: Option<Receiver<WorkerReply>>,
@@ -1825,6 +1883,9 @@ pub struct ProtectView {
     activity_filter: Option<RecentActivity>,
     visible: Vec<String>,
     scroll_anchor: Option<ScrollAnchor>,
+    row_order: StableRowOrder,
+    catalog_revision: u64,
+    scroll_hold_until: Instant,
     action_waiting: bool,
     action_error: Option<String>,
     force_policy: bool,
@@ -1879,6 +1940,7 @@ impl ProtectView {
         Self {
             policy,
             policy_catalog_at: None,
+            policy_catalog_membership: None,
             sparks: None,
             tx,
             rx,
@@ -1897,6 +1959,9 @@ impl ProtectView {
             activity_filter: None,
             visible: Vec::new(),
             scroll_anchor: None,
+            row_order: StableRowOrder::default(),
+            catalog_revision: 0,
+            scroll_hold_until: Instant::now(),
             action_waiting: false,
             action_error: None,
             force_policy: false,
@@ -1927,6 +1992,11 @@ impl ProtectView {
         }
     }
 
+    pub fn resume_catalog(&mut self) {
+        // Navigation is not a firewall mutation. Use the still-valid broker
+        // snapshot while the ordinary worker resumes its verification.
+        self.next = Instant::now();
+    }
     pub fn refresh_policy(&mut self) {
         self.force_policy = true;
         self.next = Instant::now();
@@ -1973,6 +2043,7 @@ impl ProtectView {
                         d.policy_ok = false;
                     }
                     self.data = Some(d);
+                    self.catalog_revision = self.catalog_revision.wrapping_add(1);
                     self.error = None;
                 }
                 Ok(ReplyData::Quick(mut d)) => {
@@ -2031,9 +2102,16 @@ impl ProtectView {
                 }; 2]
             }
         };
-        if mode == RequestMode::Catalog && current.map(|s| s.fetched) != self.policy_catalog_at {
-            self.policy_catalog_at = current.map(|s| s.fetched);
-            self.next = Instant::now();
+        if mode == RequestMode::Catalog
+            && let Some(s) = current
+            && Some(s.fetched) != self.policy_catalog_at
+        {
+            self.policy_catalog_at = Some(s.fetched);
+            let membership = path_membership(s.paths.keys().map(String::as_str));
+            if Some(membership) != self.policy_catalog_membership {
+                self.policy_catalog_membership = Some(membership);
+                self.next = Instant::now();
+            }
         }
         if let Some(d) = &mut self.data {
             d.policy_ok = current.is_some();
@@ -2415,6 +2493,14 @@ impl ProtectView {
 
     pub fn ui(&mut self, ui: &mut egui::Ui) -> Navigation {
         self.poll_mode(RequestMode::Catalog);
+        if ui.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::MouseWheel { .. }))
+                || i.pointer.primary_down()
+        }) {
+            self.scroll_hold_until = Instant::now() + Duration::from_millis(350);
+        }
         if let Some(data) = &self.data {
             let sparks = self
                 .sparks
@@ -2428,11 +2514,39 @@ impl ProtectView {
             sparks.poll(self.scope, Range::Live, eligible, &visible);
         }
         let mut nav = Navigation::None;
-        self.show_action_notice(ui);
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(text("Firewall").size(27.0).strong());
-                ui.label(muted("Application controls").size(13.0));
+                if let Some(e) = &self.action_error {
+                    ui.label(
+                        RichText::new("Firewall change failed")
+                            .color(AMBER)
+                            .size(13.0),
+                    )
+                    .on_hover_text(e);
+                } else if let Some(e) = &self.error {
+                    ui.label(
+                        RichText::new("Traffic data temporarily unavailable")
+                            .color(AMBER)
+                            .size(13.0),
+                    )
+                    .on_hover_text(e);
+                } else if self.action_waiting {
+                    ui.label(muted("Updating firewall...").size(13.0));
+                } else if self.data.as_ref().is_some_and(|d| {
+                    !d.policy_ok
+                        && d.apps
+                            .iter()
+                            .any(|a| a.rules.iter().any(|r| r.indeterminate))
+                }) {
+                    ui.label(
+                        RichText::new("Rules temporarily unavailable")
+                            .color(AMBER)
+                            .size(13.0),
+                    );
+                } else {
+                    ui.label(muted("Application controls").size(13.0));
+                }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Advanced Windows rules →").clicked() {
@@ -2441,9 +2555,6 @@ impl ProtectView {
             });
         });
         ui.add_space(8.0);
-        if let Some(e) = &self.error {
-            ui.label(RichText::new(format!("Last available data · {e}")).color(AMBER));
-        }
         let mut chosen = None;
         let mut requested = None;
         let mut advanced = None;
@@ -2453,9 +2564,8 @@ impl ProtectView {
         panel().show(ui,|ui|{
             ui.horizontal_wrapped(|ui|{
                 ui.label(text("Applications").size(19.0).strong());
-                let failed=self.data.as_ref().is_some_and(|d|!d.policy_ok && d.apps.iter().any(|a|a.rules.iter().any(|r|r.indeterminate)));
-                ui.label(if failed {RichText::new("Rules unavailable").color(AMBER).size(12.0)} else {muted(format!("Traffic · {}", self.range.label())).size(12.0)});
-                let before = self.sort;
+                ui.label(muted(format!("Traffic · {}", self.range.label())).size(12.0));
+
                 egui::ComboBox::from_id_salt("firewall-sort")
                     .selected_text(format!("Sort: {}", self.sort.label()))
                     .show_ui(ui, |ui| {
@@ -2463,9 +2573,9 @@ impl ProtectView {
                             ui.selectable_value(&mut self.sort, sort, sort.label());
                         }
                     });
-                if self.sort != before { self.next = Instant::now(); }
+
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                    if ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search applications").desired_width(220.0)).changed(){self.next=Instant::now();}
+                    ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search applications").desired_width(220.0));
                 });
             });
             ui.horizontal_wrapped(|ui| {
@@ -2477,10 +2587,14 @@ impl ProtectView {
             ui.add_space(8.0);
             if let Some(d)=&self.data{
 
-                if self.textures.len()>META_LIMIT{self.textures.clear();}
+                if self.textures.len()>=META_LIMIT {
+                    let present:std::collections::HashSet<_>=d.apps.iter().filter(|a|a.meta.icon.is_some()).map(|a|a.path.as_str()).collect();
+                    self.textures.retain(|path,_|present.contains(path.as_str()));
+                }
                 let needle = self.search.trim().to_lowercase();
                 let mut rows: Vec<_> = d.apps.iter().filter(|a| matches_search(a,&needle) && self.activity_filter.is_none_or(|state| a.activity==state)).collect();
-                rows.sort_unstable_by(|a, b| self.sort.compare(a, b, d.policy_ok, d.profile));
+                let query=ScrollQuery{sort:self.sort,activity:self.activity_filter,range:self.range,scope:self.scope,search:needle.clone()};
+                self.row_order.apply(&mut rows,&query,self.catalog_revision,Instant::now()<self.scroll_hold_until,d.policy_ok,d.profile);
                 // Reserve the same width for the header and scroller, including
                 // the scroll bar gutter. Each row is one horizontally aligned line.
                 let table_width = (ui.available_width() - 12.0).max(1.0);
@@ -2499,7 +2613,6 @@ impl ProtectView {
                     let footer = 14.0;
                     let available = (ui.clip_rect().bottom() - ui.cursor().top() - footer).max(1.0);
                     let stride=ROW_HEIGHT+ui.spacing().item_spacing.y;
-                    let query=ScrollQuery{sort:self.sort,activity:self.activity_filter,range:self.range,scope:self.scope,search:needle.clone()};
                     let membership=membership_signature(&rows);
                     let mut scroll=egui::ScrollArea::vertical().id_salt("protect-scroll").auto_shrink([false,true]).max_height(available).min_scrolled_height(0.0);
                     if let Some(offset)=self.scroll_anchor.as_ref().and_then(|a|a.restore(&query,membership,d.policy_ok,&rows,stride)){
@@ -2553,12 +2666,16 @@ impl ProtectView {
                             });
                         }
                     });
-                    self.scroll_anchor=Some(ScrollAnchor::capture(query,membership,d.policy_ok,&rows,output.state.clamped_offset().y,stride));
+                    let offset=output.state.clamped_offset().y;
+                    if self.scroll_anchor.as_ref().is_some_and(|a|(a.offset-offset).abs()>0.5) {
+                        self.scroll_hold_until=Instant::now()+Duration::from_millis(350);
+                    }
+                    self.scroll_anchor=Some(ScrollAnchor::capture(query,membership,d.policy_ok,&rows,offset,stride));
                 }
                 if visible != self.visible {
                     self.visible = visible;
                     if let Some(shared)=&self.policy {shared.lock().unwrap().wanted=self.visible.clone();}
-                    self.next = Instant::now();
+                    // Scrolling changes priority but never reloads the catalog.
                 }
 
             }else{ui.spinner();ui.label(muted("Reading applications and effective policy…"));}
@@ -4444,4 +4561,163 @@ fn firewall_scroll_stays_anchored_when_rule_only_rows_disappear() {
     view.search = "Application 119".into();
     frame(&mut view, vec![]);
     assert_eq!(view.visible, [r"C:\Example\app119.exe"]);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "read-only aggregate metadata benchmark on explicitly supplied local paths"]
+fn firewall_metadata_warm_cost() {
+    let source = std::env::var("FLUORITE_META_BENCH_PATHS").expect("supply local paths");
+    let paths: Vec<_> = source.lines().collect();
+    assert!(paths.len() <= 1024);
+    let start = Instant::now();
+    let result: Vec<_> = paths.iter().map(|p| metadata(p)).collect();
+    let bytes = result
+        .iter()
+        .map(|m| {
+            m.title.len()
+                + m.version.len()
+                + m.company.len()
+                + m.icon.as_ref().map_or(0, |i| i.pixels().len() * 4)
+        })
+        .sum::<usize>();
+    println!(
+        "Metadata paths={}, available_icons={}, payload_bytes={}, total_ms={}",
+        result.len(),
+        result.iter().filter(|m| m.icon.is_some()).count(),
+        bytes,
+        start.elapsed().as_millis()
+    );
+}
+
+#[cfg(test)]
+fn test_catalog_apps(count: usize) -> Vec<App> {
+    (0..count)
+        .map(|n| {
+            let path = format!(r"C:\Example\app{n:03}.exe");
+            App {
+                row: AppRow {
+                    key: format!("app:{path}"),
+                    traffic: [n as u64, 0, 1],
+                },
+                meta: Meta {
+                    title: name(&path),
+                    ..Default::default()
+                },
+                path,
+                activity: RecentActivity::Observed,
+                rules: [DirectionRules::default(); 2],
+                traffic_listed: true,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn firewall_warms_metadata_beyond_viewport_and_keeps_it_through_scroll() {
+    let mut apps = test_catalog_apps(240);
+    let mut cache = HashMap::new();
+    let mut loads = 0;
+    warm_catalog_metadata(&mut cache, &mut apps, |p| {
+        loads += 1;
+        Meta {
+            title: format!("Friendly {}", name(p)),
+            version: "1.0".into(),
+            ..Default::default()
+        }
+    });
+    assert_eq!(loads, 240);
+    assert!(
+        apps.iter()
+            .all(|a| a.meta.title.starts_with("Friendly") && a.meta.version == "1.0")
+    );
+    apps.reverse();
+    warm_catalog_metadata(&mut cache, &mut apps, |_| {
+        panic!("scroll should not reload existing metadata")
+    });
+    assert_eq!(cache.len(), 240);
+    // Capacity pressure may evict a departed identity, never another
+    // still-catalogued application simply for scrolling out of sight.
+    let mut apps = test_catalog_apps(META_LIMIT);
+    warm_catalog_metadata(&mut cache, &mut apps, |p| Meta {
+        title: name(p),
+        ..Default::default()
+    });
+    assert_eq!(cache.len(), META_LIMIT);
+    apps.reverse();
+    warm_catalog_metadata(&mut cache, &mut apps, |_| {
+        panic!("full catalog should remain warm")
+    });
+    assert_eq!(cache.len(), META_LIMIT);
+}
+#[cfg(test)]
+#[test]
+fn firewall_keeps_live_rank_during_scroll_and_until_next_sample() {
+    let mut apps = test_catalog_apps(3);
+    let query = ScrollQuery {
+        sort: AppSort::Total,
+        activity: None,
+        range: Range::Live,
+        scope: TrafficScope::Network,
+        search: String::new(),
+    };
+    let mut order = StableRowOrder::default();
+    let mut rows: Vec<_> = apps.iter().collect();
+    order.apply(&mut rows, &query, 1, false, true, None);
+    let first = rows[0].path.clone();
+    assert!(first.ends_with("app002.exe"));
+    drop(rows);
+    apps[0].row.traffic[0] = 1000;
+    let mut rows: Vec<_> = apps.iter().collect();
+    order.apply(&mut rows, &query, 2, true, true, None);
+    assert_eq!(rows[0].path, first);
+    assert_eq!(
+        rows.iter()
+            .find(|a| a.path.ends_with("app000.exe"))
+            .unwrap()
+            .row
+            .traffic[0],
+        1000
+    );
+    order.apply(&mut rows, &query, 2, false, true, None);
+    assert_eq!(
+        rows[0].path, first,
+        "no queued resort immediately after scrolling"
+    );
+    order.apply(&mut rows, &query, 3, false, true, None);
+    assert!(
+        rows[0].path.ends_with("app000.exe"),
+        "next normal sample updates rank"
+    );
+}
+#[cfg(test)]
+#[test]
+fn firewall_identical_rule_generation_does_not_reload_catalog() {
+    let ctx = egui::Context::default();
+    let mut view = ProtectView::new(ctx, true);
+    let shared = Arc::new(Mutex::new(PolicySlot::default()));
+    let make = |paths: HashMap<String, String>| {
+        Arc::new(PolicySnapshot {
+            summary: HashMap::new(),
+            paths,
+            profile: None,
+            fetched: Instant::now(),
+            valid_until: Instant::now() + PROOF_VALID,
+            ok: true,
+        })
+    };
+    let path = String::from(r"C:\Example\app.exe");
+    let paths = HashMap::from([(path.to_ascii_lowercase(), path.clone())]);
+    shared.lock().unwrap().snapshot = Some(make(paths.clone()));
+    view.policy = Some(shared.clone());
+    view.update_policy(RequestMode::Catalog);
+    let future = Instant::now() + Duration::from_secs(10);
+    view.next = future;
+    shared.lock().unwrap().snapshot = Some(make(paths.clone()));
+    view.update_policy(RequestMode::Catalog);
+    assert_eq!(view.next, future);
+    shared.lock().unwrap().snapshot = Some(make(HashMap::new()));
+    view.update_policy(RequestMode::Catalog);
+    assert!(view.next < future, "membership change must refresh");
 }

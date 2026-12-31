@@ -576,9 +576,14 @@ impl Fluorite {
                                 self.change();
                             }
                             if page == Page::Firewall {
+                                let was_advanced = self.advanced_rules;
                                 self.advanced_rules = false;
                                 if let Some(view) = &mut self.protect {
-                                    view.refresh_policy();
+                                    if was_advanced {
+                                        view.refresh_policy();
+                                    } else if previous != page {
+                                        view.resume_catalog();
+                                    }
                                 }
                             }
                             self.next = Instant::now();
