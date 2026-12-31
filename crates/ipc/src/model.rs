@@ -1055,7 +1055,12 @@ fn profile_review_wire_strict() {
     }
 }
 pub fn review_profile_rule(id: &str) -> io::Result<RuleProfileReview> {
-    decode_profile_review(&request(Endpoint::Firewall, 28, id.as_bytes())?)
+    profile_job_with(
+        31,
+        id.as_bytes(),
+        |kind, b| request(Endpoint::Firewall, kind, b),
+        std::time::Duration::from_secs(20),
+    )
 }
 /// Change only the profile mask of the exact reviewed local Windows rule.
 /// The desired UI mask must be nonzero. On error, refresh actual state before retry.
@@ -1079,14 +1084,30 @@ fn profile_edit_with(
     send: impl Fn(u8, &[u8]) -> io::Result<Vec<u8>>,
     budget: std::time::Duration,
 ) -> io::Result<RuleProfileReview> {
+    profile_job_with(29, body, send, budget)
+}
+fn profile_job_with(
+    start_kind: u8,
+    body: &[u8],
+    send: impl Fn(u8, &[u8]) -> io::Result<Vec<u8>>,
+    budget: std::time::Duration,
+) -> io::Result<RuleProfileReview> {
     let deadline = std::time::Instant::now() + budget;
-    let uncertain =
-        || io::Error::other("Profile edit outcome unverified; refresh actual state before retry");
+    let editing = start_kind == 29;
+    let uncertain = || {
+        io::Error::other(if editing {
+            "Profile edit outcome unverified; refresh actual state before retry"
+        } else {
+            "Windows Firewall review did not finish; refresh rules and try again"
+        })
+    };
     // Never fall back to a write or repeat start, even if the response is lost.
-    let start = send(29, body).map_err(|e| {
-        io::Error::other(format!(
-            "Profile edit not confirmed; refresh actual state: {e}"
-        ))
+    let start = send(start_kind, body).map_err(|e| {
+        io::Error::other(if editing {
+            format!("Profile edit not confirmed; refresh actual state: {e}")
+        } else {
+            format!("Could not start rule review: {e}")
+        })
     })?;
     let token: [u8; 16] = start.as_slice().try_into().map_err(|_| uncertain())?;
     if token == [0; 16] {
@@ -1098,7 +1119,12 @@ fn profile_edit_with(
         }
         let result = send(30, &token).map_err(|e| {
             io::Error::other(format!(
-                "Profile edit outcome unverified; refresh actual state: {e}"
+                "{}: {e}",
+                if editing {
+                    "Profile edit outcome unverified; refresh actual state"
+                } else {
+                    "Rule review interrupted"
+                }
             ))
         })?;
         if result.get(1..17) != Some(token.as_slice()) {
@@ -1112,7 +1138,9 @@ fn profile_edit_with(
             Some(1) => return decode_profile_review(&result[17..]).map_err(|_| uncertain()),
             Some(status @ (2 | 3)) if (18..=1617).contains(&result.len()) => {
                 let message = std::str::from_utf8(&result[17..]).map_err(|_| uncertain())?;
-                return Err(io::Error::other(if *status == 2 {
+                return Err(io::Error::other(if !editing {
+                    format!("Could not review Windows rule: {message}")
+                } else if *status == 2 {
                     format!("Profile edit rejected: {message}")
                 } else {
                     format!("Profile edit outcome unverified; refresh actual state: {message}")
@@ -1206,6 +1234,46 @@ fn profile_edit_poll_is_token_bound_and_never_retries_write() {
         .is_err()
     );
     assert_eq!(attempts.get(), 1);
+}
+#[cfg(test)]
+#[test]
+fn profile_review_uses_read_only_start_and_token_bound_poll() {
+    use std::{cell::Cell, time::Duration};
+    let token = [9; 16];
+    let calls = Cell::new(0);
+    let reply = format!(
+        "state=1 direction=1 action=2\nlabel=fixture\npath=C:\\fixture.exe\nversion={}\nprofiles=4\n",
+        "1".repeat(64)
+    );
+    let result = profile_job_with(
+        31,
+        b"fixture",
+        |kind, body| {
+            let n = calls.get();
+            calls.set(n + 1);
+            match n {
+                0 => {
+                    assert_eq!(kind, 31);
+                    assert_eq!(body, b"fixture");
+                    Ok(token.to_vec())
+                }
+                1 => {
+                    assert_eq!(kind, 30);
+                    assert_eq!(body, &token);
+                    Ok([&[0][..], &token].concat())
+                }
+                _ => {
+                    assert_eq!(kind, 30);
+                    assert_eq!(body, &token);
+                    Ok([&[1][..], &token, reply.as_bytes()].concat())
+                }
+            }
+        },
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    assert_eq!(result.profiles, 4);
+    assert_eq!(calls.get(), 3);
 }
 #[derive(Clone, Debug)]
 pub struct RuleStatus {

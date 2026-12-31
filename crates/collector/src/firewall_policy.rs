@@ -831,6 +831,23 @@ impl ProfileEditJob {
             result
         })
     }
+    // A read-only review has the same bounded, token-bound transport as an
+    // edit, but does not invalidate policy caches or mutate Windows.
+    pub(crate) fn start_review(&mut self, body: &[u8]) -> io::Result<Vec<u8>> {
+        let id = std::str::from_utf8(body).map_err(|_| io::Error::other("Invalid rule ID"))?;
+        if !valid_id(id) {
+            return Err(io::Error::other("Invalid exact rule ID"));
+        }
+        let token = bulk_token()?;
+        let id = id.to_owned();
+        let started = Instant::now();
+        self.start_with(token, started + PROFILE_REPLY_LIFETIME, move || {
+            let session = Session::local()?;
+            let deadline = started + PROFILE_EDIT_BUDGET;
+            time_check(deadline)?;
+            Ok(session.review_mode(&id, deadline, true)?.profile_reply()?)
+        })
+    }
     fn start_with(
         &mut self,
         token: [u8; 16],

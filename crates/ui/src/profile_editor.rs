@@ -253,11 +253,18 @@ impl ProfileEditor {
             match reply {
                 Reply::List(Ok(rows)) => {
                     self.rows = rows;
-                    if self.rows.len() == 1 {
-                        self.selected.insert(self.rows[0].id.clone());
+                    if !self.rows.is_empty() && self.rows.len() <= MAX_SELECTED {
+                        self.selected = self.rows.iter().map(|row| row.id.clone()).collect();
                         if self.custom {
-                            self.desired = mask(self.rows[0].profiles).unwrap_or(7)
-                        };
+                            let first = mask(self.rows[0].profiles).unwrap_or(7);
+                            if self
+                                .rows
+                                .iter()
+                                .all(|row| mask(row.profiles) == Some(first))
+                            {
+                                self.desired = first;
+                            }
+                        }
                         self.begin_review();
                     }
                 }
@@ -290,33 +297,37 @@ impl ProfileEditor {
             ui.set_width(ui.available_width().clamp(480.,630.));
             ui.label(text("Change network profiles").size(23.).strong());
             ui.label(text(name(&self.path)).size(16.).strong());ui.label(muted(&self.path).size(11.));
-            ui.label(muted(if self.direction==1{"Inbound permissions"}else{"Outbound permissions"}));
+            ui.label(muted(format!("{} · {}", if self.direction==1{"Inbound permissions"}else{"Outbound permissions"}, profiles(self.desired))));
             ui.separator();
             if let Some((applied,requested))=self.result{
                 if self.message.is_none(){ui.label(RichText::new(format!("Verified {applied} of {requested} selected rule changes.")).color(MINT));}
                 else{ui.label(RichText::new(format!("{applied} changes verified; stopped before further edits.")).color(AMBER));}
             } else if let Some(reviews)=&self.reviewed{
-                ui.label(text("Review exact Windows rules").strong());
+                ui.label(text(format!("Apply to {}", profiles(self.desired))).strong());
                 let mut desired=self.desired;
                 ui.horizontal_wrapped(|ui|{for (bit,label) in [(1,"Domain"),(2,"Private"),(4,"Public")]{
                     let mut on=desired&bit!=0;if ui.add_enabled(!self.busy,egui::Checkbox::new(&mut on,label)).changed(){if on{desired|=bit}else{desired&=!bit}}
                 }});
                 self.desired=desired;
                 egui::ScrollArea::vertical().max_height(180.).show(ui,|ui|{for r in reviews{
-                    ui.label(text(&r.review.label).strong());
+                    let mut chosen=self.selected.contains(&r.row.id);
+                    if ui.add_enabled(!self.busy, egui::Checkbox::new(&mut chosen, text(&r.review.label).strong())).on_hover_text(&r.row.id).changed(){
+                        if chosen{self.selected.insert(r.row.id.clone());}else{self.selected.remove(&r.row.id);}
+                    }
                     ui.label(muted(format!("{} → {}  ·  {}  ·  {}",profiles(r.review.profiles),profiles(self.desired),if r.review.action==2{"Allow"}else{"Block"},if r.review.enabled==1{"Enabled"}else{"Disabled"})).size(12.));
                 }});
                 ui.label(muted("Existing ports, protocols, services, addresses, and actions stay unchanged. Other Windows rules may still deny traffic."));
-                if self.desired&4!=0 && reviews.iter().any(|r|mask(r.review.profiles).is_some_and(|m|m&4==0)){
+                if self.desired&4!=0 && reviews.iter().any(|r|self.selected.contains(&r.row.id)&&mask(r.review.profiles).is_some_and(|m|m&4==0)){
                     ui.label(RichText::new("This broadens the selected rule(s) to public networks.").color(AMBER).size(12.));
                 }
                 if reviews.len()>1{ui.label(muted("Rules are edited individually. If one cannot be verified, remaining changes stop.").size(11.));}
-                let changed=reviews.iter().filter(|r|mask(r.review.profiles)!=Some(self.desired)).cloned().collect::<Vec<_>>();
-                let apply=ui.add_enabled(!self.busy&&self.desired!=0&&!changed.is_empty(),egui::Button::new(format!("Apply {} rule change{}",changed.len(),if changed.len()==1{""}else{"s"}))).clicked();
+                let changed=reviews.iter().filter(|r|self.selected.contains(&r.row.id)&&mask(r.review.profiles)!=Some(self.desired)).cloned().collect::<Vec<_>>();
+                let can_apply=!self.busy&&self.desired!=0&&!changed.is_empty();
+                let apply=ui.add_enabled(can_apply,egui::Button::new(RichText::new(format!("Apply {} rule change{}",changed.len(),if changed.len()==1{""}else{"s"})).strong().color(if can_apply{BG}else{MUTED})).fill(if can_apply{MINT}else{ELEVATED}).min_size(Vec2::new(156.,30.))).clicked();
                 if apply{self.submit(Job::Apply{reviewed:changed,desired:self.desired});}
                 if ui.add_enabled(!self.busy,egui::Button::new("Back to rules")).clicked(){self.reviewed=None;}
             } else if !self.rows.is_empty(){
-                ui.label(text("Select existing rules").strong());
+                ui.label(text(format!("Change to {}", profiles(self.desired))).strong());
                 ui.label(muted("Choose the exact editable local allow rules to change. Other rules are not modified.").size(12.));
                 if self.rows.len()<=MAX_SELECTED&&!self.busy&&ui.small_button("Select all listed rules").clicked(){self.selected=self.rows.iter().map(|r|r.id.clone()).collect();}
                 egui::ScrollArea::vertical().max_height(245.).show(ui,|ui|{for row in &self.rows{
@@ -326,10 +337,10 @@ impl ProfileEditor {
                         if selected{self.selected.insert(row.id.clone());}else{self.selected.remove(&row.id);}
                     }
                 }});
-                if ui.add_enabled(!self.busy&&!self.selected.is_empty(),egui::Button::new("Review selected rules")).clicked(){self.begin_review();}
+                if ui.add_enabled(!self.busy&&!self.selected.is_empty(),egui::Button::new("Load selected rules")).clicked(){self.begin_review();}
             }else if self.busy{ui.horizontal(|ui|{ui.spinner();ui.label(muted("Reading exact local rules…"));});}
             else{ui.label(muted("No editable rule matches this selection. Managed or package rules cannot be changed here."));}
-            if self.busy{ui.horizontal(|ui|{ui.spinner();ui.label(muted("Waiting for Windows Firewall…"));});}
+            if self.busy{ui.horizontal(|ui|{ui.spinner();ui.label(muted(if self.reviewed.is_some() {"Applying and verifying changes…"} else {"Checking existing Windows rules…"}));});}
             if let Some(e)=&self.message{ui.label(RichText::new(e).color(AMBER));}
             ui.separator();ui.horizontal(|ui|{
                 if ui.add_enabled(!self.busy,egui::Button::new(if self.result.is_some(){"Done"}else{"Cancel"})).clicked(){done=true;}
@@ -468,5 +479,36 @@ mod tests {
         assert!(
             matches!(job,Job::Apply{reviewed,desired:7} if reviewed.len()==1&&reviewed[0].row.id=="fixture"&&reviewed[0].review.profiles==2)
         );
+    }
+    #[test]
+    fn multiple_rules_are_preselected_and_loaded_without_manual_review_click() {
+        let (tx, job_rx) = mpsc::sync_channel(1);
+        let (reply_tx, rx) = mpsc::sync_channel(1);
+        let mut first = rule();
+        first.profiles = 4;
+        let mut second = first.clone();
+        second.id = "fixture-other".into();
+        let mut editor = ProfileEditor {
+            path: first.app.clone(),
+            direction: 1,
+            exact: None,
+            desired: 2,
+            custom: false,
+            rows: vec![],
+            selected: HashSet::new(),
+            reviewed: None,
+            tx,
+            rx,
+            busy: true,
+            message: None,
+            result: None,
+            refresh_policy: false,
+        };
+        assert!(reply_tx.send(Reply::List(Ok(vec![first, second]))).is_ok());
+        editor.poll();
+        assert!(editor.busy);
+        assert_eq!(editor.desired, 2);
+        assert_eq!(editor.selected.len(), 2);
+        assert!(matches!(job_rx.try_recv(), Ok(Job::Review(rows)) if rows.len()==2));
     }
 }
