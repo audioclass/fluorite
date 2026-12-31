@@ -347,6 +347,50 @@ pub fn apply(install: &str, op: Op, p: &str) -> io::Result<State> {
     operate(&mut store, install, op, &p)
 }
 
+// Directional controls operate on exactly the same owned rule identities as
+// whole-app block/unblock and never introduce an explicit permit.
+fn directional(store: &mut impl Store, install: &str, kind: u8, path: &str) -> io::Result<u8> {
+    let r = rules(install, path);
+    // Preflight both to detect ambiguous or altered ownership before any change.
+    let old = [store.owned(&r[0])?, store.owned(&r[1])?];
+    let action = match kind {
+        16 => None,
+        17 => Some((0, true)),
+        18 => Some((0, false)),
+        19 => Some((1, true)),
+        20 => Some((1, false)),
+        _ => return Err(invalid("Unknown direction operation")),
+    };
+    if let Some((i, wanted)) = action
+        && old[i] != wanted
+    {
+        if wanted {
+            store.create(&r[i])?;
+        } else {
+            store.remove(&r[i])?;
+        }
+    }
+    let new = [store.owned(&r[0])?, store.owned(&r[1])?];
+    if let Some((i, wanted)) = action
+        && (new[i] != wanted || new[1 - i] != old[1 - i])
+    {
+        return Err(io::Error::other(
+            "Directional firewall state differs after operation",
+        ));
+    }
+    Ok(u8::from(new[0]) | (u8::from(new[1]) << 1))
+}
+pub fn apply_direction(install: &str, kind: u8, value: &[u8]) -> io::Result<u8> {
+    let (_, p) = parse(1, value)?;
+    let root = [p.as_bytes()[0] as u16, b':' as u16, b'\\' as u16, 0];
+    if unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(root.as_ptr()) } != 3 {
+        return Err(invalid(
+            "Firewall application must be on a fixed local drive",
+        ));
+    }
+    let mut store = WindowsStore::new()?;
+    directional(&mut store, install, kind, &p)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,6 +431,27 @@ mod tests {
     }
     const P: &str = r"C:\Apps\demo.exe";
     const INSTALL: &str = "3d604f1a-fda4-4440-9abb-2354b14e3da2";
+    #[test]
+    fn directional_changes_preserve_other_direction_and_foreign_rules() {
+        let mut m = Mock::default();
+        let foreign = rules("other-install", P)[0].clone();
+        m.rows.insert(foreign.name.clone(), foreign.clone());
+        assert_eq!(directional(&mut m, INSTALL, 16, P).unwrap(), 0);
+        assert_eq!(directional(&mut m, INSTALL, 19, P).unwrap(), 2);
+        assert_eq!(directional(&mut m, INSTALL, 17, P).unwrap(), 3);
+        assert_eq!(directional(&mut m, INSTALL, 18, P).unwrap(), 2);
+        assert_eq!(directional(&mut m, INSTALL, 18, P).unwrap(), 2);
+        let a = rules(INSTALL, P)[0].clone();
+        let mut changed = a.clone();
+        changed.group = "not expected".into();
+        m.rows.insert(a.name.clone(), changed);
+        assert!(directional(&mut m, INSTALL, 20, P).is_err());
+        assert!(m.rows.contains_key(&rules(INSTALL, P)[1].name));
+        m.rows.remove(&a.name);
+        assert_eq!(directional(&mut m, INSTALL, 20, P).unwrap(), 0);
+        assert_eq!(m.rows.len(), 1);
+        assert_eq!(m.rows[&foreign.name], foreign);
+    }
     #[test]
     fn pair_idempotent_and_noninterfering() {
         let mut m = Mock::default();

@@ -542,3 +542,34 @@ pub fn app_block(path: &str, op: AppBlockOperation) -> io::Result<ManagedBlock> 
         _ => Err(fail()),
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectionalBlock {
+    pub inbound: bool,
+    pub outbound: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectionalOperation {
+    Status,
+    BlockInbound,
+    UnblockInbound,
+    BlockOutbound,
+    UnblockOutbound,
+}
+pub fn directional_block(path: &str, op: DirectionalOperation) -> io::Result<DirectionalBlock> {
+    let kind = match op {
+        DirectionalOperation::Status => 16,
+        DirectionalOperation::BlockInbound => 17,
+        DirectionalOperation::UnblockInbound => 18,
+        DirectionalOperation::BlockOutbound => 19,
+        DirectionalOperation::UnblockOutbound => 20,
+    };
+    let reply = request(Endpoint::Firewall, kind, path.as_bytes())?;
+    match reply.as_slice() {
+        [mask] if *mask <= 3 => Ok(DirectionalBlock {
+            inbound: mask & 1 != 0,
+            outbound: mask & 2 != 0,
+        }),
+        _ => Err(fail()),
+    }
+}

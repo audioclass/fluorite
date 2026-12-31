@@ -123,6 +123,9 @@ fn run(h: SERVICE_STATUS_HANDLE, c: &Config) -> io::Result<()> {
             if kind == 6 || kind == 7 {
                 return crate::firewall_policy::parse_toggle(body, kind == 6);
             }
+            if (16..=20).contains(&kind) {
+                return Ok(vec![firewall::apply_direction(&c.install, kind, body)?]);
+            }
             let (op, path) = firewall::parse(kind, body)?;
             let result = firewall::apply(&c.install, op, &path)?;
             Ok(vec![result as u8])

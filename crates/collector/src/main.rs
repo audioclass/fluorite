@@ -301,6 +301,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(service::path_test(&args[2], args[3].parse()?)?);
     }
+    if command == Some("firewall-direction-test") {
+        use fluorite_ipc::model::{DirectionalOperation as Op, directional_block};
+        if args.len() != 4 {
+            return Err(io::Error::other("Expected firewall-direction-test path operation").into());
+        }
+        let op = match args[3].as_str() {
+            "status" => Op::Status,
+            "block-in" => Op::BlockInbound,
+            "remove-in" => Op::UnblockInbound,
+            "block-out" => Op::BlockOutbound,
+            "remove-out" => Op::UnblockOutbound,
+            _ => return Err(io::Error::other("Unknown directional test operation").into()),
+        };
+        let result = directional_block(&args[2], op)?;
+        println!(
+            "Exact managed block status: inbound={} outbound={}",
+            result.inbound, result.outbound
+        );
+        return Ok(());
+    }
     if command == Some("service-cadence-test") {
         if args.len() != 2 {
             return Err(io::Error::other("Unexpected cadence test arguments").into());

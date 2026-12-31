@@ -335,6 +335,7 @@ pub struct ProtectView {
     page: usize,
     selected: Option<String>,
     block: Option<AppBlockView>,
+    directions: Option<DirectionView>,
     textures: HashMap<String, egui::TextureHandle>,
     demo: bool,
 }
@@ -388,6 +389,7 @@ impl ProtectView {
             page: 0,
             selected: None,
             block: None,
+            directions: None,
             textures: HashMap::new(),
             demo,
         }
@@ -488,9 +490,14 @@ impl ProtectView {
         });
         if let Some(path) = chosen {
             self.selected = Some(path.clone());
-            let mut b = AppBlockView::new(path, self.demo);
+            let mut b = AppBlockView::new(path.clone(), self.demo);
             b.confirm = block_intent;
             self.block = Some(b);
+            self.directions = Some(DirectionView::new(
+                path.clone(),
+                ui.ctx().clone(),
+                self.demo,
+            ));
         }
         if let Some(path) = self.selected.clone() {
             let mut open = true;
@@ -510,7 +517,12 @@ impl ProtectView {
                             ui.label(muted(format!("{} · {}", a.meta.company, a.meta.version)));
                         }
                     }
-                    if self.block.as_mut().is_some_and(|b| b.ui(ui)) {
+                    if self.directions.as_mut().is_some_and(|d| d.ui(ui)) {
+                        ui.add_space(8.0);
+                    }
+                    if self.directions.as_ref().is_none_or(|d| d.state.is_none())
+                        && self.block.as_mut().is_some_and(|b| b.ui(ui))
+                    {
                         nav = Navigation::Rules(Some(path.clone()));
                     }
                     if ui
@@ -522,6 +534,7 @@ impl ProtectView {
                 });
             if !open || !matches!(nav, Navigation::None) {
                 self.block = None;
+                self.directions = None;
                 self.selected = None;
             }
         }
@@ -601,5 +614,117 @@ fn executable_metadata_is_local_and_bounded() {
     assert!(!info.version.is_empty());
     if let Some(icon) = info.icon {
         assert_eq!(icon.resolution(), [32, 32]);
+    }
+}
+
+struct DirectionView {
+    tx: Option<SyncSender<model::DirectionalOperation>>,
+    rx: Option<Receiver<Result<model::DirectionalBlock, String>>>,
+    state: Option<model::DirectionalBlock>,
+    pending: Option<model::DirectionalOperation>,
+    busy: bool,
+    error: Option<String>,
+    demo: bool,
+}
+impl DirectionView {
+    fn new(path: String, ctx: egui::Context, demo: bool) -> Self {
+        let (tx, rx) = if demo {
+            (None, None)
+        } else {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let (out, results) = mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                while let Ok(op) = rx.recv() {
+                    let result = model::directional_block(&path, op).map_err(|e| e.to_string());
+                    if out.send(result).is_err() {
+                        break;
+                    }
+                    ctx.request_repaint();
+                }
+            });
+            (Some(tx), Some(results))
+        };
+        let mut v = Self {
+            tx,
+            rx,
+            state: demo.then_some(model::DirectionalBlock {
+                inbound: false,
+                outbound: false,
+            }),
+            pending: None,
+            busy: false,
+            error: None,
+            demo,
+        };
+        v.submit(model::DirectionalOperation::Status);
+        v
+    }
+    fn submit(&mut self, op: model::DirectionalOperation) {
+        if !self.busy
+            && !self.demo
+            && let Some(tx) = &self.tx
+            && tx.try_send(op).is_ok()
+        {
+            self.busy = true;
+            self.error = None;
+        }
+    }
+    fn ui(&mut self, ui: &mut egui::Ui) -> bool {
+        if let Some(r) = self.rx.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.busy = false;
+            match r {
+                Ok(v) => {
+                    self.state = Some(v);
+                    self.error = None
+                }
+                Err(e) => {
+                    self.state = None;
+                    self.error = Some(e)
+                }
+            }
+        }
+        let Some(s) = self.state else {
+            if self.busy {
+                ui.spinner();
+                ui.label(muted("Checking per-direction rules…"));
+            } else {
+                ui.label(muted(
+                    "Direction-specific controls unavailable; use existing rule review.",
+                ));
+            }
+            return false;
+        };
+        panel().show(ui,|ui|{
+            ui.label(text("Connection controls").size(16.0).strong());
+            ui.label(muted("Block creates an exact app-wide block in that direction. Remove block removes only fluorite’s own rule. Other Windows rules and default policy still apply."));
+            for (label,blocked,block,remove) in [
+                ("Inbound",s.inbound,model::DirectionalOperation::BlockInbound,model::DirectionalOperation::UnblockInbound),
+                ("Outbound",s.outbound,model::DirectionalOperation::BlockOutbound,model::DirectionalOperation::UnblockOutbound),
+            ] {
+                ui.horizontal(|ui|{
+                    ui.label(text(label).strong());
+                    ui.label(RichText::new(if blocked{"fluorite block"}else{"No fluorite block"}).color(if blocked{AMBER}else{MUTED}));
+                    if ui.add_enabled(!self.busy&&!self.demo,egui::Button::new(if blocked{"Remove block"}else{"Block…"})).clicked(){
+                        self.pending=Some(if blocked{remove}else{block});
+                    }
+                });
+            }
+            if let Some(op)=self.pending{
+                let label=match op{model::DirectionalOperation::BlockInbound=>"Block all inbound connections for this executable?",
+                    model::DirectionalOperation::BlockOutbound=>"Block all outbound connections for this executable?",
+                    model::DirectionalOperation::UnblockInbound=>"Remove fluorite's inbound block for this executable?",
+                    model::DirectionalOperation::UnblockOutbound=>"Remove fluorite's outbound block for this executable?",
+                    _=>"Read status?"};
+                ui.label(RichText::new(label).color(AMBER));
+                ui.horizontal(|ui|{
+                    if ui.add_enabled(!self.busy,egui::Button::new("Confirm")).clicked(){self.pending=None;self.submit(op);}
+                    if ui.button("Cancel").clicked(){self.pending=None;}
+                });
+            }
+            if self.busy {ui.spinner();}
+            if let Some(e)=&self.error{ui.label(RichText::new(e).color(AMBER));}
+            if ui.add_enabled(!self.busy&&!self.demo,egui::Button::new("Refresh direction status")).clicked(){self.submit(model::DirectionalOperation::Status);}
+        });
+        true
     }
 }
