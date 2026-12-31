@@ -720,7 +720,7 @@ fn capture_inner_backend<T>(
             let owned = &session;
             let monitor = scope.spawn(move || {
                 while let Err(mpsc::RecvTimeoutError::Timeout) =
-                    stop_rx.recv_timeout(Duration::from_secs(5))
+                    stop_rx.recv_timeout(Duration::from_secs(1))
                 {
                     if let Ok(at) = identity::qpc() {
                         let healthy = owned

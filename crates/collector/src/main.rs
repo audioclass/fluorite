@@ -301,6 +301,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(service::path_test(&args[2], args[3].parse()?)?);
     }
+    if command == Some("service-cadence-test") {
+        if args.len() != 2 {
+            return Err(io::Error::other("Unexpected cadence test arguments").into());
+        }
+        let origin = Instant::now();
+        let mut previous: Option<(i64, Instant)> = None;
+        let mut advances = 0u32;
+        let mut max_bins = 0i64;
+        let mut max_interval = 0.0f64;
+        let mut failures = 0u32;
+        while origin.elapsed() < Duration::from_secs(25) {
+            match fluorite_ipc::model::live_state() {
+                Ok((fluorite_ipc::model::LiveState::Available, Some(end))) => {
+                    if let Some((last, at)) = previous {
+                        if end > last {
+                            advances += 1;
+                            max_bins = max_bins.max(end - last);
+                            max_interval = max_interval.max(at.elapsed().as_secs_f64());
+                            previous = Some((end, Instant::now()));
+                        } else if end < last {
+                            failures += 1;
+                        }
+                    } else {
+                        previous = Some((end, Instant::now()));
+                    }
+                }
+                _ => failures += 1,
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        println!(
+            "Cadence: {advances} advances; largest advance {max_bins}s; longest interval {max_interval:.2}s; unavailable/failures {failures}"
+        );
+        return Ok(());
+    }
     if command == Some("service-read-test") {
         if args.len() != 2 {
             return Err(io::Error::other("Invalid service read arguments").into());

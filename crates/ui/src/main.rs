@@ -81,7 +81,7 @@ fn fetch(req: &ViewRequest) -> Result<Snapshot, String> {
         live: state == LiveState::Available,
     })
 }
-fn start_worker() -> (SyncSender<ViewRequest>, Receiver<Reply>) {
+fn start_worker(ctx: egui::Context) -> (SyncSender<ViewRequest>, Receiver<Reply>) {
     let (tx, rx) = mpsc::sync_channel::<ViewRequest>(1);
     let (out, results) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
@@ -93,6 +93,7 @@ fn start_worker() -> (SyncSender<ViewRequest>, Receiver<Reply>) {
             if out.send(reply).is_err() {
                 break;
             }
+            ctx.request_repaint();
         }
     });
     (tx, results)
@@ -118,6 +119,8 @@ struct Fluorite {
     requests: Option<SyncSender<ViewRequest>>,
     results: Option<Receiver<Reply>>,
     snapshot: Option<Snapshot>,
+    shift_at: Option<Instant>,
+    smooth: bool,
     error: Option<String>,
     demo: bool,
 }
@@ -283,7 +286,7 @@ impl Fluorite {
         let (requests, results) = if demo {
             (None, None)
         } else {
-            let (t, r) = start_worker();
+            let (t, r) = start_worker(cc.egui_ctx.clone());
             (Some(t), Some(r))
         };
         Self {
@@ -301,6 +304,8 @@ impl Fluorite {
             requests,
             results,
             snapshot: demo.then(|| demo_snapshot(Range::Live, &AppSelector::All)),
+            shift_at: None,
+            smooth: true,
             error: None,
             demo,
         }
@@ -309,6 +314,7 @@ impl Fluorite {
         self.generation = self.generation.wrapping_add(1);
         self.next = Instant::now();
         self.snapshot = None;
+        self.shift_at = None;
         self.error = None;
         if self.demo {
             self.snapshot = Some(demo_snapshot(self.range, &self.selection));
@@ -321,6 +327,19 @@ impl Fluorite {
                 if reply.generation == self.generation {
                     match reply.result {
                         Ok(s) => {
+                            if self.range == Range::Live
+                                && s.live
+                                && self
+                                    .snapshot
+                                    .as_ref()
+                                    .is_some_and(|old| old.live && s.end == old.end + s.graph.step)
+                            {
+                                self.shift_at = Some(Instant::now());
+                            } else if !s.live
+                                || self.snapshot.as_ref().is_none_or(|old| old.end != s.end)
+                            {
+                                self.shift_at = None;
+                            }
                             self.snapshot = Some(s);
                             self.error = None
                         }
@@ -340,64 +359,90 @@ impl Fluorite {
                     self.waiting = true;
                 }
             }
-            self.next = Instant::now() + Duration::from_secs(1);
+            self.next = Instant::now()
+                + if self.range == Range::Live {
+                    Duration::from_millis(500)
+                } else {
+                    Duration::from_secs(5)
+                };
         }
     }
-    fn sidebar(&mut self, ui: &mut egui::Ui) {
-        ui.vertical(|ui| {
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(18.0, 24.0), egui::Sense::hover());
-                let c = rect.center();
-                ui.painter().add(egui::Shape::convex_polygon(
-                    vec![
-                        c + Vec2::new(0.0, -9.0),
-                        c + Vec2::new(8.0, 0.0),
-                        c + Vec2::new(0.0, 9.0),
-                        c + Vec2::new(-8.0, 0.0),
-                    ],
-                    LILAC,
-                    Stroke::NONE,
-                ));
-                ui.label(RichText::new("fluorite").size(27.0).strong().color(LILAC));
+    fn topbar(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::new()
+            .fill(PANEL)
+            .corner_radius(10.0)
+            .inner_margin(12.0)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(Vec2::new(30.0, 36.0), egui::Sense::hover());
+                    let c = rect.center();
+                    let top = c + Vec2::new(0.0, -15.0);
+                    let right = c + Vec2::new(12.0, 0.0);
+                    let bottom = c + Vec2::new(0.0, 15.0);
+                    let left = c + Vec2::new(-12.0, 0.0);
+                    ui.painter().add(egui::Shape::convex_polygon(
+                        vec![top, right, bottom, left],
+                        LILAC,
+                        Stroke::NONE,
+                    ));
+                    ui.painter().add(egui::Shape::convex_polygon(
+                        vec![top, right, c],
+                        Color32::from_rgb(220, 200, 255),
+                        Stroke::NONE,
+                    ));
+                    ui.painter().add(egui::Shape::convex_polygon(
+                        vec![left, c, bottom],
+                        Color32::from_rgb(102, 77, 160),
+                        Stroke::NONE,
+                    ));
+                    ui.label(RichText::new("fluorite").size(25.0).strong().color(TEXT));
+                    ui.add_space(24.0);
+                    for (page, label) in [
+                        (Page::Traffic, "Overview"),
+                        (Page::Firewall, "Firewall"),
+                        (Page::Settings, "Settings"),
+                    ] {
+                        let selected = self.page == page;
+                        let button = egui::Button::new(
+                            RichText::new(label).size(15.0).strong().color(if selected {
+                                LILAC
+                            } else {
+                                MUTED
+                            }),
+                        )
+                        .fill(if selected { ELEVATED } else { PANEL })
+                        .stroke(Stroke::new(if selected { 1.0 } else { 0.0 }, BORDER))
+                        .min_size(Vec2::new(94.0, 34.0));
+                        if ui.add(button).clicked() {
+                            self.page = page;
+                            self.next = Instant::now();
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(if self.demo { "DEMO" } else { "LOCAL ONLY" })
+                                .size(11.0)
+                                .strong()
+                                .color(if self.demo { AMBER } else { MINT }),
+                        );
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(9.0), egui::Sense::hover());
+                        ui.painter().circle_filled(
+                            rect.center(),
+                            3.5,
+                            if self.demo { AMBER } else { MINT },
+                        );
+                    });
+                });
             });
-            ui.label(muted("NETWORK MONITOR"));
-            ui.add_space(30.0);
-            for (page, label) in [
-                (Page::Traffic, "Traffic"),
-                (Page::Firewall, "Firewall"),
-                (Page::Settings, "Settings"),
-            ] {
-                let selected = self.page == page;
-                let b = egui::Button::new(text(label).size(16.0))
-                    .fill(if selected { ELEVATED } else { PANEL })
-                    .stroke(Stroke::new(if selected { 1.0 } else { 0.0 }, BORDER))
-                    .min_size(Vec2::new(154.0, 42.0));
-                if ui.add(b).clicked() {
-                    self.page = page;
-                    self.next = Instant::now();
-                }
-                ui.add_space(6.0);
-            }
-            ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                ui.label(muted("v0.1 | development preview").size(11.0));
-                ui.label(
-                    RichText::new(if self.demo {
-                        "DEMO DATA"
-                    } else {
-                        "LOCAL DATA ONLY"
-                    })
-                    .size(11.0)
-                    .color(if self.demo { AMBER } else { MINT }),
-                );
-            });
-        });
     }
     fn traffic(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.label(RichText::new("Traffic").size(30.0).strong());
-                ui.label(muted("Live network activity and retained history"));
+                ui.label(RichText::new("Traffic overview").size(27.0).strong());
+                ui.label(muted("A clear view of your network, live and over time").size(13.0));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let fresh = self
@@ -416,10 +461,18 @@ impl Fluorite {
                 ui.label(RichText::new(badge).color(color).size(12.0).strong());
             });
         });
-        ui.add_space(16.0);
+        ui.add_space(9.0);
         ui.horizontal(|ui| {
+            ui.label(muted("TIME RANGE").size(11.0).strong());
             for r in Range::ALL {
-                if ui.selectable_label(self.range == r, r.label()).clicked() && r != self.range {
+                if ui
+                    .add(
+                        egui::Button::selectable(self.range == r, r.label())
+                            .min_size(Vec2::new(43.0, 27.0)),
+                    )
+                    .clicked()
+                    && r != self.range
+                {
                     self.range = r;
                     self.change();
                 }
@@ -467,30 +520,59 @@ impl Fluorite {
             ui.columns(3, |cols| {
                 card(
                     &mut cols[0],
-                    "DOWNLOAD",
-                    size(total[1]),
-                    "Received in selected range",
+                    if self.range == Range::Live {
+                        "DOWNLOAD · LATEST"
+                    } else {
+                        "TOTAL DOWNLOAD"
+                    },
+                    if self.range == Range::Live {
+                        latest_rate(&s.graph, true)
+                    } else {
+                        size(total[1])
+                    },
+                    &if self.range == Range::Live {
+                        format!("{} received in 5 min", size(total[1]))
+                    } else {
+                        format!("Latest bin: {}", latest_rate(&s.graph, true))
+                    },
                     MINT,
                 );
                 card(
                     &mut cols[1],
-                    "UPLOAD",
-                    size(total[0]),
-                    "Sent in selected range",
+                    if self.range == Range::Live {
+                        "UPLOAD · LATEST"
+                    } else {
+                        "TOTAL UPLOAD"
+                    },
+                    if self.range == Range::Live {
+                        latest_rate(&s.graph, false)
+                    } else {
+                        size(total[0])
+                    },
+                    &if self.range == Range::Live {
+                        format!("{} sent in 5 min", size(total[0]))
+                    } else {
+                        format!("Latest bin: {}", latest_rate(&s.graph, false))
+                    },
                     LILAC,
                 );
                 card(
                     &mut cols[2],
-                    "COVERAGE",
-                    format!("{:.1}%", 100.0 * complete as f64 / elapsed as f64),
-                    &format!("{} observed seconds", observed),
-                    if complete == elapsed { MINT } else { AMBER },
+                    "TOTAL TRANSFERRED",
+                    size(total[0].saturating_add(total[1])),
+                    &format!(
+                        "{:.1}% verified coverage · {}s observed",
+                        100.0 * complete as f64 / elapsed as f64,
+                        observed
+                    ),
+                    if complete == elapsed { TEXT } else { AMBER },
                 );
             });
-            ui.add_space(14.0);
+            ui.add_space(8.0);
             panel().show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(text("Network activity").strong().size(17.0));
+                    ui.label(text("Network activity").strong().size(19.0));
+                    ui.checkbox(&mut self.smooth, "Smooth");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(RichText::new("Upload").color(LILAC));
                         ui.label(RichText::new("Download").color(MINT));
@@ -498,12 +580,23 @@ impl Fluorite {
                 });
                 ui.label(
                     muted(format!(
-                        "{} second bins · gaps are not zero traffic",
+                        "Measured {} second bins · gaps are not zero traffic",
                         s.graph.step
                     ))
                     .size(11.0),
                 );
-                draw_graph(ui, &s.graph);
+                let shift = if self.error.is_none() && s.live {
+                    self.shift_at.map_or(0.0, |start| {
+                        let t = (start.elapsed().as_secs_f32() / 0.28).min(1.0);
+                        if t < 1.0 {
+                            ui.ctx().request_repaint_after(Duration::from_millis(33));
+                        }
+                        1.0 - t
+                    })
+                } else {
+                    0.0
+                };
+                draw_graph(ui, &s.graph, self.smooth, shift);
             });
             if let Some(err) = &self.error {
                 ui.label(
@@ -514,7 +607,8 @@ impl Fluorite {
             let mut chosen = None;
             panel().show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(text("Applications").size(17.0).strong());
+                    ui.label(text("Top applications").size(19.0).strong());
+                    ui.label(muted(format!("{} shown", s.apps.rows.len())).size(11.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.search)
@@ -525,17 +619,18 @@ impl Fluorite {
                 });
                 ui.add_space(8.0);
                 egui::ScrollArea::vertical()
-                    .max_height(212.0)
+                    .max_height(330.0)
                     .show(ui, |ui| {
                         egui::Grid::new("apps")
-                            .num_columns(3)
-                            .min_col_width((ui.available_width() - 55.0).max(210.0) / 3.0)
+                            .num_columns(4)
+                            .min_col_width((ui.available_width() - 85.0).max(250.0) / 4.0)
                             .striped(true)
-                            .spacing([16.0, 7.0])
+                            .spacing([16.0, 5.0])
                             .show(ui, |ui| {
                                 ui.label(muted("APPLICATION").size(11.0));
                                 ui.label(RichText::new("DOWNLOAD").size(11.0).color(MINT));
                                 ui.label(RichText::new("UPLOAD").size(11.0).color(LILAC));
+                                ui.label(muted("SHARE").size(11.0));
                                 ui.end_row();
                                 for row in &s.apps.rows {
                                     let label = name(&row.key);
@@ -547,21 +642,51 @@ impl Fluorite {
                                     {
                                         continue;
                                     }
-                                    if ui
-                                        .selectable_label(self.selection == row.selector(), &label)
-                                        .on_hover_text(&row.key)
-                                        .clicked()
-                                    {
+                                    let mut clicked = false;
+                                    ui.horizontal(|ui| {
+                                        let (r, _) = ui.allocate_exact_size(
+                                            Vec2::splat(24.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        let tint = app_color(&row.key);
+                                        ui.painter().rect_filled(r, 6.0, tint.gamma_multiply(0.19));
+                                        let initial = label
+                                            .chars()
+                                            .next()
+                                            .unwrap_or('?')
+                                            .to_uppercase()
+                                            .collect::<String>();
+                                        ui.painter().text(
+                                            r.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            initial,
+                                            FontId::proportional(13.0),
+                                            tint,
+                                        );
+                                        clicked = ui
+                                            .add(
+                                                egui::Button::selectable(
+                                                    self.selection == row.selector(),
+                                                    &label,
+                                                )
+                                                .wrap_mode(egui::TextWrapMode::Truncate),
+                                            )
+                                            .on_hover_text(&row.key)
+                                            .clicked();
+                                    });
+                                    if clicked {
                                         chosen = Some((row.selector(), label));
                                     }
                                     ui.label(text(size(row.traffic[1])));
                                     ui.label(text(size(row.traffic[0])));
+                                    usage_bar(ui, row.traffic, s.apps.total);
                                     ui.end_row();
                                 }
                                 if s.apps.other != [0; 3] {
                                     ui.label(muted("Other applications"));
                                     ui.label(text(size(s.apps.other[1])));
                                     ui.label(text(size(s.apps.other[0])));
+                                    usage_bar(ui, s.apps.other, s.apps.total);
                                     ui.end_row();
                                 }
                             });
@@ -628,114 +753,300 @@ fn card(ui: &mut egui::Ui, title: &str, value: String, note: &str, color: Color3
     panel().show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.label(muted(title).size(11.0).strong());
-        ui.add_space(6.0);
-        ui.label(RichText::new(value).size(25.0).strong().color(color));
+        ui.add_space(2.0);
+        ui.label(RichText::new(value).size(27.0).strong().color(color));
         ui.label(muted(note).size(11.0));
     });
 }
-fn draw_graph(ui: &mut egui::Ui, graph: &Graph) {
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 238.0), egui::Sense::hover());
-    let p = ui.painter_at(rect);
-    let chart = egui::Rect::from_min_max(
-        rect.min + Vec2::new(56.0, 10.0),
-        rect.max - Vec2::new(10.0, 22.0),
-    );
-    let max = graph
+fn latest_rate(graph: &Graph, rx: bool) -> String {
+    graph
+        .points
+        .last()
+        .filter(|p| p.complete == graph.step as u64)
+        .map_or_else(
+            || "Unavailable".into(),
+            |p| rate((if rx { p.rx } else { p.tx }) / graph.step.max(1) as u64),
+        )
+}
+fn app_color(key: &str) -> Color32 {
+    let hash = key
+        .bytes()
+        .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
+    [
+        LILAC,
+        MINT,
+        AMBER,
+        Color32::from_rgb(113, 174, 250),
+        Color32::from_rgb(237, 149, 186),
+    ][(hash % 5) as usize]
+}
+fn usage_bar(ui: &mut egui::Ui, values: [u64; 3], total: [u64; 3]) {
+    let overall = total[0].saturating_add(total[1]).max(1) as f64;
+    let down = (values[1] as f64 / overall).clamp(0.0, 1.0) as f32;
+    let up = (values[0] as f64 / overall).clamp(0.0, 1.0 - down as f64) as f32;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(105.0, 8.0), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 4.0, ELEVATED);
+    if down > 0.0 {
+        p.rect_filled(
+            egui::Rect::from_min_max(
+                rect.min,
+                egui::pos2(rect.left() + rect.width() * down, rect.bottom()),
+            ),
+            2.0,
+            MINT,
+        );
+    }
+    if up > 0.0 {
+        p.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(rect.left() + rect.width() * down, rect.top()),
+                egui::pos2(rect.left() + rect.width() * (down + up), rect.bottom()),
+            ),
+            2.0,
+            LILAC,
+        );
+    }
+    response.on_hover_text(format!(
+        "{:.1}% of selected interval traffic",
+        100.0 * (down + up)
+    ));
+}
+
+// Centered weighted display average, bounded to contiguous fully observed samples.
+// Never modifies stored points, rates, byte totals, or the hover value.
+fn display_rates(graph: &Graph, rx: bool, smooth: bool) -> Vec<Option<f64>> {
+    let step = graph.step.max(1) as u64;
+    let raw: Vec<_> = graph
         .points
         .iter()
-        .map(|x| x.rx.max(x.tx) / graph.step.max(1) as u64)
-        .max()
-        .unwrap_or(1)
-        .max(1) as f32;
+        .map(|p| {
+            (p.complete == step).then_some((if rx { p.rx } else { p.tx }) as f64 / step as f64)
+        })
+        .collect();
+    if !smooth {
+        return raw;
+    }
+    raw.iter()
+        .enumerate()
+        .map(|(i, v)| {
+            v.map(|v| {
+                let mut sum = 3.0 * v;
+                let mut weight = 3.0;
+                for direction in [-1isize, 1] {
+                    for offset in 1..=2 {
+                        let Some(j) = i.checked_add_signed(direction * offset) else {
+                            break;
+                        };
+                        let Some(Some(neighbor)) = raw.get(j) else {
+                            break;
+                        };
+                        let w = (3 - offset) as f64;
+                        sum += w * neighbor;
+                        weight += w;
+                    }
+                }
+                sum / weight
+            })
+        })
+        .collect()
+}
+
+// Shape-preserving interpolation, no invented extrema between graphical samples.
+fn curve(points: &[egui::Pos2]) -> Vec<egui::Pos2> {
+    if points.len() < 2 || points[1].x - points[0].x < 2.0 {
+        return points.to_vec();
+    }
+    let slope = |i: usize| points[i + 1].y - points[i].y;
+    let tangent = |i: usize| {
+        if i == 0 {
+            slope(0)
+        } else if i == points.len() - 1 {
+            slope(i - 1)
+        } else {
+            let (a, b) = (slope(i - 1), slope(i));
+            if a * b <= 0.0 {
+                0.0
+            } else {
+                2.0 * a * b / (a + b)
+            }
+        }
+    };
+    let mut out = Vec::with_capacity((points.len() - 1) * 4 + 1);
+    out.push(points[0]);
+    for i in 0..points.len() - 1 {
+        let (a, b) = (points[i], points[i + 1]);
+        let (ma, mb) = (tangent(i), tangent(i + 1));
+        for k in 1..4 {
+            let t = k as f32 / 4.0;
+            let (t2, t3) = (t * t, t * t * t);
+            let y = (2.0 * t3 - 3.0 * t2 + 1.0) * a.y
+                + (t3 - 2.0 * t2 + t) * ma
+                + (-2.0 * t3 + 3.0 * t2) * b.y
+                + (t3 - t2) * mb;
+            out.push(egui::pos2(
+                egui::lerp(a.x..=b.x, t),
+                y.clamp(a.y.min(b.y), a.y.max(b.y)),
+            ));
+        }
+        out.push(b);
+    }
+    out
+}
+fn render_segment(
+    p: &egui::Painter,
+    points: &[egui::Pos2],
+    bottom: f32,
+    color: Color32,
+    smooth: bool,
+) {
+    if points.is_empty() {
+        return;
+    }
+    if points.len() == 1 {
+        p.circle_filled(points[0], 2.5, color);
+        return;
+    }
+    let pts = if smooth {
+        curve(points)
+    } else {
+        points.to_vec()
+    };
+    let mut mesh = egui::Mesh::default();
+    let top = color.gamma_multiply(0.27);
+    let floor = color.gamma_multiply(0.025);
+    for pair in pts.windows(2) {
+        let i = mesh.vertices.len() as u32;
+        mesh.colored_vertex(pair[0], top);
+        mesh.colored_vertex(pair[1], top);
+        mesh.colored_vertex(egui::pos2(pair[0].x, bottom), floor);
+        mesh.colored_vertex(egui::pos2(pair[1].x, bottom), floor);
+        mesh.add_triangle(i, i + 1, i + 2);
+        mesh.add_triangle(i + 1, i + 3, i + 2);
+    }
+    p.add(egui::Shape::mesh(mesh));
+    p.add(egui::Shape::line(pts, Stroke::new(2.0, color)));
+}
+fn nice_scale(v: f64) -> f64 {
+    if v <= 1.0 {
+        return 1.0;
+    }
+    let power = 10.0f64.powf(v.log10().floor());
+    [1.0, 2.0, 5.0, 10.0]
+        .into_iter()
+        .map(|n| n * power)
+        .find(|&n| n >= v)
+        .unwrap_or(v)
+}
+fn draw_graph(ui: &mut egui::Ui, graph: &Graph, smooth: bool, shift: f32) {
+    let height = (ui.ctx().content_rect().height() * 0.32).clamp(220.0, 410.0);
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), height),
+        egui::Sense::hover(),
+    );
+    let p = ui.painter_at(rect);
+    let chart = egui::Rect::from_min_max(
+        rect.min + Vec2::new(72.0, 12.0),
+        rect.max - Vec2::new(12.0, 27.0),
+    );
+    let plot = p.with_clip_rect(chart);
+    let max = nice_scale(
+        graph
+            .points
+            .iter()
+            .filter(|x| x.complete == graph.step as u64)
+            .map(|x| x.rx.max(x.tx) as f64 / graph.step.max(1) as f64)
+            .fold(1.0, f64::max),
+    ) as f32;
+    let span = graph.points.len().saturating_sub(1).max(1) as f32;
+    let to_pos = |i: usize, v: f64| {
+        egui::pos2(
+            chart.left() + chart.width() * (i as f32 + shift) / span,
+            chart.bottom() - chart.height() * (v as f32 / max),
+        )
+    };
     for j in 0..5 {
         let y = egui::lerp(chart.y_range(), j as f32 / 4.0);
-        let label = rate((max as f64 * (1.0 - j as f64 / 4.0)) as u64);
         p.text(
-            egui::pos2(chart.left() - 5.0, y),
+            egui::pos2(chart.left() - 9.0, y),
             egui::Align2::RIGHT_CENTER,
-            label,
-            FontId::proportional(10.0),
+            rate((max as f64 * (1.0 - j as f64 / 4.0)) as u64),
+            FontId::proportional(11.0),
             MUTED,
         );
         p.line_segment(
             [egui::pos2(chart.left(), y), egui::pos2(chart.right(), y)],
-            Stroke::new(1.0, BORDER.gamma_multiply(0.65)),
+            Stroke::new(1.0, BORDER.gamma_multiply(0.66)),
         );
     }
-    let to_pos = |i: usize, v: u64| {
-        egui::pos2(
-            egui::lerp(
-                chart.x_range(),
-                i as f32 / (graph.points.len().saturating_sub(1).max(1)) as f32,
-            ),
-            chart.bottom() - chart.height() * ((v / graph.step.max(1) as u64) as f32 / max),
-        )
-    };
-    for (is_rx, color) in [(true, MINT), (false, LILAC)] {
-        let mut segment = Vec::new();
-        for (i, x) in graph.points.iter().enumerate() {
-            if x.complete == graph.step as u64 {
-                segment.push(to_pos(i, if is_rx { x.rx } else { x.tx }));
+    let total = graph.step.saturating_mul(graph.points.len() as i64);
+    for j in 0..=5 {
+        let x = egui::lerp(chart.x_range(), j as f32 / 5.0);
+        let age = total * (5 - j) / 5;
+        let label = if j == 5 {
+            "Latest".into()
+        } else if total <= 3600 {
+            format!("-{}m", age / 60)
+        } else if total <= 86400 {
+            format!("-{}h", age / 3600)
+        } else {
+            format!("-{}d", age / 86400)
+        };
+        p.line_segment(
+            [egui::pos2(x, chart.top()), egui::pos2(x, chart.bottom())],
+            Stroke::new(1.0, BORDER.gamma_multiply(0.30)),
+        );
+        p.text(
+            egui::pos2(x, chart.bottom() + 8.0),
+            if j == 0 {
+                egui::Align2::LEFT_TOP
+            } else if j == 5 {
+                egui::Align2::RIGHT_TOP
             } else {
-                if segment.len() > 1 {
-                    p.add(egui::Shape::line(
-                        std::mem::take(&mut segment),
-                        Stroke::new(1.8, color),
-                    ));
-                }
-                segment.clear();
+                egui::Align2::CENTER_TOP
+            },
+            label,
+            FontId::proportional(11.0),
+            MUTED,
+        );
+    }
+    for (rx, color) in [(false, LILAC), (true, MINT)] {
+        let mut run = Vec::new();
+        for (i, v) in display_rates(graph, rx, smooth).into_iter().enumerate() {
+            if let Some(v) = v {
+                run.push(to_pos(i, v));
+            } else {
+                render_segment(&plot, &run, chart.bottom(), color, smooth);
+                run.clear();
             }
         }
-        if segment.len() > 1 {
-            p.add(egui::Shape::line(segment, Stroke::new(1.8, color)));
-        }
+        render_segment(&plot, &run, chart.bottom(), color, smooth);
     }
-    let total_seconds = graph.step.saturating_mul(graph.points.len() as i64);
-    let period = if total_seconds < 3600 {
-        format!("{}m ago", total_seconds / 60)
-    } else if total_seconds < 86400 {
-        format!("{}h ago", total_seconds / 3600)
-    } else {
-        format!("{}d ago", total_seconds / 86400)
-    };
-    p.text(
-        chart.left_bottom() + Vec2::new(0.0, 5.0),
-        egui::Align2::LEFT_TOP,
-        period,
-        FontId::proportional(11.0),
-        MUTED,
-    );
-    p.text(
-        chart.right_bottom() + Vec2::new(0.0, 5.0),
-        egui::Align2::RIGHT_TOP,
-        "Latest bin",
-        FontId::proportional(11.0),
-        MUTED,
-    );
     if let Some(pos) = response.hover_pos()
         && !graph.points.is_empty()
         && chart.contains(pos)
     {
-        let i = (((pos.x - chart.left()) / chart.width()) * (graph.points.len() - 1) as f32).round()
-            as usize;
+        let i = (((pos.x - chart.left()) / chart.width() * span - shift)
+            .round()
+            .max(0.0) as usize)
+            .min(graph.points.len() - 1);
         let x = graph.points[i];
-        let px = to_pos(i, 0).x;
-        p.line_segment(
+        let px = to_pos(i, 0.0).x;
+        plot.line_segment(
             [egui::pos2(px, chart.top()), egui::pos2(px, chart.bottom())],
             Stroke::new(1.0, MUTED),
         );
         let label = if x.complete == graph.step as u64 {
             format!(
-                "RX {}   TX {}",
+                "Measured · ↓ {}   ↑ {}",
                 rate(x.rx / graph.step as u64),
                 rate(x.tx / graph.step as u64)
             )
         } else {
-            "Incomplete coverage".to_owned()
+            "Incomplete coverage".into()
         };
         p.text(
-            egui::pos2(chart.right(), chart.top()),
+            egui::pos2(chart.right() - 5.0, chart.top() + 7.0),
             egui::Align2::RIGHT_TOP,
             label,
             FontId::proportional(12.0),
@@ -743,35 +1054,78 @@ fn draw_graph(ui: &mut egui::Ui, graph: &Graph) {
         );
     }
 }
+#[cfg(test)]
+#[test]
+fn display_smoothing_never_bridges_gaps_or_mutates_samples() {
+    let pts = vec![
+        Point {
+            rx: 100,
+            complete: 1,
+            ..Default::default()
+        },
+        Point {
+            rx: 0,
+            complete: 1,
+            ..Default::default()
+        },
+        Point {
+            rx: 200,
+            complete: 0,
+            ..Default::default()
+        },
+        Point {
+            rx: 1000,
+            complete: 1,
+            ..Default::default()
+        },
+    ];
+    let g = Graph {
+        step: 1,
+        resolution: 1,
+        points: pts,
+    };
+    assert_eq!(
+        display_rates(&g, true, false),
+        vec![Some(100.0), Some(0.0), None, Some(1000.0)]
+    );
+    assert_eq!(
+        display_rates(&g, true, true),
+        vec![Some(60.0), Some(40.0), None, Some(1000.0)]
+    );
+    assert_eq!(g.points[0].rx, 100);
+    let pts = [
+        egui::pos2(0.0, 10.0),
+        egui::pos2(4.0, 0.0),
+        egui::pos2(8.0, 12.0),
+    ];
+    let c = curve(&pts);
+    assert_eq!(c[0], pts[0]);
+    assert_eq!(c[4], pts[1]);
+    assert_eq!(c[8], pts[2]);
+    assert!(c[..=4].iter().all(|p| (0.0..=10.0).contains(&p.y)));
+    assert!(c[4..].iter().all(|p| (0.0..=12.0).contains(&p.y)));
+}
 impl eframe::App for Fluorite {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll();
-        ui.ctx().request_repaint_after(Duration::from_millis(500));
+        ui.ctx().request_repaint_after(Duration::from_millis(250));
         egui::Frame::new()
             .fill(BG)
             .inner_margin(16.0)
             .show(ui, |ui| {
-                ui.horizontal_top(|ui| {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(178.0, ui.available_height()),
-                        egui::Layout::top_down(egui::Align::LEFT),
-                        |ui| self.sidebar(ui),
-                    );
-                    ui.separator();
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(ui.available_width(), ui.available_height()),
-                        egui::Layout::top_down(egui::Align::LEFT),
-                        |ui| {
-                            egui::ScrollArea::vertical().show(ui, |ui| {
-                                if self.page == Page::Traffic {
-                                    self.traffic(ui)
-                                } else {
-                                    self.other_page(ui)
-                                }
-                            });
-                        },
-                    );
-                });
+                self.topbar(ui);
+                ui.add_space(14.0);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if self.page == Page::Traffic {
+                            self.traffic(ui);
+                        } else {
+                            self.other_page(ui);
+                        }
+                        ui.add_space(12.0);
+                        ui.label(muted("fluorite · v0.1 development preview").size(11.0));
+                    });
             });
     }
 }
@@ -828,7 +1182,7 @@ fn run_ui() -> eframe::Result<()> {
         "fluorite",
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                .with_inner_size([1180.0, 820.0])
+                .with_inner_size([1320.0, 900.0])
                 .with_min_inner_size([850.0, 640.0]),
             renderer,
             wgpu_options,
