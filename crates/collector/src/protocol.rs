@@ -11,6 +11,11 @@ const _: () = assert!(RESPONSE_MAX == 24 + MAX_GRAPH_POINTS * 64);
 #[derive(Debug, PartialEq, Eq)]
 pub enum Request {
     Status,
+    RetentionGet,
+    RetentionSet {
+        expected: i64,
+        desired: i64,
+    },
     LiveWindow,
     LiveState,
     Apps {
@@ -46,6 +51,17 @@ fn selector(kind: u8, bytes: &[u8]) -> io::Result<Option<AppId>> {
 pub fn parse(kind: u8, body: &[u8]) -> io::Result<Request> {
     match (kind, body) {
         (1, []) => Ok(Request::Status),
+        (7, []) => Ok(Request::RetentionGet),
+        (8, b) if b.len() == 16 => {
+            let expected = i64::from_le_bytes(b[..8].try_into().unwrap());
+            let desired = i64::from_le_bytes(b[8..].try_into().unwrap());
+            if !(3600..=fluorite_history::timeline::YEAR).contains(&expected)
+                || !(3600..=fluorite_history::timeline::YEAR).contains(&desired)
+            {
+                return Err(invalid());
+            }
+            Ok(Request::RetentionSet { expected, desired })
+        }
         (4, []) => Ok(Request::LiveWindow),
         (5, []) => Ok(Request::LiveState),
         (6, bytes) if bytes.len() == 24 => {
@@ -247,6 +263,7 @@ pub fn dispatch(
 ) -> io::Result<Vec<u8>> {
     let result: fluorite_history::Result<Vec<u8>> = match req {
         Request::Status => worker.read_status().map(status_body),
+        Request::RetentionGet | Request::RetentionSet { .. } => Err(invalid().into()),
         Request::Apps { start, end, step } => worker.app_totals(start, end, step).map(app_body),
         Request::LiveState => {
             let state = if recent.is_some() {
@@ -282,9 +299,61 @@ pub fn dispatch(
     }
 }
 
+// These two commands are only admitted by the authenticated installed
+// collector, with a live owner-provided Settings handle. No arbitrary SQL,
+// file paths, service control or firewall operations are exposed.
+pub fn dispatch_settings(
+    settings: Option<&fluorite_history::timeline::worker::Settings>,
+    req: &Request,
+) -> Option<io::Result<Vec<u8>>> {
+    let result = match *req {
+        Request::RetentionGet => settings
+            .ok_or_else(|| io::Error::other("Settings unavailable").into())
+            .and_then(|s| s.retention()),
+        Request::RetentionSet { expected, desired } => settings
+            .ok_or_else(|| io::Error::other("Settings unavailable").into())
+            .and_then(|s| s.set_retention(expected, desired)),
+        _ => return None,
+    };
+    Some(match result {
+        Ok(value) => frame(0, &value.to_le_bytes(), RESPONSE_MAX),
+        Err(_) => frame(
+            1,
+            b"Retention unconfirmed; refresh current settings.",
+            RESPONSE_MAX,
+        ),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retention_commands_require_exact_bounded_values_and_installed_handle() {
+        assert_eq!(parse(7, &[]).unwrap(), Request::RetentionGet);
+        assert!(parse(7, &[0]).is_err());
+        let b = [
+            fluorite_history::timeline::YEAR.to_le_bytes(),
+            3600i64.to_le_bytes(),
+        ]
+        .concat();
+        assert_eq!(
+            parse(8, &b).unwrap(),
+            Request::RetentionSet {
+                expected: fluorite_history::timeline::YEAR,
+                desired: 3600
+            }
+        );
+        assert!(parse(8, &b[..15]).is_err());
+        let invalid = [0i64.to_le_bytes(), 3600i64.to_le_bytes()].concat();
+        assert!(parse(8, &invalid).is_err());
+        let reply = dispatch_settings(None, &Request::RetentionGet)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply[4], 1);
+    }
+
     #[test]
     fn reject_unknown_and_malformed_requests() {
         assert_eq!(parse(1, &[]).unwrap(), Request::Status);

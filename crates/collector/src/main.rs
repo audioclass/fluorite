@@ -232,6 +232,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(firewall_service::wfp_lab_test(&args[2])?);
     }
+    if command == Some("retention-test") {
+        let value = match args.len() {
+            2 => fluorite_ipc::model::retention()?,
+            4 => fluorite_ipc::model::set_retention(args[2].parse()?, args[3].parse()?)?,
+            _ => {
+                return Err(io::Error::other(
+                    "Expected optional exact current and desired seconds",
+                )
+                .into());
+            }
+        };
+        println!("Retention seconds: {value}");
+        return Ok(());
+    }
     if command == Some("firewall-rule-status-test") {
         if args.len() != 4 {
             return Err(io::Error::other("Expected rule ID and origin").into());

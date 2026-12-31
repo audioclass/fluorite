@@ -104,6 +104,7 @@ enum Page {
 }
 struct Fluorite {
     firewall: Option<FirewallView>,
+    settings: Option<SettingsView>,
     page: Page,
     range: Range,
     selection: AppSelector,
@@ -286,6 +287,7 @@ impl Fluorite {
         Self {
             page: Page::Traffic,
             firewall: None,
+            settings: None,
             range: Range::Live,
             selection: AppSelector::All,
             selected_name: None,
@@ -591,10 +593,10 @@ impl Fluorite {
                     .ui(ui);
             }
             Page::Settings => {
-                ui.heading("Settings");
-                ui.label(muted("Local-only, no telemetry or subscription."));
-                ui.add_space(18.0);
-                panel().show(ui,|ui|{ui.heading("History");ui.label("Collection uses fixed resolution tiers with an adjustable retention horizon.");ui.label(muted("Retention controls and service status are being connected."));});
+                let demo = self.demo;
+                self.settings
+                    .get_or_insert_with(|| SettingsView::new(demo))
+                    .ui(ui);
             }
             Page::Traffic => {}
         }
@@ -1139,5 +1141,148 @@ impl FirewallView {
                 }else{ui.label(muted("Read-only: effective, protected or unsupported rule scope."));}
             });
         }
+    }
+}
+
+enum SettingJob {
+    Read,
+    Apply { expected: i64, desired: i64 },
+}
+struct SettingReply {
+    value: Option<i64>,
+    error: Option<String>,
+}
+struct SettingsView {
+    current: Option<i64>,
+    desired: i64,
+    confirm: bool,
+    busy: bool,
+    error: Option<String>,
+    jobs: Option<SyncSender<SettingJob>>,
+    replies: Option<Receiver<SettingReply>>,
+    demo: bool,
+}
+fn retention_label(value: i64) -> String {
+    if value == model::YEAR {
+        "1 year".into()
+    } else if value % 86400 == 0 {
+        format!("{} days", value / 86400)
+    } else if value % 3600 == 0 {
+        format!("{} hours", value / 3600)
+    } else {
+        format!("{} seconds", value)
+    }
+}
+impl SettingsView {
+    fn new(demo: bool) -> Self {
+        let (jobs, replies) = if demo {
+            (None, None)
+        } else {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let (ot, or) = mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let response = match job {
+                        SettingJob::Read => match model::retention() {
+                            Ok(v) => SettingReply {
+                                value: Some(v),
+                                error: None,
+                            },
+                            Err(e) => SettingReply {
+                                value: None,
+                                error: Some(e.to_string()),
+                            },
+                        },
+                        SettingJob::Apply { expected, desired } => {
+                            match model::set_retention(expected, desired) {
+                                Ok(v) => SettingReply {
+                                    value: Some(v),
+                                    error: None,
+                                },
+                                Err(e) => SettingReply {
+                                    value: model::retention().ok(),
+                                    error: Some(format!(
+                                        "Change could not be confirmed: {e}. Review the current value before trying again."
+                                    )),
+                                },
+                            }
+                        }
+                    };
+                    if ot.send(response).is_err() {
+                        break;
+                    }
+                }
+            });
+            (Some(tx), Some(or))
+        };
+        let mut v = Self {
+            current: demo.then_some(model::YEAR),
+            desired: model::YEAR,
+            confirm: false,
+            busy: false,
+            error: None,
+            jobs,
+            replies,
+            demo,
+        };
+        v.send(SettingJob::Read);
+        v
+    }
+    fn send(&mut self, job: SettingJob) {
+        if self.busy || self.demo {
+            return;
+        }
+        if let Some(tx) = &self.jobs
+            && tx.try_send(job).is_ok()
+        {
+            self.busy = true;
+            self.error = None;
+            self.confirm = false;
+        }
+    }
+    fn ui(&mut self, ui: &mut egui::Ui) {
+        if let Some(reply) = self.replies.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.busy = false;
+            self.current = reply.value;
+            self.error = reply.error;
+            if let Some(v) = reply.value {
+                self.desired = v;
+            }
+        }
+        ui.label(RichText::new("Settings").size(30.0).strong());
+        ui.label(muted("Local-only, no telemetry or subscription."));
+        ui.add_space(18.0);
+        panel().show(ui,|ui|{
+            ui.heading("History");
+            ui.label(muted("Keep as much history as you need. Resolution tiers remain fixed; shorter retention reduces the amount stored."));
+            ui.add_space(10.);
+            if let Some(current)=self.current{
+                ui.label(text(format!("Current retention: {}",retention_label(current))).strong());
+                ui.add_enabled_ui(!self.busy&&!self.demo,|ui|{
+                    let before=self.desired;
+                    egui::ComboBox::from_id_salt("retention-policy").selected_text(retention_label(self.desired)).show_ui(ui,|ui|{
+                        for n in [3600,86400,7*86400,30*86400,90*86400,180*86400,model::YEAR]{
+                            ui.selectable_value(&mut self.desired,n,retention_label(n));
+                        }
+                    });
+                    if before!=self.desired{self.confirm=false;}
+                    if self.desired<current{
+                        ui.label(RichText::new("Older history will be permanently removed. Increasing retention later will not restore it.").color(AMBER));
+                        ui.checkbox(&mut self.confirm,"I understand older history will be deleted");
+                    }
+                    if ui.add_enabled(self.desired!=current&&(self.desired>=current||self.confirm),egui::Button::new("Apply retention")).clicked(){
+                        self.send(SettingJob::Apply{expected:current,desired:self.desired});
+                    }
+                });
+            }else{
+                ui.label(muted("Retention is unavailable. Refresh when the collector is running."));
+            }
+            if self.demo{ui.label(muted("Demo only. No settings are changed."));}
+            if self.busy{ui.horizontal(|ui|{ui.spinner();ui.label(muted("Checking history settings..."));});}
+            if let Some(e)=&self.error{ui.label(RichText::new(e).color(AMBER));}
+            if ui.add_enabled(!self.busy&&!self.demo,egui::Button::new("Refresh")).clicked(){self.send(SettingJob::Read);}
+            ui.add_space(10.);
+            ui.label(muted("1-second samples for 1 hour; 5-second samples for 24 hours; minute samples for 30 days; hourly samples for up to 1 year. Disk and row limits also apply."));
+        });
     }
 }

@@ -220,6 +220,7 @@ pub struct Timeline {
     wal: PathBuf,
 }
 impl Timeline {
+    /// The supplied horizon seeds new/migrated databases; once saved, the durable user setting wins on reopen.
     pub fn open(path: &Path, policy: Policy) -> Result<Self> {
         let policy = policy.validate()?;
         let conn = Connection::open_with_flags(
@@ -242,7 +243,7 @@ impl Timeline {
             if count != 0 {
                 return Err(err("Not an empty fluorite timeline database"));
             }
-        } else if version != 3 || app != 0x464c554f {
+        } else if !matches!(version, 3 | 4) || app != 0x464c554f {
             return Err(err("Unsupported or unrelated timeline database"));
         }
         if version == 0 {
@@ -300,6 +301,31 @@ impl Timeline {
                 PRAGMA application_id=1179407695; PRAGMA user_version=3; COMMIT;"
             )?;
         }
+
+        // v3 had a monotonic pruning floor but did not persist the selected
+        // horizon. Migrate only the verified fluorite timeline; initial
+        // settings and schema version change atomically.
+        if version == 0 || version == 3 {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch("CREATE TABLE retention_policy(singleton INTEGER PRIMARY KEY CHECK(singleton=1), seconds INTEGER NOT NULL CHECK(seconds BETWEEN 3600 AND 31622400)) STRICT;")?;
+            tx.execute(
+                "INSERT INTO retention_policy VALUES(1,?1)",
+                [policy.retention_seconds],
+            )?;
+            tx.execute_batch("PRAGMA user_version=4;")?;
+            tx.commit()?;
+        }
+        let durable: i64 = conn.query_row(
+            "SELECT seconds FROM retention_policy WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )?;
+        let policy = Policy {
+            retention_seconds: durable,
+            ..policy
+        }
+        .validate()?;
+
         let mut wal = path.as_os_str().to_os_string();
         wal.push("-wal");
         Ok(Self {
@@ -587,6 +613,9 @@ impl Timeline {
     /// Apply a user-selected total horizon immediately, without modifying
     /// the fixed bucket resolutions. Caller owns persistence of settings;
     /// the durable cutoff itself never moves backwards on restart.
+    pub fn retention_seconds(&self) -> i64 {
+        self.policy.retention_seconds
+    }
     pub fn change_retention(&mut self, seconds: i64, now: i64) -> Result<[TierStatus; 4]> {
         if now < 0 {
             return Err(err("Invalid retention clock"));
@@ -627,6 +656,13 @@ impl Timeline {
         }
         tx.execute("DELETE FROM apps WHERE id>1 AND refs=0", [])?;
         health::prune_faults(&tx, now.saturating_sub(seconds).max(0))?;
+        if tx.execute(
+            "UPDATE retention_policy SET seconds=?1 WHERE singleton=1",
+            [seconds],
+        )? != 1
+        {
+            return Err(err("Missing durable retention setting"));
+        }
         tx.commit()?;
         self.policy = policy;
         Ok(status)
@@ -1052,6 +1088,61 @@ mod tests {
         assert_eq!(total(&db.graph(3601, 3602, 1, None).unwrap()), 20);
         assert_eq!(db.status().unwrap()[0].available_from, 3601);
     }
+
+    #[test]
+    fn external_retention_settings_compare_and_set_survives_worker_restart() {
+        let p = Scratch::new();
+        let (worker, _) =
+            worker::Worker::start(p.file(), Policy::default(), [1; 16], false).unwrap();
+        let setting = worker.settings().unwrap();
+        assert_eq!(setting.retention().unwrap(), YEAR);
+        assert!(setting.set_retention(3600, 86400).is_err());
+        assert!(setting.set_retention(YEAR, 3599).is_err());
+        assert_eq!(setting.set_retention(YEAR, 7 * 86400).unwrap(), 7 * 86400);
+        assert!(worker.shutdown().unwrap().clean);
+        let (worker, _) =
+            worker::Worker::start(p.file(), Policy::default(), [2; 16], false).unwrap();
+        assert_eq!(worker.settings().unwrap().retention().unwrap(), 7 * 86400);
+        assert!(worker.shutdown().unwrap().clean);
+    }
+
+    #[test]
+    fn retention_preference_is_durable_and_v3_migration_is_explicit() {
+        let p = Scratch::new();
+        let mut db = setup(&p, Policy::default());
+        db.change_retention(7 * 86400, 10 * 86400).unwrap();
+        assert_eq!(db.retention_seconds(), 7 * 86400);
+        drop(db);
+        let mut db = Timeline::open(&p.file(), Policy::default()).unwrap();
+        assert_eq!(db.retention_seconds(), 7 * 86400);
+        assert!(db.change_retention(3599, 10 * 86400).is_err());
+        assert_eq!(db.retention_seconds(), 7 * 86400);
+        db.change_retention(YEAR, 10 * 86400).unwrap();
+        drop(db);
+        let db = Timeline::open(&p.file(), Policy::default()).unwrap();
+        assert_eq!(db.retention_seconds(), YEAR);
+        drop(db);
+        // Recreate the exact predecessor schema (the only v4 addition is the
+        // singleton retention table); migration must preserve other tables.
+        let c = Connection::open(p.file()).unwrap();
+        c.execute_batch("DROP TABLE retention_policy; PRAGMA user_version=3;")
+            .unwrap();
+        drop(c);
+        let db = Timeline::open(
+            &p.file(),
+            Policy {
+                retention_seconds: 30 * 86400,
+                ..Policy::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(db.retention_seconds(), 30 * 86400);
+        assert_eq!(db.last_second().unwrap(), -1);
+        drop(db);
+        let db = Timeline::open(&p.file(), Policy::default()).unwrap();
+        assert_eq!(db.retention_seconds(), 30 * 86400);
+    }
+
     #[test]
     fn fixed_tier_ages_and_user_retention_do_not_resurrect_history() {
         let p = Scratch::new();
@@ -1075,11 +1166,8 @@ mod tests {
         assert_eq!(total(&db.graph(recent, recent + 5, 1, None).unwrap()), 9);
         db.finish_epoch([1; 16]).unwrap();
         drop(db);
-        let short = Policy {
-            retention_seconds: 7 * 86400,
-            ..Policy::default()
-        };
-        let mut db = setup(&p, short);
+        let mut db = setup(&p, Policy::default());
+        db.change_retention(7 * 86400, recent + 60).unwrap();
         db.write(&batch(3, recent + 60, vec![])).unwrap();
         assert!(db.graph(old, old + 3600, 3600, None).is_err());
         assert_eq!(total(&db.graph(recent, recent + 60, 60, None).unwrap()), 9);

@@ -1,4 +1,4 @@
-//! Strict typed read-only replies shared by native UI and diagnostics.
+//! Strict typed replies and reviewed operations shared by native UI and diagnostics.
 use crate::{Endpoint, REQUEST_MAX, request};
 use std::io;
 fn fail() -> io::Error {
@@ -488,4 +488,30 @@ pub fn rule_status(id: &str, source: &str) -> io::Result<RuleStatus> {
         reason,
         conflicts,
     })
+}
+
+pub const YEAR: i64 = 366 * 86400;
+fn decode_retention(b: &[u8]) -> io::Result<i64> {
+    if b.len() != 8 {
+        return Err(fail());
+    }
+    let n = i64at(b, 0)?;
+    if !(3600..=YEAR).contains(&n) {
+        return Err(fail());
+    }
+    Ok(n)
+}
+pub fn retention() -> io::Result<i64> {
+    decode_retention(&request(Endpoint::Collector, 7, &[])?)
+}
+pub fn set_retention(expected: i64, desired: i64) -> io::Result<i64> {
+    if !(3600..=YEAR).contains(&expected) || !(3600..=YEAR).contains(&desired) {
+        return Err(fail());
+    }
+    let b = [expected.to_le_bytes(), desired.to_le_bytes()].concat();
+    let value = decode_retention(&request(Endpoint::Collector, 8, &b)?)?;
+    if value != desired {
+        return Err(fail());
+    }
+    Ok(value)
 }

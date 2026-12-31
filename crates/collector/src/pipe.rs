@@ -266,7 +266,7 @@ fn accept_live(h: HANDLE, stop: &AtomicBool) -> io::Result<bool> {
         }
     }
 }
-/// Separate firewall-only transport. The read-only collector protocol
+/// Separate firewall-only transport. The collector protocol
 /// never interprets these operations. Authenticate before dispatch and
 /// close every bounded transaction before accepting the next client.
 pub(crate) fn firewall_serve(
@@ -330,21 +330,23 @@ pub(crate) fn firewall_serve(
 
 impl LivePipe {
     pub fn start(name: String, reader: Reader) -> io::Result<Self> {
-        Self::start_with(name, reader, own_sid()?, None)
+        Self::start_with(name, reader, own_sid()?, None, None)
     }
     pub fn start_service(
         name: String,
         reader: Reader,
         operator: String,
         service_sid: String,
+        settings: fluorite_history::timeline::worker::Settings,
     ) -> io::Result<Self> {
-        Self::start_with(name, reader, operator, Some(service_sid))
+        Self::start_with(name, reader, operator, Some(service_sid), Some(settings))
     }
     fn start_with(
         name: String,
         reader: Reader,
         allowed: String,
         owner: Option<String>,
+        settings: Option<fluorite_history::timeline::worker::Settings>,
     ) -> io::Result<Self> {
         let shared = Arc::new(Mutex::new(Published::default()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -381,6 +383,12 @@ impl LivePipe {
                         break;
                     }
                     let result = serve_connected(&h, &allowed, Instant::now() + DEADLINE, |req| {
+                        if stopping.load(Ordering::Acquire) {
+                            return Err(io::Error::other("Publisher stopping"));
+                        }
+                        if let Some(reply) = protocol::dispatch_settings(settings.as_ref(), &req) {
+                            return reply;
+                        }
                         let (snapshot, last_end, unavailable, generation) = {
                             let published = snapshots
                                 .lock()

@@ -157,7 +157,91 @@ fn service_read(db: &mut Timeline, request: ReadRequest) {
         }
     }
 }
-fn serve(mut db: Timeline, epoch: [u8; 16], rx: Receiver<Request>, reads: Receiver<ReadRequest>) {
+
+// Separate bounded control lane: external callers cannot occupy owner write
+// slots. A queued mutation is declined if its deadline has already elapsed.
+// An in-flight atomic commit can finish after a client timeout; read back.
+enum SettingRequest {
+    Get(Reply<i64>),
+    Set {
+        expected: i64,
+        desired: i64,
+        deadline: std::time::Instant,
+        reply: Reply<i64>,
+    },
+}
+#[derive(Clone)]
+pub struct Settings {
+    tx: SyncSender<SettingRequest>,
+}
+impl Settings {
+    pub fn retention(&self) -> Result<i64> {
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .try_send(SettingRequest::Get(reply))
+            .map_err(|_| io::Error::other("Settings busy"))?;
+        Ok(rx
+            .recv_timeout(std::time::Duration::from_secs(2))?
+            .map_err(io::Error::other)?)
+    }
+    pub fn set_retention(&self, expected: i64, desired: i64) -> Result<i64> {
+        if !(3600..=super::YEAR).contains(&expected) || !(3600..=super::YEAR).contains(&desired) {
+            return Err(io::Error::other("Invalid retention horizon").into());
+        }
+        let (reply, rx) = mpsc::channel();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        self.tx
+            .try_send(SettingRequest::Set {
+                expected,
+                desired,
+                deadline,
+                reply,
+            })
+            .map_err(|_| io::Error::other("Settings busy"))?;
+        Ok(rx
+            .recv_timeout(std::time::Duration::from_secs(2))?
+            .map_err(io::Error::other)?)
+    }
+}
+fn service_setting(db: &mut Timeline, request: SettingRequest) {
+    match request {
+        SettingRequest::Get(reply) => {
+            let _ = reply.send(Ok(db.retention_seconds()));
+        }
+        SettingRequest::Set {
+            expected,
+            desired,
+            deadline,
+            reply,
+        } => {
+            let result = (|| {
+                if std::time::Instant::now() >= deadline {
+                    return Err(io::Error::other("Settings request expired").into());
+                }
+                if db.retention_seconds() != expected {
+                    return Err(io::Error::other("Retention changed; refresh and review").into());
+                }
+                // Use the capture's committed observation boundary, not
+                // an externally supplied clock or a future wall-clock jump.
+                if expected != desired {
+                    let now = db.last_second()?.saturating_add(1).max(0);
+                    db.change_retention(desired, now)?;
+                }
+                Ok(db.retention_seconds())
+            })()
+            .map_err(|e: Box<dyn std::error::Error>| e.to_string());
+            let _ = reply.send(result);
+        }
+    }
+}
+
+fn serve(
+    mut db: Timeline,
+    epoch: [u8; 16],
+    rx: Receiver<Request>,
+    reads: Receiver<ReadRequest>,
+    settings: Receiver<SettingRequest>,
+) {
     let mut failed = false;
     loop {
         // Owner writes, control and shutdown win over queued external reads.
@@ -167,6 +251,10 @@ fn serve(mut db: Timeline, epoch: [u8; 16], rx: Receiver<Request>, reads: Receiv
             Ok(r) => r,
             Err(TryRecvError::Disconnected) => break,
             Err(TryRecvError::Empty) => {
+                if let Ok(setting) = settings.try_recv() {
+                    service_setting(&mut db, setting);
+                    continue;
+                }
                 if let Ok(query) = reads.try_recv() {
                     service_read(&mut db, query);
                     continue;
@@ -238,6 +326,7 @@ fn serve(mut db: Timeline, epoch: [u8; 16], rx: Receiver<Request>, reads: Receiv
 pub struct Worker {
     tx: Option<SyncSender<Request>>,
     reader: Option<Reader>,
+    settings: Option<Settings>,
     join: Option<JoinHandle<()>>,
 }
 impl Worker {
@@ -249,6 +338,7 @@ impl Worker {
     ) -> Result<(Self, EpochStart)> {
         let (tx, rx) = mpsc::sync_channel(CAPACITY);
         let (read_tx, read_rx) = mpsc::sync_channel(1);
+        let (setting_tx, setting_rx) = mpsc::sync_channel(1);
         let (ready, wait) = mpsc::sync_channel(1);
         let join = thread::Builder::new()
             .name("fluorite-timeline-writer".into())
@@ -259,7 +349,7 @@ impl Worker {
                 }) {
                     Ok((db, start)) => {
                         if ready.send(Ok(start)).is_ok() {
-                            serve(db, epoch, rx, read_rx)
+                            serve(db, epoch, rx, read_rx, setting_rx)
                         }
                     }
                     Err(e) => {
@@ -272,6 +362,7 @@ impl Worker {
                 Self {
                     tx: Some(tx),
                     reader: Some(Reader { tx: read_tx }),
+                    settings: Some(Settings { tx: setting_tx }),
                     join: Some(join),
                 },
                 start,
@@ -315,6 +406,11 @@ impl Worker {
             })
             .map_err(|_| io::Error::other("Timeline worker disconnected"))?;
         Ok(rx.recv()?.map_err(io::Error::other)?)
+    }
+    pub fn settings(&self) -> Result<Settings> {
+        self.settings
+            .clone()
+            .ok_or_else(|| io::Error::other("Timeline settings closed").into())
     }
     pub fn reader(&self) -> Result<Reader> {
         self.reader
@@ -422,6 +518,43 @@ impl Drop for Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_setting_lane_cannot_consume_owner_write_slot() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (stx, srx) = mpsc::sync_channel(1);
+        let (reply, _) = mpsc::channel();
+        stx.try_send(SettingRequest::Get(reply)).ok().unwrap();
+        let worker = Worker {
+            tx: Some(tx),
+            reader: None,
+            settings: Some(Settings { tx: stx }),
+            join: None,
+        };
+        assert!(
+            worker
+                .settings()
+                .unwrap()
+                .set_retention(super::super::YEAR, 3600)
+                .is_err()
+        );
+        let batch = TimelineBatch::new(
+            [1; 16],
+            1,
+            [2; 16],
+            10,
+            vec![super::super::Second {
+                at: 9,
+                complete: true,
+                apps: vec![],
+            }],
+        )
+        .unwrap();
+        assert!(worker.try_write(batch).is_ok());
+        assert!(matches!(rx.try_recv(), Ok(Request::Write(_, _))));
+        assert!(matches!(srx.try_recv(), Ok(SettingRequest::Get(_))));
+    }
+
     #[test]
     fn full_external_read_lane_cannot_consume_owner_write_slot() {
         let (tx, rx) = mpsc::sync_channel(1);
@@ -431,6 +564,7 @@ mod tests {
         let worker = Worker {
             tx: Some(tx),
             reader: Some(Reader { tx: rtx }),
+            settings: None,
             join: None,
         };
         assert!(worker.reader().unwrap().read_status().is_err());
@@ -456,6 +590,7 @@ mod tests {
         let worker = Worker {
             tx: Some(tx),
             reader: None,
+            settings: None,
             join: None,
         };
         let batch = TimelineBatch::new(

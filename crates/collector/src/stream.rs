@@ -687,6 +687,7 @@ fn aggregate_owned(
             history.worker.reader()?,
             c.operator.clone(),
             c.sid.clone(),
+            history.worker.settings()?,
         )?)
     } else if live {
         Some(crate::pipe::LivePipe::start(
