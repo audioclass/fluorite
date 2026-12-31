@@ -13,6 +13,6 @@ eframe = { version = "=0.38.1", default-features = false, features = ["glow", "w
 wgpu = { version = "30.0", default-features = false, features = ["dx12", "wgsl", "std"] }
 
 
-windows-sys = { version = "0.61.2", features = ["Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_Graphics_OpenGL", "Win32_System_LibraryLoader"] }
+windows-sys = { version = "0.61.2", features = ["Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_Graphics_OpenGL", "Win32_System_LibraryLoader", "Win32_Storage_FileSystem", "Win32_UI_Shell"] }
 
 

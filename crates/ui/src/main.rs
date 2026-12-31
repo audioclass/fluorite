@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod gl_probe;
+mod protect;
 use eframe::egui::{self, Color32, FontId, RichText, Stroke, Vec2};
 use fluorite_ipc::model::{self, AppRow, AppSelector, Apps, Graph, LiveState, Point};
 use std::{
@@ -106,6 +107,8 @@ enum Page {
 }
 struct Fluorite {
     firewall: Option<FirewallView>,
+    protect: Option<protect::ProtectView>,
+    advanced_rules: bool,
     app_block: Option<AppBlockView>,
     settings: Option<SettingsView>,
     page: Page,
@@ -290,8 +293,14 @@ impl Fluorite {
             (Some(t), Some(r))
         };
         Self {
-            page: Page::Traffic,
+            page: if std::env::args().any(|v| v == "--protect") {
+                Page::Firewall
+            } else {
+                Page::Traffic
+            },
             firewall: None,
+            protect: None,
+            advanced_rules: false,
             app_block: None,
             settings: None,
             range: Range::Live,
@@ -417,6 +426,9 @@ impl Fluorite {
                         .min_size(Vec2::new(94.0, 34.0));
                         if ui.add(button).clicked() {
                             self.page = page;
+                            if page == Page::Firewall {
+                                self.advanced_rules = false;
+                            }
                             self.next = Instant::now();
                         }
                     }
@@ -496,6 +508,7 @@ impl Fluorite {
                 let demo = self.demo;
                 let fw = self.firewall.get_or_insert_with(|| FirewallView::new(demo));
                 fw.filter = path;
+                self.advanced_rules = true;
                 self.page = Page::Firewall;
                 return;
             }
@@ -728,9 +741,30 @@ impl Fluorite {
         match self.page {
             Page::Firewall => {
                 let demo = self.demo;
-                self.firewall
-                    .get_or_insert_with(|| FirewallView::new(demo))
-                    .ui(ui);
+                if self.advanced_rules {
+                    if ui.button("← Applications").clicked() {
+                        self.advanced_rules = false;
+                    }
+                    self.firewall
+                        .get_or_insert_with(|| FirewallView::new(demo))
+                        .ui(ui);
+                } else {
+                    let view = self
+                        .protect
+                        .get_or_insert_with(|| protect::ProtectView::new(ui.ctx().clone(), demo));
+                    match view.ui(ui) {
+                        protect::Navigation::None => {}
+                        protect::Navigation::Rules(path) => {
+                            let fw = self.firewall.get_or_insert_with(|| FirewallView::new(demo));
+                            fw.filter = path.unwrap_or_default();
+                            fw.selected = None;
+                            fw.review = None;
+                            fw.status = None;
+                            fw.refresh();
+                            self.advanced_rules = true;
+                        }
+                    }
+                }
             }
             Page::Settings => {
                 let demo = self.demo;
