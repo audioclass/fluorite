@@ -163,6 +163,7 @@ impl Expected {
     }
 }
 fn main() -> Result<()> {
+    let network = std::env::args().any(|arg| arg == "--network");
     let scratch = Scratch::new()?;
     let p = Policy::default();
     let end = 2_000_000_000i64 / 86400 * 86400;
@@ -213,6 +214,7 @@ fn main() -> Result<()> {
             total_input += entries.len();
             total_seconds += 1;
             seconds.push(Second {
+                network_apps: network.then(|| entries.clone()),
                 at,
                 complete: true,
                 apps: entries,
@@ -281,6 +283,9 @@ fn main() -> Result<()> {
         let t = Instant::now();
         let g = db.graph(cuts[n], end, step, None)?;
         running.verify(&g);
+        if network {
+            running.verify(&db.graph_scoped(cuts[n], end, step, None, true)?);
+        }
         println!(
             "Window {n} / step {step}s, source {}s, {} points: exact totals, peaks and coverage; {:.1} ms",
             g.source_resolution,

@@ -405,11 +405,17 @@ impl LivePipe {
                         if stopping.load(Ordering::Acquire) {
                             return Err(io::Error::other("Publisher stopping"));
                         }
-                        let reply = if matches!(req, protocol::Request::ObservedTraffic) {
-                            let body = preview
-                                .as_ref()
-                                .filter(|_| !unavailable)
-                                .and_then(|p| p.body(last_end).ok());
+                        let reply = if matches!(
+                            req,
+                            protocol::Request::ObservedTraffic | protocol::Request::ObservedNetwork
+                        ) {
+                            let body = preview.as_ref().filter(|_| !unavailable).and_then(|p| {
+                                if matches!(req, protocol::Request::ObservedNetwork) {
+                                    p.body_scoped(last_end, true).ok()
+                                } else {
+                                    p.body(last_end).ok()
+                                }
+                            });
                             match body {
                                 Some(body) => protocol::frame(0, &body, protocol::RESPONSE_MAX)?,
                                 None => protocol::frame(1, &[], protocol::RESPONSE_MAX)?,
@@ -834,6 +840,7 @@ pub fn live_selftest() -> Result<(), Box<dyn std::error::Error>> {
             id,
             at + 1,
             vec![Second {
+                network_apps: None,
                 at,
                 complete: true,
                 apps: vec![AppSecond {
@@ -902,6 +909,7 @@ pub fn selftest() -> Result<(), Box<dyn std::error::Error>> {
         4096,
         vec![
             Second {
+                network_apps: None,
                 at: 4091,
                 complete: true,
                 apps: vec![
@@ -920,16 +928,19 @@ pub fn selftest() -> Result<(), Box<dyn std::error::Error>> {
                 ],
             },
             Second {
+                network_apps: None,
                 at: 4092,
                 complete: true,
                 apps: vec![],
             },
             Second {
+                network_apps: None,
                 at: 4093,
                 complete: true,
                 apps: vec![],
             },
             Second {
+                network_apps: None,
                 at: 4094,
                 complete: true,
                 apps: vec![],
@@ -1213,6 +1224,7 @@ mod tests {
                 [8; 16],
                 10,
                 vec![Second {
+                    network_apps: None,
                     at: 9,
                     complete: true,
                     apps: vec![],
@@ -1253,6 +1265,7 @@ mod tests {
                 [7; 16],
                 11,
                 vec![Second {
+                    network_apps: None,
                     at: 10,
                     complete: true,
                     apps: vec![],
@@ -1281,6 +1294,154 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(1));
             assert!(stats.completed >= 4 && stats.timed_out == 1);
         });
+    }
+    #[test]
+    fn scoped_real_pipe_conserves_all_network_and_peer_measurements() {
+        use crate::{
+            attribution::Network,
+            destination::{Net, Peer},
+            net::{Direction, Protocol},
+            preview::Ring,
+        };
+        use fluorite_history::{
+            AppId,
+            timeline::{AppSecond, Second, TimelineBatch},
+        };
+        use fluorite_ipc::model::{self, APPS_NETWORK_OP, GRAPH_NETWORK_OP, PEERS_NETWORK_OP};
+        with_worker(|worker| {
+            let name = name();
+            let pipe = LivePipe::start(name.clone(), worker.reader().unwrap()).unwrap();
+            let query = |kind, body: &[u8]| {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let h = loop {
+                    match open(&name, std::process::id()) {
+                        Ok(h) => break h,
+                        Err(e)
+                            if Instant::now() < deadline
+                                && e.kind() != io::ErrorKind::PermissionDenied =>
+                        {
+                            std::thread::sleep(Duration::from_millis(20))
+                        }
+                        Err(e) => panic!("scope pipe error: {e}"),
+                    }
+                };
+                let (code, b) = exchange(
+                    &h,
+                    &protocol::frame(kind, body, protocol::REQUEST_MAX).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(code, 0);
+                b
+            };
+            let a = AppId::verified("synthetic-app").unwrap();
+            let all = AppSecond {
+                app: a.clone(),
+                sent: 140,
+                received: 30,
+                events: 3,
+            };
+            let net = AppSecond {
+                app: a,
+                sent: 40,
+                received: 30,
+                events: 2,
+            };
+            let batch = TimelineBatch::new(
+                [9; 16],
+                1,
+                [6; 16],
+                10,
+                vec![Second {
+                    at: 9,
+                    complete: true,
+                    apps: vec![all],
+                    network_apps: Some(vec![net]),
+                }],
+            )
+            .unwrap();
+            worker
+                .try_write(batch)
+                .ok()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .outcome
+                .unwrap();
+            let mut recent = Recent::default();
+            recent.advance(9);
+            for (address, direction, bytes) in [
+                ("127.0.0.1:55", Direction::Send, 100),
+                ("192.0.2.1:55", Direction::Send, 40),
+                ("192.0.2.1:55", Direction::Receive, 30),
+            ] {
+                recent.observe(
+                    Some("synthetic-app"),
+                    Net {
+                        network: Network {
+                            pid: 1,
+                            time: 0,
+                            direction,
+                            bytes,
+                        },
+                        peer: Peer {
+                            transport: Protocol::Tcp,
+                            address: address.parse().unwrap(),
+                        },
+                    },
+                );
+            }
+            pipe.publish(&recent).unwrap();
+            let mut g = Vec::new();
+            for n in [9i64, 10, 1] {
+                g.extend(n.to_le_bytes());
+            }
+            g.push(0);
+            for (op, bytes) in [(2, 140), (GRAPH_NETWORK_OP, 40)] {
+                let g = model::decode_graph(&query(op, &g), 9, 10, 1).unwrap();
+                assert_eq!(
+                    (g.points[0].tx, g.points[0].rx, g.points[0].complete),
+                    (bytes, 30, 1)
+                );
+            }
+            let p = model::decode_peers(&query(PEERS_NETWORK_OP, &[0])).unwrap();
+            assert_eq!(p.total, [40, 30, 2]);
+            assert_eq!(p.other, [0, 0, 0]);
+            assert_eq!(p.rows.len(), 1);
+            let p = model::decode_peers(&query(3, &[0])).unwrap();
+            assert_eq!(p.total, [140, 30, 3]);
+            assert_eq!(p.rows.len(), 2);
+            let a = model::decode_apps(&query(APPS_NETWORK_OP, &g[..24]), 9, 10, 1).unwrap();
+            assert_eq!(a.total, [40, 30, 2]);
+            assert_eq!(a.rows.len(), 1);
+            let mut ring = Ring::default();
+            ring.observe_scoped(
+                10010,
+                Network {
+                    pid: 1,
+                    time: 0,
+                    direction: Direction::Send,
+                    bytes: 5,
+                },
+                true,
+            );
+            ring.observe_scoped(
+                10020,
+                Network {
+                    pid: 1,
+                    time: 0,
+                    direction: Direction::Send,
+                    bytes: 7,
+                },
+                false,
+            );
+            pipe.publish_preview(ring.snapshot(10250)).unwrap();
+            let p = fluorite_ipc::preview::decode(&query(fluorite_ipc::preview::NETWORK_OP, &[]))
+                .unwrap();
+            assert_eq!(p.bins[0].tx, 5);
+            let p = fluorite_ipc::preview::decode(&query(fluorite_ipc::preview::OP, &[])).unwrap();
+            assert_eq!(p.bins[0].tx, 12);
+            pipe.finish().unwrap();
+        })
     }
     #[test]
     fn provisional_pipe_clips_verified_boundary_and_invalidates_on_loss() {

@@ -2,9 +2,10 @@
 mod connections;
 mod gl_probe;
 mod live_tail;
+mod overview;
 mod protect;
 use eframe::egui::{self, Color32, FontId, RichText, Stroke, Vec2};
-use fluorite_ipc::model::{self, AppRow, AppSelector, Apps, Graph, LiveState, Point};
+use fluorite_ipc::model::{self, AppRow, AppSelector, Apps, Graph, LiveState, Point, TrafficScope};
 use std::{
     collections::HashMap,
     sync::{
@@ -57,6 +58,7 @@ struct ViewRequest {
     generation: u64,
     range: Range,
     app: AppSelector,
+    scope: TrafficScope,
 }
 #[derive(Clone)]
 struct Snapshot {
@@ -83,8 +85,9 @@ fn fetch(
     let start = end
         .checked_sub(length)
         .ok_or_else(|| "No history".to_owned())?;
-    let graph = model::graph(start, end, step, &req.app).map_err(|e| e.to_string())?;
-    let apps = model::apps(start, end, step).map_err(|e| e.to_string())?;
+    let graph =
+        model::graph_scoped(start, end, step, &req.app, req.scope).map_err(|e| e.to_string())?;
+    let apps = model::apps_scoped(start, end, step, req.scope).map_err(|e| e.to_string())?;
     // Resource reads are foreground-worker only and limited per refresh.
     // Keep exact executable keys for queries and firewall actions.
     if cache.len() >= 192 {
@@ -141,13 +144,15 @@ fn start_worker(ctx: egui::Context) -> (SyncSender<ViewRequest>, Receiver<Reply>
     (tx, results)
 }
 type PreviewReply = (u64, Option<fluorite_ipc::preview::ObservedTraffic>);
-fn start_preview_worker(ctx: egui::Context) -> (SyncSender<u64>, Receiver<PreviewReply>) {
+fn start_preview_worker(
+    ctx: egui::Context,
+) -> (SyncSender<(u64, TrafficScope)>, Receiver<PreviewReply>) {
     let (tx, rx) = mpsc::sync_channel(1);
     let (out, results) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
-        while let Ok(generation) = rx.recv() {
+        while let Ok((generation, scope)) = rx.recv() {
             // No history SQL, metadata lookups or app-attribution work on this path.
-            let observed = fluorite_ipc::preview::observed_traffic().ok();
+            let observed = fluorite_ipc::preview::observed_traffic_scoped(scope).ok();
             if out.send((generation, observed)).is_err() {
                 break;
             }
@@ -172,6 +177,7 @@ struct Fluorite {
     settings: Option<SettingsView>,
     page: Page,
     range: Range,
+    scope: TrafficScope,
     selection: AppSelector,
     selected_name: Option<String>,
     search: String,
@@ -182,7 +188,7 @@ struct Fluorite {
     next: Instant,
     requests: Option<SyncSender<ViewRequest>>,
     results: Option<Receiver<Reply>>,
-    preview_requests: Option<SyncSender<u64>>,
+    preview_requests: Option<SyncSender<(u64, TrafficScope)>>,
     preview_results: Option<Receiver<PreviewReply>>,
     preview_waiting: bool,
     preview_next: Instant,
@@ -190,6 +196,7 @@ struct Fluorite {
     snapshot: Option<Snapshot>,
     shift_at: Option<Instant>,
     smooth: bool,
+    show_live_details: bool,
     error: Option<String>,
     demo: bool,
 }
@@ -380,6 +387,7 @@ impl Fluorite {
             app_block: None,
             settings: None,
             range: Range::Live,
+            scope: TrafficScope::Network,
             selection: AppSelector::All,
             selected_name: None,
             search: String::new(),
@@ -398,6 +406,7 @@ impl Fluorite {
             snapshot: demo.then(|| demo_snapshot(Range::Live, &AppSelector::All)),
             shift_at: None,
             smooth: true,
+            show_live_details: false,
             error: None,
             demo,
         }
@@ -434,7 +443,7 @@ impl Fluorite {
             && Instant::now() >= self.preview_next
             && let Some(tx) = &self.preview_requests
         {
-            self.preview_waiting = tx.try_send(self.generation).is_ok();
+            self.preview_waiting = tx.try_send((self.generation, self.scope)).is_ok();
             self.preview_next = Instant::now() + Duration::from_millis(250);
         }
         if let Some(rx) = &self.results {
@@ -470,6 +479,7 @@ impl Fluorite {
                     generation: self.generation,
                     range: self.range,
                     app: self.selection.clone(),
+                    scope: self.scope,
                 };
                 if tx.try_send(r).is_ok() {
                     self.waiting = true;
@@ -565,31 +575,59 @@ impl Fluorite {
                 });
             });
     }
-    fn traffic(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(RichText::new("Traffic overview").size(27.0).strong());
-                ui.label(muted("A clear view of your network, live and over time").size(13.0));
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let fresh = self
-                    .snapshot
-                    .as_ref()
-                    .is_some_and(|s| s.live && s.fetch_time.elapsed() < Duration::from_secs(7));
-                let (badge, color) = if self.demo {
-                    ("DEMO DATA", AMBER)
-                } else if self.error.is_some() {
-                    ("UNAVAILABLE", AMBER)
-                } else if fresh {
-                    ("COLLECTING", MINT)
-                } else {
-                    ("CONNECTING", MUTED)
-                };
-                ui.label(RichText::new(badge).color(color).size(12.0).strong());
-            });
+    fn traffic(&mut self, ui: &mut egui::Ui, body_height: f32) {
+        let content_top = ui.cursor().top();
+        let (badge, color) = if self.demo {
+            ("DEMO DATA", AMBER)
+        } else if self.error.is_some() {
+            ("UNAVAILABLE", AMBER)
+        } else if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.live && s.fetch_time.elapsed() < Duration::from_secs(7))
+        {
+            ("COLLECTING", MINT)
+        } else {
+            ("CONNECTING", MUTED)
+        };
+        let snapshot = self.snapshot.as_ref();
+        let summary = snapshot.map(|s| overview::Summary::from_graph(&s.graph));
+        let fast_live = self.range == Range::Live && self.selection == AppSelector::All;
+        let observed = snapshot.and_then(|s| {
+            if !fast_live {
+                None
+            } else if self.demo {
+                s.provisional.as_ref()
+            } else if s.live && self.error.is_none() {
+                self.observed.as_ref()
+            } else {
+                None
+            }
         });
-        ui.add_space(9.0);
-        ui.horizontal(|ui| {
+        let live = if self.range == Range::Live {
+            snapshot.map(|s| {
+                if let Some(rates) = live_tail::compact_rates(observed, s.end, self.demo) {
+                    (rates.0, rates.1, "observed")
+                } else {
+                    (
+                        latest_rate(&s.graph, true),
+                        latest_rate(&s.graph, false),
+                        "verified",
+                    )
+                }
+            })
+        } else {
+            None
+        };
+        overview::header(
+            ui,
+            summary,
+            self.range,
+            live.as_ref()
+                .map(|(rx, tx, kind)| (rx.as_str(), tx.as_str(), *kind)),
+            (badge, color),
+        );
+        ui.horizontal_wrapped(|ui| {
             ui.label(muted("TIME RANGE").size(11.0).strong());
             for r in Range::ALL {
                 if ui
@@ -603,6 +641,12 @@ impl Fluorite {
                     self.range = r;
                     self.change();
                 }
+            }
+            let mut scope = self.scope;
+            scope_picker(ui, &mut scope, "overview-traffic-scope");
+            if scope != self.scope {
+                self.scope = scope;
+                self.change();
             }
             if ui.button("Recent destinations").clicked() {
                 let view = self.connections.get_or_insert_with(|| {
@@ -624,7 +668,7 @@ impl Fluorite {
         if self.page == Page::Destinations {
             return;
         }
-        ui.add_space(10.0);
+        ui.add_space(3.0);
         if let AppSelector::Path(path) = self.selection.clone() {
             if self.app_block.as_ref().is_none_or(|a| a.path != path) {
                 self.app_block = Some(AppBlockView::new(path.clone(), self.demo));
@@ -643,86 +687,26 @@ impl Fluorite {
         }
         let snapshot = self.snapshot.clone();
         if let Some(s) = snapshot {
-            let total = s.graph.points.iter().fold([0u64; 2], |mut acc, p| {
-                acc[0] = acc[0].saturating_add(p.tx);
-                acc[1] = acc[1].saturating_add(p.rx);
-                acc
-            });
-            let observed = s.graph.points.iter().map(|p| p.observed).sum::<u64>();
-            let complete = s.graph.points.iter().map(|p| p.complete).sum::<u64>();
-            let elapsed = s
-                .graph
-                .step
-                .saturating_mul(s.graph.points.len() as i64)
-                .max(1) as u64;
-            ui.columns(3, |cols| {
-                card(
-                    &mut cols[0],
-                    if self.range == Range::Live {
-                        "DOWNLOAD · LATEST"
-                    } else {
-                        "TOTAL DOWNLOAD"
-                    },
-                    if self.range == Range::Live {
-                        latest_rate(&s.graph, true)
-                    } else {
-                        size(total[1])
-                    },
-                    &if self.range == Range::Live {
-                        format!("{} received in 5 min", size(total[1]))
-                    } else {
-                        format!("Latest bin: {}", latest_rate(&s.graph, true))
-                    },
-                    MINT,
-                );
-                card(
-                    &mut cols[1],
-                    if self.range == Range::Live {
-                        "UPLOAD · LATEST"
-                    } else {
-                        "TOTAL UPLOAD"
-                    },
-                    if self.range == Range::Live {
-                        latest_rate(&s.graph, false)
-                    } else {
-                        size(total[0])
-                    },
-                    &if self.range == Range::Live {
-                        format!("{} sent in 5 min", size(total[0]))
-                    } else {
-                        format!("Latest bin: {}", latest_rate(&s.graph, false))
-                    },
-                    LILAC,
-                );
-                card(
-                    &mut cols[2],
-                    "TOTAL TRANSFERRED",
-                    size(total[0].saturating_add(total[1])),
-                    &format!(
-                        "{:.1}% verified coverage · {}s observed",
-                        100.0 * complete as f64 / elapsed as f64,
-                        observed
-                    ),
-                    if complete == elapsed { TEXT } else { AMBER },
-                );
-            });
-            ui.add_space(8.0);
-            panel().show(ui, |ui| {
+            let summary = overview::Summary::from_graph(&s.graph);
+            let fast_live = self.range == Range::Live && self.selection == AppSelector::All;
+            panel().inner_margin(10.0).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(text("Network activity").strong().size(19.0));
+                    ui.label(text("Network activity").strong().size(19.0))
+                        .on_hover_text(format!("Verified {}-second samples. Missing data is not zero traffic.", s.graph.step));
                     ui.checkbox(&mut self.smooth, "Smooth");
+                    if fast_live {
+                        let toggle = ui.toggle_value(&mut self.show_live_details, "Live details");
+                        toggle.on_hover_text("Show the provisional 250 ms observations separate from verified history.");
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(RichText::new("Upload").color(LILAC));
                         ui.label(RichText::new("Download").color(MINT));
                     });
                 });
-                ui.label(
-                    muted(format!(
-                        "Measured {} second bins · gaps are not zero traffic",
-                        s.graph.step
-                    ))
-                    .size(11.0),
-                );
+                overview::coverage_warning(ui, summary);
+                if self.scope == TrafficScope::Network && summary.observed < summary.elapsed {
+                    ui.label(muted("Earlier traffic may not have a network-only breakdown. Choose All traffic to see older totals.").size(11.0));
+                }
                 let shift = if self.error.is_none() && s.live {
                     self.shift_at.map_or(0.0, |start| {
                         let t = (start.elapsed().as_secs_f32() / 0.28).min(1.0);
@@ -736,7 +720,7 @@ impl Fluorite {
                 };
                 draw_graph(ui, &s.graph, self.smooth, shift);
             });
-            if self.range == Range::Live && self.selection == AppSelector::All {
+            if fast_live && self.show_live_details {
                 ui.add_space(8.0);
                 let observed = if self.demo {
                     s.provisional.as_ref()
@@ -752,16 +736,25 @@ impl Fluorite {
                     RichText::new(format!("Showing last available data · {err}")).color(AMBER),
                 );
             }
-            ui.add_space(14.0);
+            if self.error.is_none()
+                && !self.demo
+                && (!s.live || s.fetch_time.elapsed() >= Duration::from_secs(7))
+            {
+                ui.label(
+                    RichText::new("Showing recorded data while collection is unavailable.")
+                        .color(AMBER)
+                        .size(12.0),
+                );
+            }
+            ui.add_space(4.0);
             let mut chosen = None;
             if self.app_textures.len() > 192 {
                 self.app_textures
                     .retain(|key, _| s.app_meta.contains_key(key));
             }
-            panel().show(ui, |ui| {
+            panel().inner_margin(10.0).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(text("Top applications").size(19.0).strong());
-                    ui.label(muted(format!("{} retained", s.apps.rows.len())).size(11.0));
                     egui::ComboBox::from_id_salt("usage-sort")
                         .selected_text(format!("Sort: {}", self.app_sort.label()))
                         .show_ui(ui, |ui| {
@@ -777,15 +770,18 @@ impl Fluorite {
                         );
                     });
                 });
-                ui.add_space(8.0);
                 egui::ScrollArea::vertical()
-                    .max_height(330.0)
+                    .max_height(overview::apps_height(body_height, ui.cursor().top() - content_top))
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
+                        // Compact desktop rows, while retaining comfortably clickable names.
+                        ui.spacing_mut().interact_size.y = 20.0;
+                        ui.spacing_mut().button_padding.y = 2.0;
                         egui::Grid::new("apps")
                             .num_columns(5)
                             .min_col_width((ui.available_width() - 100.0).max(300.0) / 5.0)
                             .striped(true)
-                            .spacing([16.0, 5.0])
+                            .spacing([16.0, if body_height < 600.0 { 1.0 } else { 3.0 }])
                             .show(ui, |ui| {
                                 ui.label(muted("APPLICATION").size(11.0));
                                 ui.label(RichText::new("DOWNLOAD").size(11.0).color(MINT));
@@ -825,10 +821,10 @@ impl Fluorite {
                                                         egui::TextureOptions::LINEAR,
                                                     )
                                                 });
-                                            ui.image((texture.id(), Vec2::splat(24.0)));
+                                            ui.image((texture.id(), Vec2::splat(20.0)));
                                         } else {
                                             let (r, _) = ui.allocate_exact_size(
-                                                Vec2::splat(24.0),
+                                                Vec2::splat(20.0),
                                                 egui::Sense::hover(),
                                             );
                                             let tint = app_color(&row.key);
@@ -884,7 +880,8 @@ impl Fluorite {
                                     ui.end_row();
                                 }
                                 if s.apps.other != [0; 3] {
-                                    ui.label(muted("Other applications"));
+                                    ui.label(muted("Other applications"))
+                                        .on_hover_text("Measured traffic outside the listed applications. The total includes these bytes.");
                                     ui.label(text(size(s.apps.other[1])));
                                     ui.label(text(size(s.apps.other[0])));
                                     ui.label(text(connections::total_size(s.apps.other)))
@@ -898,26 +895,18 @@ impl Fluorite {
                             });
                     });
             });
-            ui.label(muted(format!("Application breakdown: {} measured · {}s observed, {}s verified. Other retains measured traffic outside the listed apps; search does not change the total.", connections::total_size(s.apps.total), s.apps.observed, s.apps.complete)).size(11.0));
+            if s.apps.complete < summary.complete {
+                ui.label(
+                    RichText::new("Some application history is incomplete.")
+                        .color(AMBER)
+                        .size(11.0),
+                );
+            }
             if let Some((sel, label)) = chosen {
                 self.selection = sel;
                 self.selected_name = Some(label);
                 self.change();
             }
-            ui.add_space(7.0);
-            let raw = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64;
-            let age = raw.saturating_sub(s.end).max(0);
-            let last = if self.demo {
-                "Illustrative data only".to_owned()
-            } else if age < 60 {
-                format!("Latest finalized bin: {age}s ago")
-            } else {
-                format!("Latest finalized bin: {}m ago", age / 60)
-            };
-            ui.label(muted(format!("{last} | Stored locally")).size(12.0));
         } else {
             panel().show(ui, |ui| {
                 ui.add_space(35.0);
@@ -934,11 +923,16 @@ impl Fluorite {
     fn other_page(&mut self, ui: &mut egui::Ui) {
         match self.page {
             Page::Destinations => {
-                self.connections
-                    .get_or_insert_with(|| {
-                        connections::ConnectionsView::new(ui.ctx().clone(), self.demo)
-                    })
-                    .ui(ui);
+                let view = self.connections.get_or_insert_with(|| {
+                    connections::ConnectionsView::new(ui.ctx().clone(), self.demo)
+                });
+                view.set_scope(self.scope);
+                view.ui(ui);
+                let scope = view.scope();
+                if scope != self.scope {
+                    self.scope = scope;
+                    self.change();
+                }
             }
             Page::Firewall => {
                 let demo = self.demo;
@@ -983,6 +977,15 @@ impl Fluorite {
             Page::Traffic => {}
         }
     }
+}
+fn scope_picker(ui: &mut egui::Ui, scope: &mut TrafficScope, id: &'static str) {
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(match scope { TrafficScope::Network => "Network only", TrafficScope::All => "All traffic" })
+        .width(112.0)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(scope, TrafficScope::Network, "Network only (no localhost)");
+            ui.selectable_value(scope, TrafficScope::All, "All traffic (with localhost)");
+        }).response.on_hover_text("Network only excludes explicit localhost/loopback traffic. LAN and VPN traffic are still included.");
 }
 fn panel() -> egui::Frame {
     egui::Frame::new()
@@ -1181,7 +1184,7 @@ fn nice_scale(v: f64) -> f64 {
         .unwrap_or(v)
 }
 fn draw_graph(ui: &mut egui::Ui, graph: &Graph, smooth: bool, shift: f32) {
-    let height = (ui.ctx().content_rect().height() * 0.32).clamp(220.0, 410.0);
+    let height = (ui.ctx().content_rect().height() * 0.32 - 76.0).clamp(128.0, 300.0);
     let (rect, response) = ui.allocate_exact_size(
         Vec2::new(ui.available_width(), height),
         egui::Sense::hover(),
@@ -1356,17 +1359,20 @@ impl eframe::App for Fluorite {
             .inner_margin(16.0)
             .show(ui, |ui| {
                 self.topbar(ui);
-                ui.add_space(14.0);
+                ui.add_space(if self.page == Page::Traffic { 6.0 } else { 14.0 });
+                let body_height = ui.available_height();
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if self.page == Page::Traffic {
-                            self.traffic(ui);
+                            self.traffic(ui, body_height);
                         } else {
                             self.other_page(ui);
                         }
-                        ui.add_space(12.0);
-                        ui.label(muted("fluorite · v0.1 development preview").size(11.0));
+                        if self.page != Page::Traffic {
+                            ui.add_space(12.0);
+                            ui.label(muted("fluorite · v0.1 development preview").size(11.0));
+                        }
                     });
             });
     }

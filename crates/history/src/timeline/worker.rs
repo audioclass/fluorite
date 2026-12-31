@@ -74,6 +74,7 @@ enum ReadRequest {
         start: i64,
         end: i64,
         step: i64,
+        network: bool,
         reply: Reply<AppTotals>,
     },
     Graph {
@@ -81,6 +82,7 @@ enum ReadRequest {
         end: i64,
         step: i64,
         app: Option<AppId>,
+        network: bool,
         reply: Reply<Graph>,
     },
     Status(Reply<[TierStatus; 4]>),
@@ -92,12 +94,22 @@ pub struct Reader {
 }
 impl Reader {
     pub fn app_totals(&self, start: i64, end: i64, step: i64) -> Result<AppTotals> {
+        self.app_totals_scoped(start, end, step, false)
+    }
+    pub fn app_totals_scoped(
+        &self,
+        start: i64,
+        end: i64,
+        step: i64,
+        network: bool,
+    ) -> Result<AppTotals> {
         let (reply, rx) = mpsc::channel();
         self.tx
             .try_send(ReadRequest::AppTotals {
                 start,
                 end,
                 step,
+                network,
                 reply,
             })
             .map_err(|_| io::Error::other("Timeline busy"))?;
@@ -106,6 +118,16 @@ impl Reader {
             .map_err(io::Error::other)?)
     }
     pub fn read_graph(&self, start: i64, end: i64, step: i64, app: Option<AppId>) -> Result<Graph> {
+        self.read_graph_scoped(start, end, step, app, false)
+    }
+    pub fn read_graph_scoped(
+        &self,
+        start: i64,
+        end: i64,
+        step: i64,
+        app: Option<AppId>,
+        network: bool,
+    ) -> Result<Graph> {
         let (reply, rx) = mpsc::channel();
         self.tx
             .try_send(ReadRequest::Graph {
@@ -113,6 +135,7 @@ impl Reader {
                 end,
                 step,
                 app,
+                network,
                 reply,
             })
             .map_err(|_| io::Error::other("Timeline busy"))?;
@@ -136,19 +159,24 @@ fn service_read(db: &mut Timeline, request: ReadRequest) {
             start,
             end,
             step,
+            network,
             reply,
         } => {
-            let _ = reply.send(db.app_totals(start, end, step).map_err(|e| e.to_string()));
+            let _ = reply.send(
+                db.app_totals_scoped(start, end, step, network)
+                    .map_err(|e| e.to_string()),
+            );
         }
         ReadRequest::Graph {
             start,
             end,
             step,
             app,
+            network,
             reply,
         } => {
             let _ = reply.send(
-                db.graph(start, end, step, app.as_ref())
+                db.graph_scoped(start, end, step, app.as_ref(), network)
                     .map_err(|e| e.to_string()),
             );
         }
@@ -544,6 +572,7 @@ mod tests {
             [2; 16],
             10,
             vec![super::super::Second {
+                network_apps: None,
                 at: 9,
                 complete: true,
                 apps: vec![],
@@ -574,6 +603,7 @@ mod tests {
             [2; 16],
             10,
             vec![super::super::Second {
+                network_apps: None,
                 at: 9,
                 complete: true,
                 apps: vec![],
@@ -599,6 +629,7 @@ mod tests {
             [2; 16],
             10,
             vec![super::super::Second {
+                network_apps: None,
                 at: 9,
                 complete: true,
                 apps: vec![],

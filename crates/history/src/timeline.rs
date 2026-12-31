@@ -73,6 +73,9 @@ pub struct Second {
     pub at: i64,
     pub complete: bool,
     pub apps: Vec<AppSecond>,
+    /// None means the source did not classify its traffic (legacy v4).
+    /// Some(empty) means observed traffic was entirely loopback or zero.
+    pub network_apps: Option<Vec<AppSecond>>,
 }
 #[derive(Clone, Debug)]
 pub struct TimelineBatch {
@@ -122,6 +125,31 @@ impl TimelineBatch {
                 total.add(sample)?;
             }
             total.check()?;
+            if let Some(network) = &second.network_apps {
+                // Every scoped sample is a true subset of the same second's
+                // all-traffic application. No synthetic peak subtraction.
+                if network.len() > second.apps.len() {
+                    return Err(err("Invalid network scope row count"));
+                }
+                let source: HashMap<_, _> =
+                    second.apps.iter().map(|a| (a.app.as_str(), a)).collect();
+                let mut seen = HashSet::new();
+                let mut totals = Volume::default();
+                for sample in network {
+                    let Some(all) = source.get(sample.app.as_str()) else {
+                        return Err(err("Network scope app absent from all traffic"));
+                    };
+                    if !seen.insert(sample.app.as_str())
+                        || sample.sent > all.sent
+                        || sample.received > all.received
+                        || sample.events > all.events
+                    {
+                        return Err(err("Invalid network scope subset"));
+                    }
+                    totals.add(sample)?;
+                }
+                totals.check()?;
+            }
         }
         Ok(Self {
             epoch,
@@ -315,6 +343,31 @@ impl Timeline {
             tx.execute_batch("PRAGMA user_version=4;")?;
             tx.commit()?;
         }
+        // Additive v4 extension. The original writer's INSERTs, columns and
+        // user_version stay unchanged. A rollback may record unclassified
+        // seconds, never silently labeling them as filtered. Existing parent
+        // retention and old-binary pruning also cascade to these side rows.
+        conn.execute_batch(
+            "BEGIN IMMEDIATE;
+            CREATE TABLE IF NOT EXISTS network_usage(
+                tier INTEGER NOT NULL CHECK(tier BETWEEN 0 AND 3),
+                bucket INTEGER NOT NULL CHECK(bucket>=0),
+                app INTEGER NOT NULL,
+                tx INTEGER NOT NULL CHECK(tx>=0), rx INTEGER NOT NULL CHECK(rx>=0),
+                events INTEGER NOT NULL CHECK(events>=0),
+                peak_tx INTEGER NOT NULL CHECK(peak_tx>=0), peak_rx INTEGER NOT NULL CHECK(peak_rx>=0),
+                PRIMARY KEY(tier,bucket,app),
+                FOREIGN KEY(tier,bucket,app) REFERENCES usage(tier,bucket,app) ON DELETE CASCADE
+            ) STRICT, WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS network_coverage(
+                tier INTEGER NOT NULL CHECK(tier BETWEEN 0 AND 3),
+                bucket INTEGER NOT NULL CHECK(bucket>=0),
+                observed INTEGER NOT NULL CHECK(observed>0),
+                PRIMARY KEY(tier,bucket),
+                FOREIGN KEY(tier,bucket) REFERENCES coverage(tier,bucket) ON DELETE CASCADE
+            ) STRICT, WITHOUT ROWID;
+            COMMIT;"
+        )?;
         let durable: i64 = conn.query_row(
             "SELECT seconds FROM retention_policy WHERE singleton=1",
             [],
@@ -453,6 +506,9 @@ impl Timeline {
                 ..TierStatus::default()
             };
         }
+        if let Some(first) = batch.seconds.first() {
+            reserve_pages(&tx, self.policy.database_bytes, first.at, &mut status)?;
+        }
         // Intern each distinct key once per batch; fixed-width foreign keys
         // avoid repeating full paths in every graph point.
         tx.execute("DELETE FROM apps WHERE id>1 AND refs=0", [])?;
@@ -467,6 +523,17 @@ impl Timeline {
                 ON CONFLICT(tier,bucket,app) DO UPDATE SET
                 tx=tx+excluded.tx,rx=rx+excluded.rx,events=events+excluded.events,
                 peak_tx=max(peak_tx,excluded.peak_tx),peak_rx=max(peak_rx,excluded.peak_rx)",
+            )?;
+            let mut network_usage = tx.prepare(
+                "INSERT INTO network_usage(tier,bucket,app,tx,rx,events,peak_tx,peak_rx)
+                VALUES(?1,?2,?3,?4,?5,?6,?4,?5)
+                ON CONFLICT(tier,bucket,app) DO UPDATE SET
+                tx=tx+excluded.tx,rx=rx+excluded.rx,events=events+excluded.events,
+                peak_tx=max(peak_tx,excluded.peak_tx),peak_rx=max(peak_rx,excluded.peak_rx)",
+            )?;
+            let mut network_coverage = tx.prepare(
+                "INSERT INTO network_coverage VALUES(?1,?2,1)
+                ON CONFLICT(tier,bucket) DO UPDATE SET observed=observed+1",
             )?;
             let mut pending_health = tx.prepare("INSERT INTO pending_health(at) VALUES(?1)")?;
             let mut coverage = tx.prepare("INSERT INTO coverage VALUES(?1,?2,1,?3)
@@ -540,6 +607,43 @@ impl Timeline {
                         ])?;
                     }
                 }
+                if let Some(samples) = &s.network_apps {
+                    let mut subtotal = Volume::default();
+                    for sample in samples {
+                        subtotal.add(sample)?;
+                        if sample.sent == 0 && sample.received == 0 && sample.events == 0 {
+                            continue;
+                        }
+                        let app = *app_cache.get(sample.app.as_str()).ok_or_else(|| {
+                            err("Network scope references absent all-traffic sample")
+                        })?;
+                        for &(tier, bucket) in &buckets {
+                            network_usage.execute(params![
+                                tier,
+                                bucket,
+                                app,
+                                checked_int(sample.sent)?,
+                                checked_int(sample.received)?,
+                                checked_int(sample.events)?
+                            ])?;
+                        }
+                    }
+                    // A classified zero second still has scope coverage,
+                    // even when no network usage row is needed.
+                    for &(tier, bucket) in &buckets {
+                        network_coverage.execute(params![tier, bucket])?;
+                        if subtotal.tx != 0 || subtotal.rx != 0 || subtotal.events != 0 {
+                            network_usage.execute(params![
+                                tier,
+                                bucket,
+                                0,
+                                checked_int(subtotal.tx)?,
+                                checked_int(subtotal.rx)?,
+                                checked_int(subtotal.events)?
+                            ])?;
+                        }
+                    }
+                }
             }
         }
         let pending: u64 = tx.query_row("SELECT count(*) FROM pending_health", [], |r| r.get(0))?;
@@ -553,6 +657,10 @@ impl Timeline {
                 [tier],
                 |r| r.get(0),
             )?;
+            // Every network_usage row references an existing usage row, so
+            // each scope has the same logical cap; shared physical pressure
+            // is handled before writes with one permanent page-byte limit.
+            let mut evicted = 0;
             if count > self.policy.row_caps[i] {
                 let offset = count - self.policy.row_caps[i] - 1;
                 let boundary: i64 = tx.query_row(
@@ -563,10 +671,11 @@ impl Timeline {
                 let floor = boundary
                     .checked_add(STEPS[i])
                     .ok_or_else(|| err("Timeline cutoff overflow"))?;
-                status[i].capacity_evicted_rows = prune(&tx, tier, floor)?;
+                evicted = prune(&tx, tier, floor)?;
+                status[i].capacity_evicted_rows += evicted;
                 status[i].available_from = floor.max(status[i].available_from);
             }
-            status[i].rows = count - status[i].capacity_evicted_rows;
+            status[i].rows = count - evicted;
         }
         // Numeric identifiers are internal; remove keys that no retained
         // row references. They can be safely interned again by canonical key.
@@ -686,6 +795,16 @@ impl Timeline {
     /// Never blend overlapping tiers or distribute coarse bytes over finer
     /// invented points. The caller may request a coarser graph if needed.
     pub fn graph(&self, start: i64, end: i64, step: i64, app: Option<&AppId>) -> Result<Graph> {
+        self.graph_scoped(start, end, step, app, false)
+    }
+    pub fn graph_scoped(
+        &self,
+        start: i64,
+        end: i64,
+        step: i64,
+        app: Option<&AppId>,
+        network: bool,
+    ) -> Result<Graph> {
         if start < 0
             || end <= start
             || step < 1
@@ -718,10 +837,22 @@ impl Timeline {
                 ..GraphPoint::default()
             })
             .collect::<Vec<_>>();
-        let mut cov = self.conn.prepare(
+        // The original health records are shared by both scopes. When a
+        // coarse bucket mixes classified and legacy observations, the
+        // confirmed classified count is a conservative lower bound:
+        // confirmed(all) - unclassified(all). Exact whenever all observed
+        // seconds are classified or all are confirmed. Rollback health
+        // faults therefore never leave stale scoped completeness.
+        let cov_sql = if network {
+            "SELECT (n.bucket-?2)/?4,SUM(n.observed),
+               SUM(max(0,c.complete-(c.observed-n.observed)))
+             FROM network_coverage n JOIN coverage c USING(tier,bucket)
+             WHERE n.tier=?1 AND n.bucket>=?2 AND n.bucket<?3 GROUP BY 1"
+        } else {
             "SELECT (bucket-?2)/?4,SUM(observed),SUM(complete) FROM coverage
-            WHERE tier=?1 AND bucket>=?2 AND bucket<?3 GROUP BY 1",
-        )?;
+             WHERE tier=?1 AND bucket>=?2 AND bucket<?3 GROUP BY 1"
+        };
+        let mut cov = self.conn.prepare(cov_sql)?;
         let rows = cov.query_map(params![i as i64, start, end, step], |r| {
             Ok((
                 r.get::<_, usize>(0)?,
@@ -747,8 +878,9 @@ impl Timeline {
                 .optional()?,
         };
         if let Some(id) = id {
-            let mut usage=self.conn.prepare("SELECT (bucket-?2)/?4,SUM(tx),SUM(rx),SUM(events),MAX(peak_tx),MAX(peak_rx) FROM usage
-                WHERE tier=?1 AND bucket>=?2 AND bucket<?3 AND app=?5 GROUP BY 1")?;
+            let table = if network { "network_usage" } else { "usage" };
+            let mut usage=self.conn.prepare(&format!("SELECT (bucket-?2)/?4,SUM(tx),SUM(rx),SUM(events),MAX(peak_tx),MAX(peak_rx) FROM {table}
+                WHERE tier=?1 AND bucket>=?2 AND bucket<?3 AND app=?5 GROUP BY 1"))?;
             let rows = usage.query_map(params![i as i64, start, end, step, id], |r| {
                 Ok((
                     r.get::<_, usize>(0)?,
@@ -802,11 +934,20 @@ impl Timeline {
     /// disjoint, with omitted named totals preserved as Other. Bound the
     /// expensive grouping operation so a dashboard cannot stall capture.
     pub fn app_totals(&mut self, start: i64, end: i64, step: i64) -> Result<AppTotals> {
+        self.app_totals_scoped(start, end, step, false)
+    }
+    pub fn app_totals_scoped(
+        &mut self,
+        start: i64,
+        end: i64,
+        step: i64,
+        network: bool,
+    ) -> Result<AppTotals> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
         self.conn
             .progress_handler(1000, Some(move || std::time::Instant::now() >= deadline))?;
         let result = (|| {
-            let graph = self.graph(start, end, step, None)?;
+            let graph = self.graph_scoped(start, end, step, None, network)?;
             let source = STEPS
                 .iter()
                 .position(|x| *x == graph.source_resolution)
@@ -834,7 +975,8 @@ impl Timeline {
                         .ok_or_else(|| err("App rollup overflow"))?;
                 }
             }
-            let mut query=self.conn.prepare("SELECT apps.key,SUM(usage.tx),SUM(usage.rx),SUM(usage.events) FROM usage JOIN apps ON apps.id=usage.app WHERE tier=?1 AND bucket>=?2 AND bucket<?3 AND app>1 GROUP BY app ORDER BY SUM(usage.tx)+SUM(usage.rx) DESC,apps.key LIMIT ?4")?;
+            let table = if network { "network_usage" } else { "usage" };
+            let mut query=self.conn.prepare(&format!("SELECT apps.key,SUM(u.tx),SUM(u.rx),SUM(u.events) FROM {table} u JOIN apps ON apps.id=u.app WHERE tier=?1 AND bucket>=?2 AND bucket<?3 AND app>1 GROUP BY app ORDER BY SUM(u.tx)+SUM(u.rx) DESC,apps.key LIMIT ?4"))?;
             let rows = query.query_map(
                 params![source as i64, start, end, MAX_APP_TOTALS as i64],
                 |r| {
@@ -849,7 +991,7 @@ impl Timeline {
             for row in rows {
                 result.rows.push(row?);
             }
-            let unknown: (u64,u64,u64)=self.conn.query_row("SELECT COALESCE(SUM(tx),0),COALESCE(SUM(rx),0),COALESCE(SUM(events),0) FROM usage WHERE tier=?1 AND bucket>=?2 AND bucket<?3 AND app=1",params![source as i64,start,end],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+            let unknown: (u64,u64,u64)=self.conn.query_row(&format!("SELECT COALESCE(SUM(tx),0),COALESCE(SUM(rx),0),COALESCE(SUM(events),0) FROM {table} WHERE tier=?1 AND bucket>=?2 AND bucket<?3 AND app=1"),params![source as i64,start,end],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
             if unknown != (0, 0, 0) {
                 result.rows.push(AppTotal {
                     key: "@unknown".into(),
@@ -875,6 +1017,83 @@ impl Timeline {
         self.conn.progress_handler(0, None::<fn() -> bool>)?;
         result
     }
+}
+
+/// Keep slack in the shared physical DB before a bounded ingest batch.
+/// SQLite's max_page_count remains the hard limit. Deleting whole older
+/// buckets makes pages reusable without expanding the file or rewriting
+/// surviving data; cascade keeps both scopes aligned. This is independent
+/// of time-based and logical row retention.
+fn reserve_pages(
+    tx: &Transaction<'_>,
+    bytes: u64,
+    first: i64,
+    status: &mut [TierStatus; 4],
+) -> Result<()> {
+    let page_size: u64 = tx.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+    let cap = bytes / page_size;
+    // 16 MiB slack on typical 128 MiB default; larger policies need no
+    // larger reserve since input row count and identity key size are fixed.
+    let reserve = (cap / 8).min(16 * 1024 * 1024 / page_size).max(16);
+    let active = |tx: &Transaction<'_>| -> Result<u64> {
+        let pages: u64 = tx.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+        let free: u64 = tx.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+        pages
+            .checked_sub(free)
+            .ok_or_else(|| err("Invalid SQLite page counters"))
+    };
+    if active(tx)? <= cap.saturating_sub(reserve) {
+        return Ok(());
+    }
+    let target = cap.saturating_sub(reserve.saturating_add(reserve / 8));
+    for _ in 0..64 {
+        if active(tx)? <= target {
+            return Ok(());
+        }
+        // Prefer the largest occupied tier, deleting up to 16k of its
+        // oldest rows. Never advance a floor over the current batch.
+        let mut choice: Option<(u64, usize, i64)> = None;
+        for (i, step) in STEPS.iter().enumerate() {
+            let bound = align(first, *step);
+            if bound <= status[i].available_from {
+                continue;
+            }
+            let count: u64 = tx.query_row(
+                "SELECT row_count FROM tier_state WHERE tier=?1",
+                [i as i64],
+                |r| r.get(0),
+            )?;
+            let boundary: Option<i64> = tx.query_row(
+                "SELECT max(bucket) FROM (SELECT bucket FROM usage
+                WHERE tier=?1 AND bucket<?2 ORDER BY bucket,app LIMIT ?3)",
+                params![i as i64, bound, checked_int((count / 8).clamp(256, 16384))?],
+                |r| r.get(0),
+            )?;
+            let candidate=match boundary {
+                Some(b)=>Some((count,i,b)),
+                None=>tx.query_row("SELECT max(bucket) FROM (SELECT bucket FROM coverage WHERE tier=?1 AND bucket<?2 ORDER BY bucket LIMIT 1024)",
+                    params![i as i64,bound],|r|r.get::<_,Option<i64>>(0))?.map(|b|(0,i,b))
+            };
+            if let Some(c) = candidate
+                && choice.is_none_or(|best| c.0 > best.0)
+            {
+                choice = Some(c);
+            }
+        }
+        let Some((_, i, bucket)) = choice else {
+            break;
+        };
+        let floor = bucket
+            .checked_add(STEPS[i])
+            .ok_or_else(|| err("Timeline cutoff overflow"))?;
+        status[i].capacity_evicted_rows += prune(tx, i as i64, floor)?;
+        status[i].available_from = status[i].available_from.max(floor);
+        tx.execute("DELETE FROM apps WHERE id>1 AND refs=0", [])?;
+    }
+    // A pathological single retained bucket may be impossible to fit. The
+    // hard SQLite limit still prevents an unbounded file, and ingest will
+    // explicitly fail rather than silently discard current bytes.
+    Ok(())
 }
 
 fn prune(tx: &Transaction<'_>, tier: i64, floor: i64) -> Result<u64> {
@@ -937,7 +1156,12 @@ mod tests {
         }
     }
     fn sec(at: i64, complete: bool, apps: Vec<AppSecond>) -> Second {
-        Second { at, complete, apps }
+        Second {
+            at,
+            complete,
+            apps,
+            network_apps: None,
+        }
     }
     fn batch(seq: u64, now: i64, seconds: Vec<Second>) -> TimelineBatch {
         let mut id = [0; 16];
@@ -987,6 +1211,326 @@ mod tests {
         assert_eq!(db.graph(100, 101, 1, None).unwrap().points[0].sent, 5765);
     }
 
+    fn classified(at: i64, complete: bool, a: Vec<AppSecond>, network: Vec<AppSecond>) -> Second {
+        Second {
+            at,
+            complete,
+            apps: a,
+            network_apps: Some(network),
+        }
+    }
+    #[test]
+    fn classified_scope_legacy_zeros_and_independent_directional_peaks() {
+        let p = Scratch::new();
+        let mut db = setup(&p, Policy::default());
+        let a = app("scope-a");
+        let b = app("scope-b");
+        db.write(&batch(
+            1,
+            3660,
+            vec![
+                sec(3600, true, vec![obs(a.clone(), 300)]), // pre-scope unknown, not zero
+                classified(
+                    3601,
+                    true,
+                    vec![obs(a.clone(), 120), obs(b.clone(), 100)],
+                    vec![obs(a.clone(), 10)],
+                ),
+                classified(
+                    3602,
+                    true,
+                    vec![obs(a.clone(), 80), obs(b.clone(), 20)],
+                    vec![obs(a.clone(), 70), obs(b.clone(), 20)],
+                ),
+                classified(3603, true, vec![obs(b.clone(), 160)], vec![]), // loopback-only
+                classified(3604, true, vec![], vec![]),                    // actual idle
+                classified(
+                    3606,
+                    false,
+                    vec![obs(AppId::unknown(), 7)],
+                    vec![obs(AppId::unknown(), 7)],
+                ),
+            ],
+        ))
+        .unwrap();
+        for step in [1, 5, 60, 3600] {
+            let all = db.graph(3600, 7200, step, None).unwrap();
+            let net = db.graph_scoped(3600, 7200, step, None, true).unwrap();
+            assert_eq!((total(&all), peak(&all)), (787, 300));
+            // max network second occurs at t=3602, not at all peak; don't
+            // subtract independent all/loopback peaks.
+            assert_eq!((total(&net), peak(&net)), (107, 90));
+            assert_eq!(
+                net.points.iter().map(|p| p.observed_seconds).sum::<u64>(),
+                5
+            );
+            assert_eq!(
+                net.points.iter().map(|p| p.complete_seconds).sum::<u64>(),
+                4
+            );
+        }
+        let points = db.graph_scoped(3600, 3607, 1, None, true).unwrap().points;
+        assert_eq!((points[0].sent, points[0].observed_seconds), (0, 0));
+        assert_eq!((points[3].sent, points[3].complete_seconds), (0, 1));
+        assert_eq!((points[4].sent, points[4].complete_seconds), (0, 1));
+        assert_eq!((points[5].sent, points[5].observed_seconds), (0, 0));
+        assert_eq!((points[6].sent, points[6].complete_seconds), (7, 0));
+        let app_a = db.graph_scoped(3600, 3660, 60, Some(&a), true).unwrap();
+        assert_eq!((total(&app_a), peak(&app_a)), (80, 70));
+        let apps = db.app_totals_scoped(3600, 3660, 60, true).unwrap();
+        assert_eq!(apps.total, [107, 107, 4]);
+        assert_eq!(apps.other, [0, 0, 0]);
+        assert_eq!(apps.observed, 5);
+        assert!(apps.rows.iter().any(|r| r.key == "@unknown" && r.sent == 7));
+        db.finish_epoch([1; 16]).unwrap();
+        drop(db);
+        let db = Timeline::open(&p.file(), Policy::default()).unwrap();
+        assert_eq!(
+            total(&db.graph_scoped(3600, 3660, 60, None, true).unwrap()),
+            107
+        );
+        assert_eq!(total(&db.graph(3600, 3660, 60, None).unwrap()), 787);
+    }
+    #[test]
+    fn v4_extension_reopen_and_legacy_sql_are_compatible() {
+        let p = Scratch::new();
+        let mut db = setup(&p, Policy::default());
+        db.write(&batch(
+            1,
+            3601,
+            vec![sec(3600, true, vec![obs(app("legacy"), 50)])],
+        ))
+        .unwrap();
+        db.finish_epoch([1; 16]).unwrap();
+        // Recreate exact pre-extension schema in the synthetic test only.
+        db.conn
+            .execute_batch("DROP TABLE network_usage;DROP TABLE network_coverage;")
+            .unwrap();
+        drop(db);
+        let mut db = Timeline::open(&p.file(), Policy::default()).unwrap();
+        assert_eq!(
+            db.conn
+                .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            4
+        );
+        assert_eq!(total(&db.graph(3600, 3601, 1, None).unwrap()), 50);
+        assert_eq!(
+            db.graph_scoped(3600, 3601, 1, None, true).unwrap().points[0].observed_seconds,
+            0
+        );
+        db.begin_epoch([1; 16], false).unwrap();
+        let a = app("legacy");
+        db.write(&batch(
+            2,
+            3602,
+            vec![classified(
+                3601,
+                true,
+                vec![obs(a.clone(), 30)],
+                vec![obs(a, 10)],
+            )],
+        ))
+        .unwrap();
+        db.finish_epoch([1; 16]).unwrap();
+        drop(db);
+
+        // Simulate rollback with the original v4 INSERT/UPSERT shape and
+        // PRAGMA settings. No network side data is synthesized. Old readers
+        // continue to see all usage and old prunes cascade safely.
+        let old = Connection::open(p.file()).unwrap();
+        old.execute_batch("PRAGMA trusted_schema=OFF;PRAGMA foreign_keys=ON;
+            BEGIN IMMEDIATE;
+            INSERT INTO coverage VALUES(0,3602,1,1);
+            INSERT INTO coverage VALUES(1,3600,1,1) ON CONFLICT(tier,bucket) DO UPDATE SET observed=observed+1,complete=complete+excluded.complete;
+            INSERT INTO usage VALUES(0,3602,0,25,25,1,25,25);
+            INSERT INTO usage VALUES(1,3600,0,25,25,1,25,25) ON CONFLICT(tier,bucket,app) DO UPDATE SET tx=tx+excluded.tx,rx=rx+excluded.rx,events=events+excluded.events,peak_tx=max(peak_tx,excluded.peak_tx),peak_rx=max(peak_rx,excluded.peak_rx);
+            UPDATE timeline_state SET last_second=3602;
+            DELETE FROM usage WHERE tier=0 AND bucket<3602;
+            DELETE FROM coverage WHERE tier=0 AND bucket<3602;
+            UPDATE tier_state SET floor=max(floor,3602) WHERE tier=0;
+            COMMIT;").unwrap();
+        assert_eq!(
+            old.query_row(
+                "SELECT sum(tx) FROM usage WHERE tier=1 AND app=0",
+                [],
+                |r| r.get::<_, u64>(0)
+            )
+            .unwrap(),
+            105
+        );
+        drop(old);
+        let db = Timeline::open(&p.file(), Policy::default()).unwrap();
+        let g = db.graph_scoped(3600, 3605, 5, None, true).unwrap();
+        assert_eq!(
+            (
+                total(&g),
+                g.points[0].observed_seconds,
+                g.points[0].complete_seconds
+            ),
+            (10, 1, 1)
+        );
+        assert!(db.graph_scoped(3601, 3603, 1, None, true).is_err());
+        let g = db.graph_scoped(3602, 3603, 1, None, true).unwrap();
+        assert_eq!(g.points[0].observed_seconds, 0);
+        assert_eq!(
+            db.conn
+                .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
+                    .get::<_, u64>(
+                    0
+                ))
+                .unwrap(),
+            0
+        );
+    }
+    #[test]
+    fn classified_health_confirmation_gap_and_scope_subset_validation() {
+        use health::{Gap, Reason};
+        let p = Scratch::new();
+        let mut db = setup(&p, Policy::default());
+        let a = app("scoped-health");
+        let bad = classified(3600, true, vec![obs(a.clone(), 2)], vec![obs(a.clone(), 3)]);
+        assert!(TimelineBatch::new([1; 16], 1, [9; 16], 3601, vec![bad]).is_err());
+        let b = batch(
+            1,
+            3603,
+            vec![
+                sec(3600, true, vec![]),
+                classified(
+                    3601,
+                    true,
+                    vec![obs(a.clone(), 75)],
+                    vec![obs(a.clone(), 20)],
+                ),
+                classified(3602, true, vec![], vec![]),
+            ],
+        )
+        .provisional();
+        db.write(&b).unwrap();
+        let g = db.graph_scoped(3600, 3605, 5, None, true).unwrap();
+        assert_eq!(
+            (g.points[0].observed_seconds, g.points[0].complete_seconds),
+            (2, 0)
+        );
+        db.confirm_health([1; 16], 3603).unwrap();
+        assert_eq!(
+            db.graph_scoped(3600, 3605, 5, None, true).unwrap().points[0].complete_seconds,
+            2
+        );
+        db.record_gap(
+            [1; 16],
+            Gap {
+                token: [3; 16],
+                reason: Reason::LateEvent,
+                start: 3601,
+                end: 3602,
+                dropped_events: 1,
+                dropped_sent: 1,
+                dropped_received: 0,
+            },
+        )
+        .unwrap();
+        let g = db.graph_scoped(3600, 3605, 5, None, true).unwrap();
+        assert_eq!((total(&g), g.points[0].complete_seconds), (20, 1));
+        let g = db.graph_scoped(3600, 3603, 1, None, true).unwrap();
+        assert_eq!((g.points[1].sent, g.points[1].complete_seconds), (20, 0));
+    }
+    #[test]
+    fn scoped_rows_follow_age_capacity_and_legacy_parent_prunes() {
+        let p = Scratch::new();
+        let policy = Policy {
+            row_caps: [3, 100, 100, 100],
+            ..Policy::default()
+        };
+        let mut db = setup(&p, policy);
+        let a = app("a");
+        let b = app("b");
+        db.write(&batch(
+            1,
+            3602,
+            vec![
+                classified(3600, true, vec![obs(a.clone(), 20)], vec![obs(a, 10)]),
+                classified(3601, true, vec![obs(b.clone(), 30)], vec![obs(b, 5)]),
+            ],
+        ))
+        .unwrap();
+        assert!(db.graph_scoped(3600, 3602, 1, None, true).is_err());
+        assert_eq!(
+            total(&db.graph_scoped(3601, 3602, 1, None, true).unwrap()),
+            5
+        );
+        assert_eq!(
+            total(&db.graph_scoped(3600, 3605, 5, None, true).unwrap()),
+            15
+        );
+        db.change_retention(3600, 10800).unwrap();
+        let count = db
+            .conn
+            .query_row("SELECT count(*) FROM network_usage", [], |r| {
+                r.get::<_, u64>(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0);
+        assert_eq!(
+            db.conn
+                .query_row("SELECT count(*) FROM network_coverage", [], |r| r
+                    .get::<_, u64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.conn
+                .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
+                    .get::<_, u64>(
+                    0
+                ))
+                .unwrap(),
+            0
+        );
+    }
+    #[test]
+    fn shared_page_pressure_reclaims_old_scoped_and_all_rows_without_stalling() {
+        let p = Scratch::new();
+        let policy = Policy {
+            database_bytes: 2 * 1024 * 1024,
+            ..Policy::default()
+        };
+        let mut db = setup(&p, policy);
+        let keys = (0..24)
+            .map(|i| app(&format!("synthetic-{i:03}")))
+            .collect::<Vec<_>>();
+        let mut pruned = 0;
+        for seq in 1..=120 {
+            let at = 3600 + (seq as i64 - 1) * 40;
+            let seconds = (at..at + 40)
+                .map(|at| {
+                    let samples = keys.iter().map(|a| obs(a.clone(), 1)).collect::<Vec<_>>();
+                    classified(at, true, samples.clone(), samples)
+                })
+                .collect::<Vec<_>>();
+            let TimelineCommit::Applied { tiers, .. } =
+                db.write(&batch(seq, at + 40, seconds)).unwrap()
+            else {
+                panic!("unexpected receipt")
+            };
+            pruned += tiers.iter().map(|t| t.capacity_evicted_rows).sum::<u64>();
+            let all = db.graph(at + 39, at + 40, 1, None).unwrap();
+            let net = db.graph_scoped(at + 39, at + 40, 1, None, true).unwrap();
+            assert_eq!((total(&all), total(&net)), (24, 24));
+        }
+        assert!(pruned > 0);
+        assert!(db.checkpoint().unwrap());
+        assert!(std::fs::metadata(p.file()).unwrap().len() <= policy.database_bytes);
+        assert_eq!(
+            db.conn
+                .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
+                    .get::<_, u64>(
+                    0
+                ))
+                .unwrap(),
+            0
+        );
+    }
     #[test]
     fn exact_zoom_totals_peaks_and_missing_vs_zero() {
         let p = Scratch::new();

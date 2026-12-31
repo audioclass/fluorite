@@ -19,19 +19,23 @@ pub enum Request {
     LiveWindow,
     LiveState,
     ObservedTraffic,
+    ObservedNetwork,
     Apps {
         start: i64,
         end: i64,
         step: i64,
+        network: bool,
     },
     Peers {
         app: Option<AppId>,
+        network: bool,
     },
     Graph {
         start: i64,
         end: i64,
         step: i64,
         app: Option<AppId>,
+        network: bool,
     },
 }
 
@@ -66,7 +70,8 @@ pub fn parse(kind: u8, body: &[u8]) -> io::Result<Request> {
         (4, []) => Ok(Request::LiveWindow),
         (5, []) => Ok(Request::LiveState),
         (fluorite_ipc::preview::OP, []) => Ok(Request::ObservedTraffic),
-        (6, bytes) if bytes.len() == 24 => {
+        (fluorite_ipc::preview::NETWORK_OP, []) => Ok(Request::ObservedNetwork),
+        (6 | fluorite_ipc::model::APPS_NETWORK_OP, bytes) if bytes.len() == 24 => {
             let mut g = body.to_vec();
             g.push(0);
             match parse(2, &g)? {
@@ -75,14 +80,27 @@ pub fn parse(kind: u8, body: &[u8]) -> io::Result<Request> {
                     end,
                     step,
                     app: None,
-                } => Ok(Request::Apps { start, end, step }),
+                    ..
+                } => Ok(Request::Apps {
+                    start,
+                    end,
+                    step,
+                    network: kind == fluorite_ipc::model::APPS_NETWORK_OP,
+                }),
                 _ => Err(invalid()),
             }
         }
-        (3, [selector_kind, bytes @ ..]) if body.len() <= REQUEST_MAX => Ok(Request::Peers {
-            app: selector(*selector_kind, bytes)?,
-        }),
-        (2, [_, ..]) if (25..=REQUEST_MAX).contains(&body.len()) => {
+        (3 | fluorite_ipc::model::PEERS_NETWORK_OP, [selector_kind, bytes @ ..])
+            if body.len() <= REQUEST_MAX =>
+        {
+            Ok(Request::Peers {
+                app: selector(*selector_kind, bytes)?,
+                network: kind == fluorite_ipc::model::PEERS_NETWORK_OP,
+            })
+        }
+        (2 | fluorite_ipc::model::GRAPH_NETWORK_OP, [_, ..])
+            if (25..=REQUEST_MAX).contains(&body.len()) =>
+        {
             let int = |at| i64::from_le_bytes(body[at..at + 8].try_into().unwrap());
             let (start, end, step) = (int(0), int(8), int(16));
             if start < 0
@@ -101,6 +119,7 @@ pub fn parse(kind: u8, body: &[u8]) -> io::Result<Request> {
                 end,
                 step,
                 app,
+                network: kind == fluorite_ipc::model::GRAPH_NETWORK_OP,
             })
         }
         _ => Err(invalid()),
@@ -160,18 +179,19 @@ fn peer_body(
     worker: &Reader,
     recent: &crate::destination::Recent,
     app: Option<AppId>,
+    network: bool,
 ) -> io::Result<Vec<u8>> {
     use crate::attribution::Totals;
     let selected = app
         .as_ref()
         .map(|id| id.as_str().strip_prefix("app:").unwrap_or(id.as_str()));
-    let d = recent.detail(selected);
+    let d = recent.detail_scoped(selected, network);
     if d.end <= d.start {
         return Err(invalid());
     }
     let all_apps = selected.is_none();
     let g = worker
-        .read_graph(d.start, d.end, 1, app)
+        .read_graph_scoped(d.start, d.end, 1, app, network)
         .map_err(|_| invalid())?;
     let mut total = Totals::default();
     let mut observed = 0;
@@ -265,10 +285,18 @@ pub fn dispatch(
 ) -> io::Result<Vec<u8>> {
     let result: fluorite_history::Result<Vec<u8>> = match req {
         Request::Status => worker.read_status().map(status_body),
-        Request::RetentionGet | Request::RetentionSet { .. } | Request::ObservedTraffic => {
-            Err(invalid().into())
-        }
-        Request::Apps { start, end, step } => worker.app_totals(start, end, step).map(app_body),
+        Request::RetentionGet
+        | Request::RetentionSet { .. }
+        | Request::ObservedTraffic
+        | Request::ObservedNetwork => Err(invalid().into()),
+        Request::Apps {
+            start,
+            end,
+            step,
+            network,
+        } => worker
+            .app_totals_scoped(start, end, step, network)
+            .map(app_body),
         Request::LiveState => {
             let state = if recent.is_some() {
                 1
@@ -287,15 +315,18 @@ pub fn dispatch(
                 [start.to_le_bytes(), end.to_le_bytes()].concat()
             })
             .ok_or_else(|| invalid().into()),
-        Request::Peers { app } => recent
+        Request::Peers { app, network } => recent
             .ok_or_else(|| invalid().into())
-            .and_then(|r| peer_body(worker, r, app).map_err(Into::into)),
+            .and_then(|r| peer_body(worker, r, app, network).map_err(Into::into)),
         Request::Graph {
             start,
             end,
             step,
             app,
-        } => worker.read_graph(start, end, step, app).map(graph_body),
+            network,
+        } => worker
+            .read_graph_scoped(start, end, step, app, network)
+            .map(graph_body),
     };
     match result {
         Ok(body) => frame(0, &body, RESPONSE_MAX),
@@ -380,6 +411,42 @@ mod tests {
         }
         b.push(app);
         b
+    }
+    #[test]
+    fn new_scope_ops_use_legacy_validated_shapes_and_reject_bad_selectors() {
+        use fluorite_ipc::model::{APPS_NETWORK_OP, GRAPH_NETWORK_OP, PEERS_NETWORK_OP};
+        let req = graph(0, 30, 5, 0);
+        assert!(matches!(
+            parse(GRAPH_NETWORK_OP, &req).unwrap(),
+            Request::Graph { network: true, .. }
+        ));
+        assert!(matches!(
+            parse(2, &req).unwrap(),
+            Request::Graph { network: false, .. }
+        ));
+        assert!(matches!(
+            parse(APPS_NETWORK_OP, &req[..24]).unwrap(),
+            Request::Apps { network: true, .. }
+        ));
+        assert!(matches!(
+            parse(6, &req[..24]).unwrap(),
+            Request::Apps { network: false, .. }
+        ));
+        assert_eq!(
+            parse(PEERS_NETWORK_OP, &[0]).unwrap(),
+            Request::Peers {
+                app: None,
+                network: true
+            }
+        );
+        assert!(parse(PEERS_NETWORK_OP, &[0, 0]).is_err());
+        assert!(parse(GRAPH_NETWORK_OP, &graph(1, 31, 5, 0)).is_err());
+        assert!(parse(APPS_NETWORK_OP, &req[..23]).is_err());
+        assert_eq!(
+            parse(fluorite_ipc::preview::NETWORK_OP, &[]).unwrap(),
+            Request::ObservedNetwork
+        );
+        assert!(parse(fluorite_ipc::preview::NETWORK_OP, &[0]).is_err());
     }
     #[test]
     fn validate_ranges_and_app_selector() {

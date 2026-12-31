@@ -12,13 +12,18 @@ pub const MAX_AGE: Duration = Duration::from_millis(1500);
 struct Bucket {
     start_ms: i64,
     totals: Totals,
+    network: Totals,
 }
 #[derive(Default)]
 pub struct Ring {
     bins: [Option<Bucket>; MAX_BINS],
 }
 impl Ring {
+    #[cfg(test)]
     pub fn observe(&mut self, at_ms: i64, n: Network) {
+        self.observe_scoped(at_ms, n, true)
+    }
+    pub fn observe_scoped(&mut self, at_ms: i64, n: Network, network: bool) {
         if at_ms < 0 {
             return;
         }
@@ -32,14 +37,19 @@ impl Ring {
         let b = slot.get_or_insert(Bucket {
             start_ms,
             totals: Totals::default(),
+            network: Totals::default(),
         });
         if b.start_ms != start_ms {
             *b = Bucket {
                 start_ms,
                 totals: Totals::default(),
+                network: Totals::default(),
             };
         }
         b.totals.add(n);
+        if network {
+            b.network.add(n);
+        }
     }
     pub fn snapshot(&self, as_of_ms: i64) -> Snapshot {
         let latest = as_of_ms - as_of_ms.rem_euclid(BIN_MS);
@@ -66,6 +76,9 @@ pub struct Snapshot {
 }
 impl Snapshot {
     pub fn body(&self, verified_end: Option<i64>) -> io::Result<Vec<u8>> {
+        self.body_scoped(verified_end, false)
+    }
+    pub fn body_scoped(&self, verified_end: Option<i64>, network: bool) -> io::Result<Vec<u8>> {
         if self.copied.elapsed() > MAX_AGE || self.as_of_ms < 0 {
             return Err(io::Error::other("Observed traffic unavailable"));
         }
@@ -76,14 +89,19 @@ impl Snapshot {
                 .ok_or_else(|| io::Error::other("Observed traffic boundary unavailable"))?,
             None => -1,
         };
-        let included = self.bins.iter().filter(|b| b.start_ms >= verified);
+        let included = self
+            .bins
+            .iter()
+            .filter(|b| b.start_ms >= verified && (!network || b.network.events != 0));
+
         let mut out = Vec::with_capacity(20 + self.bins.len() * 32);
         out.extend(self.as_of_ms.to_le_bytes());
         out.extend(verified.to_le_bytes());
         out.extend((included.clone().count() as u32).to_le_bytes());
         for b in included {
             out.extend(b.start_ms.to_le_bytes());
-            for v in [b.totals.sent, b.totals.received, b.totals.events] {
+            let totals = if network { b.network } else { b.totals };
+            for v in [totals.sent, totals.received, totals.events] {
                 out.extend(v.to_le_bytes());
             }
         }
@@ -101,6 +119,24 @@ mod tests {
             direction,
             bytes,
         }
+    }
+    #[test]
+    fn scoped_quarter_bins_exclude_loopback_without_fake_zero() {
+        let mut r = Ring::default();
+        r.observe_scoped(1000, n(Direction::Send, 9), false);
+        r.observe_scoped(1250, n(Direction::Send, 4), true);
+        r.observe_scoped(1260, n(Direction::Send, 17), false);
+        r.observe_scoped(1500, n(Direction::Receive, 6), true);
+        let snap = r.snapshot(1600);
+        let net = fluorite_ipc::preview::decode(&snap.body_scoped(Some(1), true).unwrap()).unwrap();
+        let all = fluorite_ipc::preview::decode(&snap.body(Some(1)).unwrap()).unwrap();
+        assert_eq!(all.bins.len(), 3);
+        assert_eq!(net.bins.len(), 2);
+        assert_eq!(
+            (net.bins[0].start_ms, net.bins[0].tx, net.bins[0].events),
+            (1250, 4, 1)
+        );
+        assert_eq!(net.bins[1].rx, 6);
     }
     #[test]
     fn event_time_sparse_reorder_and_verified_clip() {

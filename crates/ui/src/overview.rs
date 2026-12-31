@@ -1,0 +1,414 @@
+use super::*;
+
+/// Counts are always taken from the finalized graph, even when the displayed
+/// current speed is an explicitly provisional live observation.
+#[derive(Clone, Copy, Debug)]
+pub struct Summary {
+    pub tx: u64,
+    pub rx: u64,
+    pub observed: u64,
+    pub complete: u64,
+    pub elapsed: u64,
+}
+
+impl Summary {
+    pub fn from_graph(graph: &Graph) -> Self {
+        let mut totals = Self {
+            tx: 0,
+            rx: 0,
+            observed: 0,
+            complete: 0,
+            elapsed: graph.step.saturating_mul(graph.points.len() as i64).max(1) as u64,
+        };
+        for p in &graph.points {
+            totals.tx = totals.tx.saturating_add(p.tx);
+            totals.rx = totals.rx.saturating_add(p.rx);
+            totals.observed = totals.observed.saturating_add(p.observed);
+            totals.complete = totals.complete.saturating_add(p.complete);
+        }
+        totals
+    }
+
+    fn total(self) -> u64 {
+        self.tx.saturating_add(self.rx)
+    }
+
+    fn download_fraction(self) -> Option<f32> {
+        let total = u128::from(self.rx) + u128::from(self.tx);
+        (self.observed > 0 && total > 0).then(|| (self.rx as f64 / total as f64) as f32)
+    }
+
+    fn coverage_note(self) -> Option<String> {
+        if self.observed == 0 {
+            return Some("No history for this range".into());
+        }
+        (self.complete < self.elapsed).then(|| {
+            let coverage = 100.0 * self.complete as f64 / self.elapsed as f64;
+            if coverage >= 99.95 {
+                "Partial history · nearly complete".to_owned()
+            } else {
+                format!("Partial history · {coverage:.1}% verified")
+            }
+        })
+    }
+}
+
+fn label_in(ui: &mut egui::Ui, rect: egui::Rect, value: RichText) -> egui::Response {
+    ui.place(
+        rect,
+        egui::Label::new(value).wrap_mode(egui::TextWrapMode::Truncate),
+    )
+}
+
+fn metric(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    label: &str,
+    value: &str,
+    note: Option<&str>,
+    color: Color32,
+) {
+    let line = |top, bottom| {
+        egui::Rect::from_min_max(
+            egui::pos2(rect.left(), rect.top() + top),
+            egui::pos2(rect.right(), rect.top() + bottom),
+        )
+    };
+    label_in(
+        ui,
+        line(2.0, 16.0),
+        RichText::new(label).size(10.0).strong().color(color),
+    );
+    label_in(ui, line(17.0, 38.0), text(value).size(19.0).strong());
+    if let Some(note) = note {
+        label_in(ui, line(40.0, 54.0), muted(note).size(10.5)).on_hover_text(
+            if note.ends_with("observed") {
+                "Provisional rate from delivered events in the latest 250 ms observation. Not added to verified history."
+            } else {
+                "Rate from the last verified history bin."
+            },
+        );
+    }
+}
+
+const SUMMARY_HEIGHT: f32 = 64.0;
+
+/// A single summary widget, with exact period totals and a split bar. In live
+/// mode the small rate captions distinguish observed and verified values.
+/// Position labels within this compact block instead of letting nested
+/// auto-sizing columns inflate the height of the whole heading.
+fn summary_card(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    summary: Option<Summary>,
+    range: Range,
+    rates: Option<(&str, &str, &str)>,
+) {
+    let painter = ui.painter_at(rect);
+    painter.rect(
+        rect,
+        8.0,
+        PANEL,
+        Stroke::new(1.0, BORDER),
+        egui::StrokeKind::Inside,
+    );
+    let summary = summary.filter(|s| s.observed > 0);
+    let (down, up, total) = summary.map_or_else(
+        || ("—".into(), "—".into(), "—".into()),
+        |s| (size(s.rx), size(s.tx), size(s.total())),
+    );
+    let (rx_note, tx_note) = rates.map_or((None, None), |(rx, tx, label)| {
+        (
+            (rx != "Unavailable").then(|| format!("{rx} {label}")),
+            (tx != "Unavailable").then(|| format!("{tx} {label}")),
+        )
+    });
+    let metrics = rect.shrink2(Vec2::new(7.0, 2.0));
+    let cell = |index: usize| {
+        let width = metrics.width() / 3.0;
+        egui::Rect::from_min_size(
+            egui::pos2(metrics.left() + index as f32 * width, metrics.top()),
+            Vec2::new(width, metrics.height()),
+        )
+    };
+    metric(ui, cell(0), "↓ DOWNLOAD", &down, rx_note.as_deref(), MINT);
+    metric(ui, cell(1), "↑ UPLOAD", &up, tx_note.as_deref(), LILAC);
+    metric(
+        ui,
+        cell(2),
+        &format!("TOTAL · {}", range.label()),
+        &total,
+        None,
+        MUTED,
+    );
+    let track = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 12.0, rect.bottom() - 7.0),
+        egui::pos2(rect.right() - 12.0, rect.bottom() - 3.0),
+    );
+    painter.rect_filled(track, 2.0, ELEVATED);
+    if let Some(s) = summary
+        && let Some(ratio) = s.download_fraction()
+    {
+        painter.rect_filled(track, 2.0, LILAC);
+        if ratio > 0.0 {
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    track.min,
+                    egui::pos2(track.left() + ratio * track.width(), track.bottom()),
+                ),
+                2.0,
+                MINT,
+            );
+        }
+        ui.interact(
+            track,
+            ui.scope_id().with("summary-split"),
+            egui::Sense::hover(),
+        )
+        .on_hover_text(format!(
+            "Download {:.1}% · Upload {:.1}% of measured period traffic",
+            ratio * 100.0,
+            (1.0 - ratio) * 100.0
+        ));
+    }
+}
+
+fn status(ui: &mut egui::Ui, rect: egui::Rect, label: &str, color: Color32) {
+    ui.painter()
+        .circle_filled(egui::pos2(rect.left() + 8.0, rect.center().y), 3.0, color);
+    label_in(
+        ui,
+        rect.with_min_x(rect.left() + 14.0),
+        RichText::new(label).color(color).size(11.0).strong(),
+    );
+}
+
+/// Keep the main heading, compact traffic card, and collection state on a
+/// single row when space permits. At a narrow window wrap the card rather
+/// than allowing any of the metrics to push the status off the screen.
+pub fn header(
+    ui: &mut egui::Ui,
+    summary: Option<Summary>,
+    range: Range,
+    rates: Option<(&str, &str, &str)>,
+    badge: (&str, Color32),
+) {
+    let width = ui.available_width();
+    if width >= 720.0 {
+        let (row, _) =
+            ui.allocate_exact_size(Vec2::new(width, SUMMARY_HEIGHT), egui::Sense::hover());
+        let title_rect = row.with_max_x(row.left() + 198.0);
+        let status_rect = row.with_min_x(row.right() - 112.0);
+        label_in(
+            ui,
+            title_rect,
+            RichText::new("Traffic overview").size(27.0).strong(),
+        );
+        status(ui, status_rect, badge.0, badge.1);
+        let open_width = status_rect.left() - title_rect.right();
+        let card_width = (open_width - 24.0).min(510.0);
+        let card = egui::Rect::from_center_size(
+            egui::pos2(title_rect.right() + open_width / 2.0, row.center().y),
+            Vec2::new(card_width, SUMMARY_HEIGHT),
+        );
+        summary_card(ui, card, summary, range, rates);
+    } else {
+        let (title_row, _) = ui.allocate_exact_size(Vec2::new(width, 29.0), egui::Sense::hover());
+        label_in(
+            ui,
+            title_row.with_max_x(title_row.left() + 198.0),
+            RichText::new("Traffic overview").size(24.0).strong(),
+        );
+        status(
+            ui,
+            title_row.with_min_x(title_row.right() - 112.0),
+            badge.0,
+            badge.1,
+        );
+        let (card, _) =
+            ui.allocate_exact_size(Vec2::new(width, SUMMARY_HEIGHT), egui::Sense::hover());
+        summary_card(ui, card, summary, range, rates);
+    }
+}
+
+pub fn coverage_warning(ui: &mut egui::Ui, summary: Summary) {
+    if let Some(note) = summary.coverage_note() {
+        ui.label(RichText::new(note).color(AMBER).size(11.0))
+            .on_hover_text(format!(
+                "{} of {} seconds verified; {} seconds observed. Missing data is not zero traffic.",
+                summary.complete, summary.elapsed, summary.observed
+            ));
+    }
+}
+
+/// Use all remaining body height, with a readable minimum for very short
+/// windows. Used space is relative to the body's start so scrolling the
+/// outer pane can't cause the inner list to grow or shrink unexpectedly.
+pub fn apps_height(body_height: f32, used_height: f32) -> f32 {
+    (body_height - used_height - 24.0).clamp(172.0, body_height.max(172.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn totals_and_ratio_remain_exact_with_partial_coverage() {
+        let graph = Graph {
+            step: 1,
+            resolution: 1,
+            points: vec![
+                Point {
+                    tx: 10,
+                    rx: 90,
+                    observed: 1,
+                    complete: 1,
+                    ..Default::default()
+                },
+                Point {
+                    tx: 5,
+                    rx: 45,
+                    observed: 1,
+                    ..Default::default()
+                },
+                Point::default(),
+            ],
+        };
+        let s = Summary::from_graph(&graph);
+        assert_eq!((s.tx, s.rx, s.total()), (15, 135, 150));
+        assert_eq!((s.complete, s.observed, s.elapsed), (1, 2, 3));
+        assert_eq!(s.download_fraction(), Some(0.9));
+        assert_eq!(
+            s.coverage_note().as_deref(),
+            Some("Partial history · 33.3% verified")
+        );
+        assert_eq!(Summary { tx: 0, rx: 0, ..s }.download_fraction(), None);
+        assert!(Summary { complete: 3, ..s }.coverage_note().is_none());
+        assert_eq!(
+            Summary {
+                observed: 0,
+                complete: 0,
+                ..s
+            }
+            .coverage_note()
+            .as_deref(),
+            Some("No history for this range")
+        );
+        assert_eq!(Summary { observed: 0, ..s }.download_fraction(), None);
+    }
+
+    #[test]
+    fn app_list_uses_remaining_height_without_fixed_cap() {
+        assert_eq!(apps_height(780.0, 330.0), 426.0);
+        assert_eq!(apps_height(1200.0, 330.0), 846.0);
+        assert_eq!(apps_height(480.0, 390.0), 172.0);
+    }
+
+    #[test]
+    fn summary_widget_renders_at_desktop_and_compact_widths() {
+        for width in [1320.0, 800.0, 680.0] {
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(width, 640.0),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                header(
+                    ui,
+                    Some(Summary {
+                        tx: 3_000_000_000,
+                        rx: 90_000_000_000,
+                        observed: 300,
+                        complete: 299,
+                        elapsed: 300,
+                    }),
+                    Range::Live,
+                    Some(("90.0 MB/s", "1.2 MB/s", "observed")),
+                    ("COLLECTING", MINT),
+                );
+                assert!(ui.min_rect().right() <= width + 1.0);
+            });
+            assert!(!output.shapes.is_empty());
+            output.drop_without_applying_deltas();
+        }
+    }
+    /// Exercise the actual eframe entry point with synthetic, bounded rows.
+    /// No native window, IPC connection or installed service is involved.
+    #[test]
+    fn overview_entry_point_gives_more_space_to_apps_and_hides_diagnostics() {
+        fn visible_text(shape: &egui::Shape, clip: egui::Rect, visible: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) if clip.contains_rect(t.visual_bounding_rect()) => {
+                    visible.push(t.galley.text().to_owned());
+                }
+                egui::Shape::Vec(shapes) => {
+                    for child in shapes {
+                        visible_text(child, clip, visible);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (width, height, min_rows) in [(1320.0, 900.0, 10), (850.0, 640.0, 6)] {
+            let ctx = egui::Context::default();
+            let mut app = Fluorite::new(&eframe::CreationContext::_new_kittest(ctx.clone()), true);
+            let snapshot = app.snapshot.as_mut().unwrap();
+            let traffic = snapshot.apps.total.map(|bytes| bytes / 24);
+            snapshot.apps.rows = (0..24)
+                .map(|i| AppRow {
+                    key: format!(r"app:C:\Demo\Example app {i:02}.exe"),
+                    traffic,
+                })
+                .collect();
+            snapshot.apps.other = std::array::from_fn(|i| snapshot.apps.total[i] - traffic[i] * 24);
+            let mut frame = eframe::Frame::_new_kittest();
+            let input = || egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(width, height),
+                )),
+                ..Default::default()
+            };
+            // The first pass initializes the grid's column widths.
+            ctx.run_ui(input(), |ui| eframe::App::ui(&mut app, ui, &mut frame))
+                .drop_without_applying_deltas();
+            let output = ctx.run_ui(input(), |ui| eframe::App::ui(&mut app, ui, &mut frame));
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, height));
+            let mut visible = Vec::new();
+            for shape in &output.shapes {
+                visible_text(
+                    &shape.shape,
+                    shape.clip_rect.intersect(screen),
+                    &mut visible,
+                );
+            }
+            assert!(
+                visible.iter().any(|t| t == "Traffic overview"),
+                "{visible:?}"
+            );
+            assert!(
+                visible.iter().any(|t| t == "Top applications"),
+                "{visible:?}"
+            );
+            assert!(visible.iter().any(|t| t == "Live details"), "{visible:?}");
+            assert!(visible.iter().any(|t| t == "↓ DOWNLOAD"), "{visible:?}");
+            assert!(visible.iter().any(|t| t == "↑ UPLOAD"), "{visible:?}");
+            assert!(visible.iter().any(|t| t == "TOTAL · 5m"), "{visible:?}");
+            assert!(!visible.iter().any(|t| t == "Live observations"
+                || t.starts_with("Application breakdown:")
+                || t.starts_with("Latest finalized bin:")));
+            let row_count = visible
+                .iter()
+                .filter(|t| t.starts_with("Example app "))
+                .count();
+            assert!(
+                row_count >= min_rows,
+                "{width}x{height}: only {row_count} rows visible: {visible:?}"
+            );
+            output.drop_without_applying_deltas();
+        }
+    }
+}

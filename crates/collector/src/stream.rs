@@ -296,7 +296,11 @@ impl Model {
             return Err(io::Error::other("Pending network event cap exceeded"));
         }
         if let Some(preview) = &mut self.preview {
-            preview.observe(unix.div_euclid(10_000) as i64, n.network);
+            preview.observe_scoped(
+                unix.div_euclid(10_000) as i64,
+                n.network,
+                !n.peer.is_loopback(),
+            );
         }
         self.pending.entry(second).or_default().push(n);
         self.pending_count += 1;
@@ -364,7 +368,7 @@ impl Model {
         let mut result = Vec::new();
         for second in self.next..until {
             self.recent.advance(second);
-            let mut apps = HashMap::<Option<&str>, Totals>::new();
+            let mut apps = HashMap::<Option<&str>, (Totals, Totals)>::new();
             if let Some(events) = self.pending.remove(&second) {
                 self.pending_count -= events.len();
                 for event in events {
@@ -394,33 +398,46 @@ impl Model {
                             None
                         }
                     };
-                    apps.entry(key).or_default().add(n);
+                    let (all, network) = apps.entry(key).or_default();
+                    all.add(n);
+                    if !event.peer.is_loopback() {
+                        network.add(n);
+                    }
+
                     self.recent.observe(key, event);
                 }
             }
             if apps.len() > 2048 {
                 return Err(io::Error::other("Per-second application cap exceeded"));
             }
-            let samples = apps
-                .into_iter()
-                .map(|(path, t)| {
-                    let app = match path {
-                        Some(p) => AppId::verified(p)
-                            .map_err(|_| io::Error::other("Invalid full path for stored key"))?,
-                        None => AppId::unknown(),
-                    };
-                    Ok(AppSecond {
-                        app,
-                        sent: t.sent,
-                        received: t.received,
-                        events: t.events,
-                    })
-                })
-                .collect::<io::Result<Vec<_>>>()?;
+            let mut samples = Vec::with_capacity(apps.len());
+            let mut scoped = Vec::with_capacity(apps.len());
+            for (path, (all, network)) in apps {
+                let app = match path {
+                    Some(p) => AppId::verified(p)
+                        .map_err(|_| io::Error::other("Invalid full path for stored key"))?,
+                    None => AppId::unknown(),
+                };
+                if network.events != 0 {
+                    scoped.push(AppSecond {
+                        app: app.clone(),
+                        sent: network.sent,
+                        received: network.received,
+                        events: network.events,
+                    });
+                }
+                samples.push(AppSecond {
+                    app,
+                    sent: all.sent,
+                    received: all.received,
+                    events: all.events,
+                });
+            }
             result.push(Second {
                 at: second,
                 complete: second >= self.complete_from && end.is_none_or(|t| second < t),
                 apps: samples,
+                network_apps: Some(scoped),
             });
             self.counts.seconds += 1;
             if result.last().is_some_and(|s| s.complete) {
@@ -1498,6 +1515,30 @@ mod tests {
                 address: "192.0.2.1:443".parse().unwrap(),
             },
         }
+    }
+    #[test]
+    fn mixed_normal_and_loopback_events_finalize_independent_scope_totals() {
+        let mut model = Model::new(clock());
+        model.preview = Some(crate::preview::Ring::default());
+        let mut loopback = event(123, 1030, 70);
+        loopback.peer.address = "[::ffff:127.2.3.4]:3".parse().unwrap();
+        model.net(loopback).unwrap();
+        model.net(event(123, 1090, 20)).unwrap();
+        let durable = model.finalize(3602, None).unwrap();
+        assert_eq!(durable[0].apps.iter().map(|a| a.sent).sum::<u64>(), 90);
+        assert_eq!(
+            durable[0]
+                .network_apps
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|a| a.sent)
+                .sum::<u64>(),
+            20
+        );
+        assert!(durable[1].network_apps.as_ref().unwrap().is_empty());
+        assert_eq!(model.recent.detail_scoped(None, true).all.sent, 20);
+        assert_eq!(model.recent.detail(None).all.sent, 90);
     }
     #[test]
     fn fake_ingress_preview_never_mutates_final_history_or_admits_late_event() {

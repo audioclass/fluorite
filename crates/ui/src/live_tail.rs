@@ -30,6 +30,22 @@ fn observed_rate(bytes: u64) -> String {
     let value = u64::try_from(per_sec).map_or_else(|_| format!("{per_sec} B"), size);
     format!("{value}/s")
 }
+/// Returns the latest observation after the verified watermark, only while
+/// the aggregate observation snapshot is fresh. These are provisional rates,
+/// never added to graph totals and never inferred from absent observations.
+pub fn compact_rates(
+    p: Option<&ObservedTraffic>,
+    graph_end: i64,
+    demo: bool,
+) -> Option<(String, String)> {
+    let p = p?;
+    if !demo && now_ms().saturating_sub(p.as_of_ms).max(0) > 2000 {
+        return None;
+    }
+    let (start, end) = window(p, graph_end);
+    let last = bins(p, start, end).last()?;
+    Some((observed_rate(last.rx), observed_rate(last.tx)))
+}
 pub fn ui(ui: &mut egui::Ui, p: Option<&ObservedTraffic>, graph_end: i64, demo: bool) {
     panel().show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -147,6 +163,12 @@ mod tests {
         let (start, end) = window(&p, 9);
         assert_eq!(start, 10000);
         assert_eq!(bins(&p, start, end).count(), 3);
+        assert_eq!(
+            compact_rates(Some(&p), 11, true),
+            Some(("12 B/s".into(), "0 B/s".into()))
+        );
+        assert_eq!(compact_rates(Some(&p), 12_001, true), None);
+        assert_eq!(compact_rates(None, 11, true), None);
         let ctx = egui::Context::default();
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
             super::ui(ui, Some(&p), 11, true)

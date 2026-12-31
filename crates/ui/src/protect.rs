@@ -519,7 +519,7 @@ impl ProtectView {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(text("Firewall").size(27.0).strong());
-                ui.label(muted("Manage applications through Windows Defender Firewall").size(13.0));
+                ui.label(muted("Manage applications through Windows Defender Firewall. Recent activity includes localhost.").size(13.0));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Advanced Windows rules →").clicked() {

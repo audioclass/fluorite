@@ -139,10 +139,34 @@ pub fn decode_graph(b: &[u8], start: i64, end: i64, step: i64) -> io::Result<Gra
         points,
     })
 }
+/// Network excludes only explicitly loopback peer addresses, not LAN or VPN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TrafficScope {
+    #[default]
+    Network,
+    All,
+}
+pub const GRAPH_NETWORK_OP: u8 = 10;
+pub const APPS_NETWORK_OP: u8 = 11;
+pub const PEERS_NETWORK_OP: u8 = 12;
 pub fn graph(start: i64, end: i64, step: i64, app: &AppSelector) -> io::Result<Graph> {
+    graph_scoped(start, end, step, app, TrafficScope::All)
+}
+pub fn graph_scoped(
+    start: i64,
+    end: i64,
+    step: i64,
+    app: &AppSelector,
+    scope: TrafficScope,
+) -> io::Result<Graph> {
     let mut req = request_range(start, end, step)?;
     selector(&mut req, app)?;
-    decode_graph(&request(Endpoint::Collector, 2, &req)?, start, end, step)
+    let op = if scope == TrafficScope::Network {
+        GRAPH_NETWORK_OP
+    } else {
+        2
+    };
+    decode_graph(&request(Endpoint::Collector, op, &req)?, start, end, step)
 }
 #[derive(Debug, Clone)]
 pub struct AppRow {
@@ -234,8 +258,16 @@ pub fn decode_apps(b: &[u8], start: i64, end: i64, step: i64) -> io::Result<Apps
     })
 }
 pub fn apps(start: i64, end: i64, step: i64) -> io::Result<Apps> {
+    apps_scoped(start, end, step, TrafficScope::All)
+}
+pub fn apps_scoped(start: i64, end: i64, step: i64, scope: TrafficScope) -> io::Result<Apps> {
     let req = request_range(start, end, step)?;
-    decode_apps(&request(Endpoint::Collector, 6, &req)?, start, end, step)
+    let op = if scope == TrafficScope::Network {
+        APPS_NETWORK_OP
+    } else {
+        6
+    };
+    decode_apps(&request(Endpoint::Collector, op, &req)?, start, end, step)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -341,9 +373,17 @@ pub fn decode_peers(b: &[u8]) -> io::Result<Peers> {
     })
 }
 pub fn peers(app: &AppSelector) -> io::Result<Peers> {
+    peers_scoped(app, TrafficScope::All)
+}
+pub fn peers_scoped(app: &AppSelector, scope: TrafficScope) -> io::Result<Peers> {
     let mut req = Vec::new();
     selector(&mut req, app)?;
-    decode_peers(&request(Endpoint::Collector, 3, &req)?)
+    let op = if scope == TrafficScope::Network {
+        PEERS_NETWORK_OP
+    } else {
+        3
+    };
+    decode_peers(&request(Endpoint::Collector, op, &req)?)
 }
 
 #[cfg(test)]

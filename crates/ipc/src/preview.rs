@@ -6,6 +6,7 @@ use std::io;
 pub const BIN_MS: i64 = 250;
 pub const MAX_BINS: usize = 32;
 pub const OP: u8 = 9;
+pub const NETWORK_OP: u8 = 13;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ObservedBin {
     /// UTC Unix milliseconds; start of the 250-ms event-time bin.
@@ -80,7 +81,15 @@ pub fn decode(b: &[u8]) -> io::Result<ObservedTraffic> {
 /// returns an error. An empty success means no delivered events in the
 /// provisional window, not that there was no traffic.
 pub fn observed_traffic() -> io::Result<ObservedTraffic> {
-    decode(&request(Endpoint::Collector, OP, &[])?)
+    observed_traffic_scoped(crate::model::TrafficScope::All)
+}
+pub fn observed_traffic_scoped(scope: crate::model::TrafficScope) -> io::Result<ObservedTraffic> {
+    let op = if scope == crate::model::TrafficScope::Network {
+        NETWORK_OP
+    } else {
+        OP
+    };
+    decode(&request(Endpoint::Collector, op, &[])?)
 }
 #[cfg(test)]
 mod tests {

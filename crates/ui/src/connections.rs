@@ -75,6 +75,7 @@ fn rank_rows(peers: &Peers, filter: &str, protocol: Option<Transport>, sort: Sor
 struct Request {
     generation: u64,
     app: AppSelector,
+    scope: TrafficScope,
 }
 struct Snapshot {
     peers: Peers,
@@ -86,10 +87,10 @@ struct Reply {
     result: Result<Snapshot, String>,
 }
 fn fetch(req: &Request) -> Result<Snapshot, String> {
-    let peers = model::peers(&req.app).map_err(|e| e.to_string())?;
+    let peers = model::peers_scoped(&req.app, req.scope).map_err(|e| e.to_string())?;
     // The application picker is the top retained apps in the *same* window.
     // An independent catalog failure must not invalidate the peer response.
-    let apps = model::apps(peers.start, peers.end, 1)
+    let apps = model::apps_scoped(peers.start, peers.end, 1, req.scope)
         .ok()
         .filter(|a| a.observed == peers.observed && a.complete == peers.complete);
     Ok(Snapshot {
@@ -200,6 +201,7 @@ pub struct ConnectionsView {
     requests: Option<SyncSender<Request>>,
     replies: Option<Receiver<Reply>>,
     app: AppSelector,
+    scope: TrafficScope,
     label: String,
     catalog: Option<Apps>,
     generation: u64,
@@ -228,6 +230,7 @@ impl ConnectionsView {
             requests,
             replies,
             app: AppSelector::All,
+            scope: TrafficScope::Network,
             label: "All applications".into(),
             catalog,
             generation: 0,
@@ -242,6 +245,22 @@ impl ConnectionsView {
             dirty: true,
             demo,
         }
+    }
+    pub fn scope(&self) -> TrafficScope {
+        self.scope
+    }
+    pub fn set_scope(&mut self, scope: TrafficScope) {
+        if scope == self.scope {
+            return;
+        }
+        self.scope = scope;
+        self.generation = self.generation.wrapping_add(1);
+        self.snapshot = self.demo.then(|| demo_snapshot(&self.app));
+        self.catalog = self.snapshot.as_ref().and_then(|s| s.apps.clone());
+        self.error = None;
+        self.indices.clear();
+        self.dirty = true;
+        self.next = Instant::now();
     }
     pub fn select(&mut self, app: AppSelector, label: Option<String>) {
         if app == self.app {
@@ -279,6 +298,7 @@ impl ConnectionsView {
                     .try_send(Request {
                         generation: self.generation,
                         app: self.app.clone(),
+                        scope: self.scope,
                     })
                     .is_ok();
             }
@@ -314,7 +334,9 @@ impl ConnectionsView {
         });
         ui.add_space(8.0);
         let mut chosen = None;
+        let mut scope = self.scope;
         ui.horizontal_wrapped(|ui| {
+            scope_picker(ui, &mut scope, "destination-traffic-scope");
             ui.label(muted("APPLICATION").size(11.0).strong());
             egui::ComboBox::from_id_salt("peer-app")
                 .selected_text(&self.label)
@@ -349,6 +371,7 @@ impl ConnectionsView {
                 self.next = Instant::now();
             }
         });
+        self.set_scope(scope);
         if let Some((app, label)) = chosen {
             self.select(app, label);
         }

@@ -312,6 +312,7 @@ mod tests {
             now,
             (start..start + count)
                 .map(|at| Second {
+                    network_apps: None,
                     at,
                     complete: true,
                     apps: vec![AppSecond {
