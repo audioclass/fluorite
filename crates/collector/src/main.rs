@@ -5,10 +5,14 @@ mod bench;
 #[cfg(windows)]
 mod etw;
 #[cfg(windows)]
+mod identity;
+#[cfg(windows)]
 mod metrics;
 mod net;
 #[cfg(windows)]
 mod process_etw;
+#[cfg(windows)]
+mod stream;
 #[cfg(windows)]
 mod traffic;
 
@@ -220,6 +224,64 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             );
             clean && plausible
+        }
+        Some("stream-test") | Some("stream-capture") => {
+            let controlled = command == Some("stream-test");
+            let seconds: u64 = args
+                .get(2)
+                .map(String::as_str)
+                .unwrap_or(if controlled { "15" } else { "60" })
+                .parse()?;
+            let clean = stream::run(seconds, controlled)?;
+            metrics::print(start.elapsed())?;
+            println!(
+                "Continuous collector/history comparison: {}",
+                if clean { "PASS" } else { "NOT QUALIFIED" }
+            );
+            clean
+        }
+        Some("identity-test") => {
+            let fixture = identity::Fixture::new()?;
+            let expected = fixture.expected()?;
+            let (mut capture, cases) = etw::capture_identity(|| {
+                let cases = traffic::run_with_executables(fixture.paths())?;
+                thread::sleep(Duration::from_secs(1));
+                Ok(cases)
+            })?;
+            let transport = report(&capture) && traffic::verify(&capture.stats, &cases);
+            let verified = identity::verify(&mut capture, &cases, &expected)?;
+            metrics::print(start.elapsed())?;
+            println!(
+                "Canonical identity comparison: {}",
+                if transport && verified {
+                    "PASS"
+                } else {
+                    "NOT QUALIFIED"
+                }
+            );
+            transport && verified
+        }
+        Some("identity-capture") => {
+            let seconds: u64 = args.get(2).map(String::as_str).unwrap_or("30").parse()?;
+            if !(1..=120).contains(&seconds) {
+                return Err(io::Error::other("duration must be 1-120 seconds").into());
+            }
+            let (mut capture, ()) = etw::capture_identity(|| {
+                thread::sleep(Duration::from_secs(seconds));
+                Ok(())
+            })?;
+            let transport = report(&capture);
+            let (_, clean) = identity::audit(&mut capture)?;
+            metrics::print(start.elapsed())?;
+            println!(
+                "Canonical identity accounting: {}",
+                if clean && transport {
+                    "PASS"
+                } else {
+                    "NOT QUALIFIED"
+                }
+            );
+            clean && transport
         }
         Some("attribution-capture") => {
             let seconds: u64 = args.get(2).map(String::as_str).unwrap_or("30").parse()?;

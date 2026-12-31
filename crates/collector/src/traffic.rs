@@ -3,6 +3,7 @@ use std::{
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     os::windows::process::CommandExt,
+    path::Path,
     process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -51,12 +52,12 @@ pub struct TestCase {
     pub expected_each_way: u64,
 }
 
-fn spawn_client(protocol: Protocol, peer: SocketAddr) -> io::Result<ChildGuard> {
+fn spawn_client(protocol: Protocol, peer: SocketAddr, executable: &Path) -> io::Result<ChildGuard> {
     let protocol = match protocol {
         Protocol::Tcp => "tcp",
         Protocol::Udp => "udp",
     };
-    let process = Command::new(std::env::current_exe()?)
+    let process = Command::new(executable)
         .args(["traffic-client", protocol, &peer.to_string()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -74,11 +75,11 @@ fn check(data: &[u8]) -> io::Result<()> {
     }
 }
 
-fn tcp(address: IpAddr) -> io::Result<TestCase> {
+fn tcp(address: IpAddr, executable: &Path) -> io::Result<TestCase> {
     let listener = TcpListener::bind(SocketAddr::new(address, 0))?;
     let server = listener.local_addr()?;
     listener.set_nonblocking(true)?;
-    let mut child = spawn_client(Protocol::Tcp, server)?;
+    let mut child = spawn_client(Protocol::Tcp, server, executable)?;
     let start = Instant::now();
     let (mut socket, client) = loop {
         match listener.accept() {
@@ -109,12 +110,12 @@ fn tcp(address: IpAddr) -> io::Result<TestCase> {
     })
 }
 
-fn udp(address: IpAddr) -> io::Result<TestCase> {
+fn udp(address: IpAddr, executable: &Path) -> io::Result<TestCase> {
     let socket = UdpSocket::bind(SocketAddr::new(address, 0))?;
     socket.set_read_timeout(Some(DEADLINE))?;
     socket.set_write_timeout(Some(DEADLINE))?;
     let server = socket.local_addr()?;
-    let mut child = spawn_client(Protocol::Udp, server)?;
+    let mut child = spawn_client(Protocol::Udp, server, executable)?;
     let mut client = None;
     let mut data = [0; UDP_BYTES + 1];
     for _ in 0..UDP_PACKETS {
@@ -139,15 +140,16 @@ fn udp(address: IpAddr) -> io::Result<TestCase> {
 }
 
 pub fn run() -> io::Result<Vec<TestCase>> {
-    let mut cases = Vec::new();
-    for address in [
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        IpAddr::V6(Ipv6Addr::LOCALHOST),
-    ] {
-        cases.push(tcp(address)?);
-        cases.push(udp(address)?);
-    }
-    Ok(cases)
+    let exe = std::env::current_exe()?;
+    run_with_executables([&exe, &exe, &exe, &exe])
+}
+pub fn run_with_executables(exes: [&Path; 4]) -> io::Result<Vec<TestCase>> {
+    Ok(vec![
+        tcp(IpAddr::V4(Ipv4Addr::LOCALHOST), exes[0])?,
+        udp(IpAddr::V4(Ipv4Addr::LOCALHOST), exes[1])?,
+        tcp(IpAddr::V6(Ipv6Addr::LOCALHOST), exes[2])?,
+        udp(IpAddr::V6(Ipv6Addr::LOCALHOST), exes[3])?,
+    ])
 }
 
 pub fn client(protocol: &str, peer: SocketAddr) -> io::Result<()> {

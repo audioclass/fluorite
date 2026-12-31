@@ -2,8 +2,9 @@
 //! No file logging or changes to shared trace sessions.
 use crate::{
     attribution::{Audit, Network},
+    identity,
     net::{Decode, Protocol, Stats, decode},
-    process_etw,
+    process_etw, stream,
 };
 use std::{
     ffi::c_void,
@@ -75,7 +76,7 @@ struct Session {
 }
 
 impl Session {
-    fn start(audit: bool) -> io::Result<Self> {
+    fn start(audit: bool, paths: bool) -> io::Result<Self> {
         let mut guid = GUID::from_u128(0);
         // SAFETY: valid output pointer to GUID.
         let hr = unsafe { CoCreateGuid(&mut guid) };
@@ -102,13 +103,34 @@ impl Session {
                 status,
             ));
         }
-        Ok(Self {
+        let session = Self {
             handle,
             name,
             guid,
             stopped: false,
             audit,
-        })
+        };
+        if paths {
+            let status = unsafe {
+                EnableTraceEx2(
+                    session.handle,
+                    &identity::PROVIDER,
+                    EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                    TRACE_LEVEL_INFORMATION as u8,
+                    identity::PROCESS_KEYWORD,
+                    0,
+                    0,
+                    ptr::null(),
+                )
+            };
+            if status != 0 {
+                return Err(win_error(
+                    "EnableTraceEx2 (Unicode process provider)",
+                    status,
+                ));
+            }
+        }
+        Ok(session)
     }
 
     fn control(&self, code: u32) -> io::Result<EVENT_TRACE_PROPERTIES> {
@@ -145,6 +167,8 @@ struct Consumer {
     stats: Stats,
     audit: Option<Audit>,
     metadata_error: Option<String>,
+    identity: Option<identity::Evidence>,
+    stream: Option<stream::Ingress>,
 }
 
 unsafe extern "system" fn callback(record: *mut EVENT_RECORD) {
@@ -157,10 +181,27 @@ unsafe extern "system" fn callback(record: *mut EVENT_RECORD) {
     let Some(consumer) = (unsafe { record.UserContext.cast::<Consumer>().as_mut() }) else {
         return;
     };
+    if same_guid(&record.EventHeader.ProviderId, &identity::PROVIDER) {
+        if let Some(ingress) = consumer.stream.as_mut() {
+            ingress.modern(record);
+        } else if let Some(evidence) = consumer.identity.as_mut() {
+            evidence.modern_event(record);
+        }
+        return;
+    }
     if same_guid(&record.EventHeader.ProviderId, &PROCESS) {
+        if let Some(ingress) = consumer.stream.as_mut() {
+            ingress.classic(record);
+            return;
+        }
         if let Some(audit) = consumer.audit.as_mut() {
             match process_etw::decode(record) {
-                Ok(Some(event)) => audit.process(event),
+                Ok(Some(event)) => {
+                    if let Some(evidence) = consumer.identity.as_mut() {
+                        evidence.observe_classic(&event);
+                    }
+                    audit.process(event);
+                }
                 Ok(None) => {}
                 Err(error) => {
                     audit.metadata_errors += 1;
@@ -201,6 +242,14 @@ unsafe extern "system" fn callback(record: *mut EVENT_RECORD) {
         record.EventHeader.EventDescriptor.Opcode,
         data,
     );
+    if let (Some(ingress), Decode::Data(event)) = (consumer.stream.as_mut(), &decoded) {
+        ingress.network(Network {
+            pid: event.flow.pid,
+            time: record.EventHeader.TimeStamp,
+            direction: event.flow.direction,
+            bytes: event.bytes,
+        });
+    }
     if let (Some(audit), Decode::Data(event)) = (consumer.audit.as_mut(), &decoded) {
         audit.network(Network {
             pid: event.flow.pid,
@@ -216,6 +265,8 @@ pub struct Capture {
     pub stats: Stats,
     pub audit: Option<Audit>,
     pub process_metadata_error: Option<String>,
+    pub identity: Option<identity::Evidence>,
+    pub streaming: Option<stream::IngressSummary>,
     pub events_lost: u32,
     pub realtime_buffers_lost: u32,
     pub buffers_allocated: u32,
@@ -224,24 +275,44 @@ pub struct Capture {
 
 /// Run work while collecting. Stop and join before returning any work error.
 pub fn capture<T>(work: impl FnOnce() -> io::Result<T>) -> io::Result<(Capture, T)> {
-    capture_inner(false, work)
+    capture_inner(false, false, None, work)
 }
 
 /// Attribution diagnostics retain a bounded timestamped window; ordinary
 /// captures do not allocate this additional buffer.
 pub fn capture_attribution<T>(work: impl FnOnce() -> io::Result<T>) -> io::Result<(Capture, T)> {
-    capture_inner(true, work)
+    capture_inner(true, false, None, work)
 }
 
-fn capture_inner<T>(audit: bool, work: impl FnOnce() -> io::Result<T>) -> io::Result<(Capture, T)> {
-    let mut session = Session::start(audit)?;
+pub fn capture_identity<T>(work: impl FnOnce() -> io::Result<T>) -> io::Result<(Capture, T)> {
+    capture_inner(true, true, None, work)
+}
+pub fn capture_stream<T>(
+    ingress: stream::Ingress,
+    work: impl FnOnce() -> io::Result<T>,
+) -> io::Result<(Capture, T)> {
+    capture_inner(true, true, Some(ingress), work)
+}
+fn capture_inner<T>(
+    audit: bool,
+    paths: bool,
+    stream: Option<stream::Ingress>,
+    work: impl FnOnce() -> io::Result<T>,
+) -> io::Result<(Capture, T)> {
+    let mut session = Session::start(audit, paths)?;
     let mut logger_name = session.name.clone();
     let (tx, rx) = mpsc::sync_channel(1);
     let consumer = thread::spawn(move || -> io::Result<Consumer> {
         let mut state = Box::new(Consumer {
             stats: Stats::new(MAX_FLOWS),
-            audit: if audit { Some(Audit::new()) } else { None },
+            audit: if audit && stream.is_none() {
+                Some(Audit::new())
+            } else {
+                None
+            },
             metadata_error: None,
+            identity: (paths && stream.is_none()).then(identity::Evidence::new),
+            stream,
         });
         // SAFETY: this POD structure is documented as zero-initialized before
         // setting logger name, callback, mode, and context.
@@ -303,16 +374,23 @@ fn capture_inner<T>(audit: bool, work: impl FnOnce() -> io::Result<T>) -> io::Re
             CloseTrace(handle);
         }
     }
-    let state = consumer
+    let end_qpc = identity::qpc();
+    let mut state = consumer
         .join()
         .map_err(|_| io::Error::other("ETW consumer panicked"))??;
     flush?;
     let properties = stop?;
+    let streaming = match state.stream.take() {
+        Some(ingress) => Some(ingress.finish(end_qpc?)),
+        None => None,
+    };
     Ok((
         Capture {
             stats: state.stats,
             audit: state.audit,
             process_metadata_error: state.metadata_error,
+            identity: state.identity,
+            streaming,
             events_lost: properties.EventsLost,
             realtime_buffers_lost: properties.RealTimeBuffersLost,
             buffers_allocated: properties.NumberOfBuffers,

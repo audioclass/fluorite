@@ -124,3 +124,32 @@ cargo run -p fluorite-history --example timeline_bench --release --locked
 ```
 
 These results qualify the standalone app-level storage model, not background ETW capture, whole-service resource targets, secure IPC, destination-level detail, or the graph renderer. Canonical executable identity and continuous second finalization with gap/loss handling are the next gates before named real history.
+
+## Canonical identity and continuous collector qualification
+
+The legacy network and lifecycle provider stays on one explicitly owned ETW system session. The modern Microsoft-Windows-Kernel-Process provider supplies Unicode image-path start evidence and a creation key. The process-start pair must match a unique classic start within a narrow 10 ms QPC corroboration window; rapid PID reuse, stale modern starts and conflicting paths remain Unknown rather than guessing. Startup rundown uses limited-query process handles observed non-signaled on both sides of a measured QPC instant. That observation is bound to the classic lifetime at the observation instant, not to whichever PID happens to exist later. Native device paths are mapped only when a unique supported drive mapping exists; full path casing and Unicode are preserved. Unsupported namespaces or unrepresentable paths stay Unknown. This is path-based identity, not file-content/signature or file-change detection.
+
+Platform references: [Microsoft kernel-process event schema](https://github.com/microsoft/Tx/blob/master/Generated/Microsoft_Windows_Kernel_Process.cs), [QueryFullProcessImageNameW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-queryfullprocessimagenamew), [EnableTraceEx2](https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-enabletraceex2), [high-resolution clocks](https://learn.microsoft.com/en-us/windows/win32/sysinfo/acquiring-high-resolution-time-stamps).
+
+The stricter elevated identity fixture used four short-lived clients from two disposable executable copies with the same basename and distinct Unicode directories. All 16 transport comparisons, all four exact client-path totals and the startup server total matched; aggregate full-path byte coverage was 100%, with no reported ETW loss, conflicts, or schema errors. The fixture peak working set was 22.59 MiB.
+
+The continuous diagnostic uses the same trace session throughout capture. The callback uses a bounded 32,768-entry nonblocking ingress queue and never calls the writer or performs process-object path queries. The aggregator reconciles event-time evidence, retains only active or pending lifetimes, buffers up to 131,072 network events and a bounded lifecycle/observation set, and finalizes seconds after an initial three-second reorder allowance. UTC is anchored to QPC and checked for material time changes. Timeline batches of up to five seconds (and at most 2,048 app rows) are written by the existing worker. First/last seconds are marked partial. These are finite validation limits, not proven loss-free guarantees under arbitrary sustained traffic. Late or dropped events, schema errors, clock jumps and capacity errors disqualify the scratch window; durable loss/clock-gap invalidation and service restart policy are required before real history is kept permanently.
+
+Elevated release results on Windows:
+
+| Metric | Controlled fixture | Ordinary traffic |
+|---|---:|---:|
+| Elapsed | 15.939 s | 90.703 s |
+| Decoded and stored events | 4,208 | 3,120 |
+| Persisted bytes match decoded bytes | Exact | Exact |
+| Verified full-path coverage | 100% | 100% |
+| Observed / complete seconds | 17 / 15 | 92 / 90 |
+| Lost / late events and metadata errors | 0 | 0 |
+| Peak collector + history working set | 25.95 MiB | 25.08 MiB |
+| Final working set | 20.32 MiB | 19.64 MiB |
+| Average CPU (share of 16-logical-processor host) | 0.086% | 0.022% |
+| Graph queries during collection / worst time | 2 / 6.2 ms | 17 / 2.4 ms |
+
+Reopening the committed timeline produced exact all-traffic byte/event totals and the expected independent app and startup-process TX/RX counts. Both temporary executable and database fixtures were removed after the runs. The earlier finite identity-only ordinary test also conserved all decoded bytes, including a small explicitly Unknown portion. A low-traffic 90-second ordinary run does not establish high-throughput streaming, hours-long operation or whole-product resource use.
+
+All 47 workspace tests and Clippy passed. No service, firewall rule, telemetry, real permanent history or public IPC endpoint was installed. Next qualify sustained/burst streaming, persisted health/gap markers, orderly service ownership and restart, authenticated local IPC and UI resource measurements.

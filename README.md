@@ -30,7 +30,7 @@ In an elevated PowerShell, run these **diagnostics only**:
 
 These start a uniquely named real-time ETW system session, count documented version-2 TCP/UDP send/receive events, and stop their owned session on normal completion. No driver, service, firewall changes, or trace files are installed. Forced process termination is not a supported shutdown method for this proof of concept; allow the bounded test to finish. An access-denied error means the process lacks the needed ETW privileges, not that Windows Firewall must be disabled.
 
-The probe reports raw ETW byte fields, bounded endpoint/PID key counts, loss counters and process memory/CPU. It does not print live addresses, paths, or PIDs. The controlled test compares the same endpoints and test process PIDs against known application byte counts; any mismatch is reported as unqualified. ETW byte semantics and orientation are not assumed correct until measured. The optional process-lifetime diagnostic passes synthetic regressions, live startup and short-lived process fixtures, and a bounded ordinary-traffic audit. Canonical executable identity remains unqualified. The separate bounded SQLite history/worker library passes synthetic tests only. Continuous service, canonical app identity, UI and filtering remain future steps.
+The probe reports raw ETW byte fields, bounded endpoint/PID key counts, loss counters and process memory/CPU. It does not print live addresses, paths, or PIDs. The controlled test compares the same endpoints and test process PIDs against known application byte counts; any mismatch is reported as unqualified. ETW byte semantics and orientation are not assumed correct until measured. The optional process-lifetime diagnostic passes synthetic regressions, live startup and short-lived process fixtures, and a bounded ordinary-traffic audit. Full executable paths passed the controlled Unicode-path fixture and the bounded ordinary-traffic audit. The continuous collector also passed an end-to-end scratch-database test with exact bytes and application totals. Durable service recovery, secure IPC, UI and filtering remain future steps.
 
 ## Multi-resolution history foundation
 
@@ -49,17 +49,36 @@ cargo run -p fluorite-history --example timeline_bench --release --locked
 ```
 
 This is a synthetic full-horizon sizing and graph-conservation fixture,
-not a continuous live monitoring test. No actual network records are
-persisted yet. The earlier minute-only store remains an isolated regression
+not a continuous live monitoring test. Separately, the bounded streaming
+diagnostic persists real records only in a disposable local database and
+removes it after verification. The earlier minute-only store remains an isolated regression
 baseline and is not silently converted to the new format.
 
 ## Minute-only prototype history foundation
 
-`powershell
+```powershell
 cargo run -p fluorite-history --example history_bench --release --locked -- --worker
-``n
+```
 This creates a disposable synthetic database, exercises bounded writes and paged queries, verifies retained totals and removes its own test data. It does not collect or persist live network history.
 
 ## License
 
 Apache-2.0. This is an independent implementation, not a fork of another firewall.
+
+## Continuous collector diagnostic
+
+From an elevated terminal, the following finite diagnostics create their own
+ETW session and disposable local history. They make no firewall or service
+changes and never print executable names, raw paths, PIDs or destinations.
+Do not interrupt the test by killing it; allow its bounded run to finish.
+
+```powershell
+.\target\release\fluorite-collector.exe identity-test
+.\target\release\fluorite-collector.exe stream-test 15
+.\target\release\fluorite-collector.exe stream-capture 90
+```
+
+The live pipeline remains a validation diagnostic, not an installed daily
+driver. If event loss, a late event, clock correction or capacity exhaustion
+occurs, the test fails and its scratch history is discarded; production
+needs durable gap markers and recovery before retained live data is safe.

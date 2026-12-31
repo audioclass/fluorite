@@ -39,7 +39,7 @@ pub struct Totals {
     pub events: u64,
 }
 impl Totals {
-    fn add(&mut self, n: Network) {
+    pub(crate) fn add(&mut self, n: Network) {
         match n.direction {
             Direction::Send => self.sent += u64::from(n.bytes),
             Direction::Receive => self.received += u64::from(n.bytes),
@@ -61,14 +61,14 @@ pub struct Lifetime {
     pub label: String,
 }
 
-struct Interval {
-    lifetime: Lifetime,
-    end: Option<i64>,
+pub(crate) struct Interval {
+    pub(crate) lifetime: Lifetime,
+    pub(crate) end: Option<i64>,
 }
 
 /// A completed diagnostic capture can reconcile the event stream in order
 /// without making optimistic assumptions about the arrival of process events.
-fn intervals(mut transitions: Vec<Transition>) -> HashMap<u32, Vec<Interval>> {
+pub(crate) fn intervals(mut transitions: Vec<Transition>) -> HashMap<u32, Vec<Interval>> {
     transitions.sort_unstable_by_key(|e| (e.pid, e.time));
     let mut result: HashMap<u32, Vec<Interval>> = HashMap::new();
     let mut active: Option<Interval> = None;
@@ -153,10 +153,25 @@ fn intervals(mut transitions: Vec<Transition>) -> HashMap<u32, Vec<Interval>> {
     result
 }
 
+pub(crate) fn lookup_interval(
+    by_pid: &HashMap<u32, Vec<Interval>>,
+    pid: u32,
+    time: i64,
+) -> Option<&Lifetime> {
+    let xs = by_pid.get(&pid)?;
+    let index = xs.partition_point(|x| x.lifetime.start < time);
+    let candidate = index.checked_sub(1).map(|i| &xs[i])?;
+    if candidate.end.is_some_and(|end| time >= end) {
+        None
+    } else {
+        Some(&candidate.lifetime)
+    }
+}
+
 pub struct Audit {
-    transitions: Vec<Transition>,
-    network: Vec<Network>,
-    overflow: Totals,
+    pub(crate) transitions: Vec<Transition>,
+    pub(crate) network: Vec<Network>,
+    pub(crate) overflow: Totals,
     pub metadata_errors: u64,
     pub labels_unavailable: u64,
     pub lifecycle_overflow: u64,

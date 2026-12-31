@@ -6,7 +6,11 @@ use windows_sys::Win32::System::Diagnostics::Etw::{
     EVENT_RECORD, PROPERTY_DATA_DESCRIPTOR, TdhGetProperty, TdhGetPropertySize,
 };
 
-fn property<'a>(record: &EVENT_RECORD, name: &str, buffer: &'a mut [u8]) -> io::Result<&'a [u8]> {
+pub(crate) fn property<'a>(
+    record: &EVENT_RECORD,
+    name: &str,
+    buffer: &'a mut [u8],
+) -> io::Result<&'a [u8]> {
     let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     let descriptor = PROPERTY_DATA_DESCRIPTOR {
         PropertyName: wide.as_ptr() as u64,
