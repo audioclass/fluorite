@@ -223,15 +223,15 @@ enum RecentActivity {
 impl RecentActivity {
     const ALL: [(Option<Self>, &'static str); 4] = [
         (None, "All"),
-        (Some(Self::Observed), "Traffic in 40s"),
-        (Some(Self::NoneAttributed), "No traffic attributed in 40s"),
+        (Some(Self::Observed), "Recent traffic"),
+        (Some(Self::NoneAttributed), "Quiet"),
         (Some(Self::Unknown), "Unknown activity"),
     ];
     fn label(self) -> &'static str {
         match self {
-            Self::Observed => "Traffic in last 40s",
-            Self::NoneAttributed => "No traffic attributed in 40s",
-            Self::Unknown => "Recent activity unknown",
+            Self::Observed => "Recent traffic",
+            Self::NoneAttributed => "Quiet",
+            Self::Unknown => "Unknown activity",
         }
     }
 }
@@ -519,7 +519,7 @@ impl ProtectView {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(text("Firewall").size(27.0).strong());
-                ui.label(muted("Manage applications through Windows Defender Firewall. Recent activity includes localhost.").size(13.0));
+                ui.label(muted("Application controls").size(13.0));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Advanced Windows rules →").clicked() {
@@ -541,14 +541,12 @@ impl ProtectView {
                     if ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search executable / known title").desired_width(220.0)).changed(){self.next=Instant::now();}
                 });
             });
-            ui.label(muted("Rule indicators show exact app-specific effective-store rules, not a guarantee of connectivity. Select an app to review or change its rules.").size(12.0));
             ui.horizontal_wrapped(|ui| {
                 ui.label(muted("ACTIVITY").size(11.0).strong());
                 for (state,label) in RecentActivity::ALL {
-                    ui.selectable_value(&mut self.activity_filter,state,label);
+                    ui.selectable_value(&mut self.activity_filter,state,label).on_hover_text("Based on the last 40 seconds of measured app traffic, not whether a process is running.");
                 }
             });
-            ui.label(muted("40s activity is measured attribution, not whether the executable is running or closed.").size(11.0));
             ui.add_space(8.0);
             if let Some(d)=&self.data{
                 if !d.policy_ok{ui.label(RichText::new("Effective rules unavailable").color(AMBER));}
@@ -557,7 +555,7 @@ impl ProtectView {
                 let rows: Vec<_> = d.apps.iter().filter(|a| matches_search(a,&needle) && self.activity_filter.is_none_or(|state| a.activity==state)).collect();
                 ui.columns(5, |cols| {
                     for (col, heading) in cols.iter_mut().zip(["APPLICATION","INBOUND RULES","OUTBOUND RULES","RECENT TRAFFIC","ACTION"]) {
-                        col.label(muted(heading).size(11.0).strong());
+                        let tooltip = if heading == "RECENT TRAFFIC" { "Includes localhost activity; graph shows the last 40 seconds." } else { "Select an application to see its details." }; col.label(muted(heading).size(11.0).strong()).on_hover_text(tooltip);
                     }
                 });
                 ui.separator();
@@ -611,11 +609,11 @@ impl ProtectView {
                     self.visible = visible;
                     self.next = Instant::now();
                 }
-                ui.label(muted(format!("{} of {} retained applications · {}s observed, {}s verified", rows.len(), d.apps.len(), d.observed, d.complete)).size(12.0));
+                if d.observed < 300 || d.complete < d.observed { ui.label(RichText::new("Partial traffic history").color(AMBER).size(11.0)); }
                 if d.unlisted != [0;3] || d.unknown != [0;3] {
                     ui.label(RichText::new(format!("Other unlisted: {} · Unknown attribution: {}", connections::total_size(d.unlisted), connections::total_size(d.unknown))).color(AMBER).size(11.0));
                 }
-                ui.label(muted(format!("Latest sample: {}s ago · process running/closed state not checked",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs().saturating_sub(d.end as u64))).size(11.0));
+                if !self.demo && std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs().saturating_sub(d.end as u64) > 10 { ui.label(RichText::new("Traffic data may be stale").color(AMBER).size(11.0)); }
 
             }else{ui.spinner();ui.label(muted("Reading applications and effective policy…"));}
         });
