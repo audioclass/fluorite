@@ -895,8 +895,16 @@ pub fn service_epoch(
     thread::scope(|scope| {
         let f = &failed;
         let aggregator = scope.spawn(move || {
-            let result = aggregate_owned(rx, owner, clock, false, Some(c), Some(ready), false)
-                .map_err(|e| e.to_string());
+            let result = aggregate_owned(
+                rx,
+                owner,
+                clock,
+                false,
+                Some(c),
+                Some(ready),
+                c.manifest_guid.is_some(),
+            )
+            .map_err(|e| e.to_string());
             if result.is_err() {
                 f.store(true, Ordering::Release);
             }
@@ -914,18 +922,19 @@ pub fn service_epoch(
             )
             .into());
         }
-        let captured = crate::etw::capture_service_stream(Ingress::new(tx), &c.dir, || {
-            if !control.interrupted(generation) {
-                control.mark_ready();
-            }
-            while !control.interrupted(generation) {
-                if failed.load(Ordering::Acquire) {
-                    return Err(io::Error::other("Service capture fault"));
+        let captured =
+            crate::etw::capture_service_stream(Ingress::new(tx), &c.dir, c.manifest_guid, || {
+                if !control.interrupted(generation) {
+                    control.mark_ready();
                 }
-                thread::sleep(Duration::from_millis(100));
-            }
-            Ok(())
-        });
+                while !control.interrupted(generation) {
+                    if failed.load(Ordering::Acquire) {
+                        return Err(io::Error::other("Service capture fault"));
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                Ok(())
+            });
         let aggregated = aggregator
             .join()
             .map_err(|_| io::Error::other("Service aggregator panicked"))?;
@@ -1189,6 +1198,13 @@ pub fn run_manifest(seconds: u64, controlled: bool) -> Result<bool> {
     run_inner(seconds, controlled, None, false, true)
 }
 
+pub fn run_manifest_live(seconds: u64, rate: u64) -> Result<bool> {
+    if !(30..=120).contains(&seconds) || !(1..=128).contains(&rate) {
+        return Err(io::Error::other("Invalid manifest live load parameters").into());
+    }
+    run_inner(seconds, true, Some(rate), true, true)
+}
+
 fn run_inner(
     seconds: u64,
     controlled: bool,
@@ -1273,7 +1289,7 @@ fn run_inner(
 // Finite diagnostic: stop an owned capture while independent loopback
 // traffic and a stalled local reader are still active; wait for owned
 // children, then restart on exactly the same disposable database.
-fn lifecycle_epoch(path: &Path) -> Result<StreamReport> {
+fn lifecycle_epoch(path: &Path, manifest: bool) -> Result<StreamReport> {
     use std::sync::OnceLock;
     let clock = Clock::sample()?;
     let (tx, rx) = mpsc::sync_channel(CHANNEL);
@@ -1281,7 +1297,7 @@ fn lifecycle_epoch(path: &Path) -> Result<StreamReport> {
     let failed = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&failed);
     let aggregator = thread::spawn(move || {
-        let result = aggregate(rx, worker_path, clock, true, false).map_err(|e| e.to_string());
+        let result = aggregate(rx, worker_path, clock, true, manifest).map_err(|e| e.to_string());
         if result.is_err() {
             signal.store(true, Ordering::Release);
         }
@@ -1295,7 +1311,7 @@ fn lifecycle_epoch(path: &Path) -> Result<StreamReport> {
             let mut producer = None;
             let mut stopper = None;
             let mut stalled = None;
-            let captured = crate::etw::capture_stream(Ingress::new(tx), || {
+            let captured = crate::etw::capture_stream_backend(Ingress::new(tx), manifest, || {
                 let signal = Arc::clone(&failed);
                 producer = Some(scope.spawn(move || {
                     crate::traffic::run_load(&executable, &executable, 15, 32, &signal)
@@ -1358,13 +1374,13 @@ fn lifecycle_epoch(path: &Path) -> Result<StreamReport> {
     );
     Ok(report)
 }
-pub fn run_lifecycle() -> Result<bool> {
+pub fn run_lifecycle(manifest: bool) -> Result<bool> {
     let scratch = Scratch::new()?;
-    let first = lifecycle_epoch(&scratch.db())?;
+    let first = lifecycle_epoch(&scratch.db(), manifest)?;
     // Actual downtime is unobserved. Both epochs use the same locked DB,
     // with a distinct random epoch and fresh process lifetime evidence.
     thread::sleep(Duration::from_secs(2));
-    let second = lifecycle_epoch(&scratch.db())?;
+    let second = lifecycle_epoch(&scratch.db(), manifest)?;
     if first.epoch == second.epoch || second.first <= first.end {
         return Err(io::Error::other("Restart epoch or downtime invalid").into());
     }

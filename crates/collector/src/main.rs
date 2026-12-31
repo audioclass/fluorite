@@ -177,8 +177,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if command == Some("ipc-live-selftest") {
         return pipe::live_selftest();
     }
-    if command == Some("trace-lease-test") {
-        return Ok(etw::test_service_trace_lease()?);
+    if matches!(
+        command,
+        Some("trace-lease-test" | "manifest-trace-lease-test")
+    ) {
+        return Ok(etw::test_service_trace_lease(
+            command == Some("manifest-trace-lease-test"),
+        )?);
     }
     if command == Some("service") {
         let operator = args
@@ -187,7 +192,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if args.len() != 3 {
             return Err(io::Error::other("Invalid service arguments").into());
         }
-        return Ok(service::dispatch(operator)?);
+        return Ok(service::dispatch(operator, None)?);
+    }
+    if command == Some("service-manifest") {
+        if args.len() != 4 {
+            return Err(io::Error::other(
+                "Manifest service needs exact operator SID and installer GUID",
+            )
+            .into());
+        }
+        let guid = service::parse_manifest_guid(&args[3])?;
+        return Ok(service::dispatch(&args[2], Some(guid))?);
     }
     if command == Some("service-read-test") {
         if args.len() != 2 {
@@ -318,8 +333,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             clean && plausible
         }
-        Some("stream-lifecycle") => {
-            let clean = stream::run_lifecycle()?;
+        Some("stream-lifecycle") | Some("manifest-stream-lifecycle") => {
+            let clean = stream::run_lifecycle(command == Some("manifest-stream-lifecycle"))?;
             metrics::print(start.elapsed())?;
             println!(
                 "Graceful stop/restart while streaming: {}",
@@ -333,6 +348,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             metrics::print(start.elapsed())?;
             println!(
                 "Live ordinary collector/IPC/history comparison: {}",
+                if clean { "PASS" } else { "NOT QUALIFIED" }
+            );
+            clean
+        }
+        Some("manifest-stream-ipc") => {
+            let seconds: u64 = args.get(2).map(String::as_str).unwrap_or("60").parse()?;
+            let rate: u64 = args.get(3).map(String::as_str).unwrap_or("64").parse()?;
+            let clean = stream::run_manifest_live(seconds, rate)?;
+            metrics::print(start.elapsed())?;
+            println!(
+                "Manifest sustained load and IPC comparison: {}",
                 if clean { "PASS" } else { "NOT QUALIFIED" }
             );
             clean

@@ -99,23 +99,57 @@ fn parse_lease(b: &[u8]) -> io::Result<GUID> {
             "Malformed trace ownership record; refusing recovery",
         ));
     }
-    Ok(GUID {
-        data1: u32::from_le_bytes(b[4..8].try_into().unwrap()),
-        data2: u16::from_le_bytes(b[8..10].try_into().unwrap()),
-        data3: u16::from_le_bytes(b[10..12].try_into().unwrap()),
-        data4: b[12..20].try_into().unwrap(),
-    })
+    Ok(guid_from_bytes(&b[4..20]))
+}
+
+fn guid_from_bytes(b: &[u8]) -> GUID {
+    GUID {
+        data1: u32::from_le_bytes(b[..4].try_into().unwrap()),
+        data2: u16::from_le_bytes(b[4..6].try_into().unwrap()),
+        data3: u16::from_le_bytes(b[6..8].try_into().unwrap()),
+        data4: b[8..16].try_into().unwrap(),
+    }
+}
+
+fn new_guid() -> io::Result<GUID> {
+    let mut guid = GUID::from_u128(0);
+    // SAFETY: valid output pointer.
+    let hr = unsafe { CoCreateGuid(&mut guid) };
+    if hr < 0 || guid_bytes(&guid) == [0; 16] {
+        return Err(io::Error::other(format!("CoCreateGuid failed: {hr:#x}")));
+    }
+    Ok(guid)
+}
+
+/// The ACL is scoped to one installer-generated GUID. Each capture epoch
+/// uses a different random logger name so even a collision on the GUID
+/// cannot make us claim an unrelated existing session.
+fn parse_manifest_lease(b: &[u8], expected: &GUID) -> io::Result<GUID> {
+    if b.len() != 36
+        || &b[..4] != b"FTR2"
+        || b[4..20] != guid_bytes(expected)
+        || b[20..36] == [0; 16]
+        || b[20..36] == b[4..20]
+    {
+        return Err(io::Error::other(
+            "Invalid manifest trace ownership record; refusing recovery",
+        ));
+    }
+    Ok(guid_from_bytes(&b[20..36]))
 }
 struct TraceLease(PathBuf);
 impl TraceLease {
-    fn prepare(dir: &Path, g: &GUID) -> io::Result<Self> {
+    fn prepare(dir: &Path, g: &GUID, nonce: Option<&GUID>) -> io::Result<Self> {
         let path = dir.join(TRACE_LEASE);
         let mut f = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&path)?;
-        f.write_all(b"FTR1")?;
+        f.write_all(if nonce.is_some() { b"FTR2" } else { b"FTR1" })?;
         f.write_all(&guid_bytes(g))?;
+        if let Some(nonce) = nonce {
+            f.write_all(&guid_bytes(nonce))?;
+        }
         f.sync_all()?;
         Ok(Self(path))
     }
@@ -123,15 +157,28 @@ impl TraceLease {
         std::fs::remove_file(self.0)
     }
 }
-fn recovery_handle(expected: &GUID, p: &EVENT_TRACE_PROPERTIES) -> io::Result<CONTROLTRACE_HANDLE> {
+fn recovery_handle(
+    expected: &GUID,
+    p: &EVENT_TRACE_PROPERTIES,
+    manifest: bool,
+) -> io::Result<CONTROLTRACE_HANDLE> {
     let handle = unsafe { p.Wnode.Anonymous1.HistoricalContext };
+    let mode = EVENT_TRACE_REAL_TIME_MODE
+        | EVENT_TRACE_STOP_ON_HYBRID_SHUTDOWN
+        | if manifest {
+            0
+        } else {
+            EVENT_TRACE_SYSTEM_LOGGER_MODE
+        };
+    let flags = if manifest {
+        0
+    } else {
+        EVENT_TRACE_FLAG_NETWORK_TCPIP | EVENT_TRACE_FLAG_PROCESS
+    };
     if !same_guid(expected, &p.Wnode.Guid)
         || handle == 0
-        || p.LogFileMode
-            != (EVENT_TRACE_REAL_TIME_MODE
-                | EVENT_TRACE_SYSTEM_LOGGER_MODE
-                | EVENT_TRACE_STOP_ON_HYBRID_SHUTDOWN)
-        || p.EnableFlags != (EVENT_TRACE_FLAG_NETWORK_TCPIP | EVENT_TRACE_FLAG_PROCESS)
+        || p.LogFileMode != mode
+        || p.EnableFlags != flags
         || p.LogFileNameOffset != 0
     {
         return Err(io::Error::other(format!(
@@ -139,17 +186,15 @@ fn recovery_handle(expected: &GUID, p: &EVENT_TRACE_PROPERTIES) -> io::Result<CO
             same_guid(expected, &p.Wnode.Guid),
             handle != 0,
             p.LogFileMode,
-            EVENT_TRACE_REAL_TIME_MODE
-                | EVENT_TRACE_SYSTEM_LOGGER_MODE
-                | EVENT_TRACE_STOP_ON_HYBRID_SHUTDOWN,
+            mode,
             p.EnableFlags,
-            EVENT_TRACE_FLAG_NETWORK_TCPIP | EVENT_TRACE_FLAG_PROCESS,
+            flags,
             p.LogFileNameOffset
         )));
     }
     Ok(CONTROLTRACE_HANDLE { Value: handle })
 }
-fn recover_service_trace(dir: &Path) -> io::Result<()> {
+fn recover_service_trace(dir: &Path, manifest_guid: Option<GUID>) -> io::Result<()> {
     let path = dir.join(TRACE_LEASE);
     let mut file = match std::fs::File::open(&path) {
         Ok(f) => f,
@@ -157,10 +202,17 @@ fn recover_service_trace(dir: &Path) -> io::Result<()> {
         Err(e) => return Err(e),
     };
     let mut bytes = Vec::new();
-    (&mut file).take(21).read_to_end(&mut bytes)?;
+    (&mut file).take(37).read_to_end(&mut bytes)?;
     drop(file);
-    let guid = parse_lease(&bytes)?;
-    let name = service_logger(&guid);
+    let manifest = manifest_guid.is_some();
+    let (guid, nonce) = match manifest_guid {
+        Some(g) => (g, parse_manifest_lease(&bytes, &g)?),
+        None => {
+            let g = parse_lease(&bytes)?;
+            (g, g)
+        }
+    };
+    let name = service_logger(&nonce);
     // Query with ZERO input GUID; compare returned identity and recover
     // only the returned session handle. Do not issue any stop by name.
     let mut properties = Properties::new(&name, GUID::from_u128(0), false);
@@ -178,8 +230,12 @@ fn recover_service_trace(dir: &Path) -> io::Result<()> {
     if status != 0 {
         return Err(win_error("Query previously owned service trace", status));
     }
-    let handle = recovery_handle(&guid, &properties.header)?;
+    let handle = recovery_handle(&guid, &properties.header, manifest)?;
     let mut stop = Properties::new(&name, guid, true);
+    if manifest {
+        stop.header.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_STOP_ON_HYBRID_SHUTDOWN;
+        stop.header.EnableFlags = 0;
+    }
     let status = unsafe {
         ControlTraceW(
             handle,
@@ -204,31 +260,25 @@ struct Session {
 }
 
 impl Session {
-    fn start(audit: bool, paths: bool, service_dir: Option<&Path>) -> io::Result<Self> {
-        Self::start_backend(audit, paths, service_dir, false)
-    }
-
     fn start_backend(
         audit: bool,
         paths: bool,
         service_dir: Option<&Path>,
         manifest: bool,
+        manifest_guid: Option<GUID>,
     ) -> io::Result<Self> {
-        if manifest && service_dir.is_some() {
-            // Installed candidate requires separately verified fixed-session
-            // ACL and ownership lifecycle. Keep that path unavailable.
+        if manifest_guid.is_some() != (manifest && service_dir.is_some()) {
             return Err(io::Error::other(
-                "Manifest service installation not yet qualified",
+                "Invalid manifest service identity configuration",
             ));
         }
-        let mut guid = GUID::from_u128(0);
-        // SAFETY: valid output pointer to GUID.
-        let hr = unsafe { CoCreateGuid(&mut guid) };
-        if hr < 0 {
-            return Err(io::Error::other(format!("CoCreateGuid failed: {hr:#x}")));
+        let nonce = new_guid()?;
+        let guid = manifest_guid.unwrap_or(nonce);
+        if manifest_guid.is_some() && same_guid(&nonce, &guid) {
+            return Err(io::Error::other("Trace epoch identity collision"));
         }
         let name: Vec<u16> = if service_dir.is_some() {
-            service_logger(&guid)
+            service_logger(&nonce)
         } else {
             format!(
                 "fluorite-probe-{}-{:08x}{:04x}{:04x}",
@@ -242,7 +292,7 @@ impl Session {
             .collect()
         };
         let lease = service_dir
-            .map(|dir| TraceLease::prepare(dir, &guid))
+            .map(|dir| TraceLease::prepare(dir, &guid, manifest_guid.as_ref().map(|_| &nonce)))
             .transpose()?;
         let mut props = Properties::new(&name, guid, audit);
         if manifest {
@@ -256,10 +306,18 @@ impl Session {
         // SAFETY: properties owns enough storage for the NUL-terminated name.
         let status = unsafe { StartTraceW(&mut handle, name.as_ptr(), &mut props.header) };
         if status != 0 {
-            return Err(win_error(
+            // A rejected StartTraceW did not establish ownership. Never
+            // retain a journal that would claim the rejected session.
+            let error = win_error(
                 "StartTraceW (own logger; no existing sessions changed)",
                 status,
-            ));
+            );
+            if let Some(lease) = lease {
+                lease.clear().map_err(|e| {
+                    io::Error::other(format!("{error}; clear unstarted lease: {e}"))
+                })?;
+            }
+            return Err(error);
         }
         let session = Self {
             handle,
@@ -522,16 +580,29 @@ pub fn capture_stream_backend<T>(
     manifest: bool,
     work: impl FnOnce() -> io::Result<T>,
 ) -> io::Result<(Capture, T)> {
-    capture_inner_backend(true, true, Some(ingress), None, manifest, work)
+    if manifest {
+        capture_inner_backend(true, true, Some(ingress), None, true, None, work)
+    } else {
+        capture_stream(ingress, work)
+    }
 }
 
 pub fn capture_service_stream<T>(
     ingress: stream::Ingress,
     dir: &Path,
+    manifest_guid: Option<GUID>,
     work: impl FnOnce() -> io::Result<T>,
 ) -> io::Result<(Capture, T)> {
-    recover_service_trace(dir)?;
-    capture_inner(true, true, Some(ingress), Some(dir), work)
+    recover_service_trace(dir, manifest_guid)?;
+    capture_inner_backend(
+        true,
+        true,
+        Some(ingress),
+        Some(dir),
+        manifest_guid.is_some(),
+        manifest_guid,
+        work,
+    )
 }
 fn capture_inner<T>(
     audit: bool,
@@ -540,7 +611,7 @@ fn capture_inner<T>(
     service_dir: Option<&Path>,
     work: impl FnOnce() -> io::Result<T>,
 ) -> io::Result<(Capture, T)> {
-    capture_inner_backend(audit, paths, stream, service_dir, false, work)
+    capture_inner_backend(audit, paths, stream, service_dir, false, None, work)
 }
 
 fn capture_inner_backend<T>(
@@ -549,11 +620,12 @@ fn capture_inner_backend<T>(
     stream: Option<stream::Ingress>,
     service_dir: Option<&Path>,
     manifest: bool,
+    manifest_guid: Option<GUID>,
     work: impl FnOnce() -> io::Result<T>,
 ) -> io::Result<(Capture, T)> {
     let health = stream.as_ref().map(stream::Ingress::health_signal);
     let start_before = identity::qpc()?;
-    let mut session = Session::start_backend(audit, paths, service_dir, manifest)?;
+    let mut session = Session::start_backend(audit, paths, service_dir, manifest, manifest_guid)?;
     if let Some(ref signal) = health {
         signal.begin(start_before, identity::qpc()?)?;
     }
@@ -716,7 +788,7 @@ fn capture_inner_backend<T>(
 // Elevated diagnostic with a unique scratch journal and only its own trace.
 // Keep the original Session guard alive: if recovery fails, its original
 // handle still stops that exact trace on drop.
-pub fn test_service_trace_lease() -> io::Result<()> {
+pub fn test_service_trace_lease(manifest: bool) -> io::Result<()> {
     struct Scratch(PathBuf);
     impl Drop for Scratch {
         fn drop(&mut self) {
@@ -730,9 +802,14 @@ pub fn test_service_trace_lease() -> io::Result<()> {
         identity::qpc()?
     )));
     std::fs::create_dir(&dir.0)?;
-    let mut session = Session::start(true, true, Some(&dir.0))?;
+    let configured = if manifest { Some(new_guid()?) } else { None };
+    let mut session = Session::start_backend(true, true, Some(&dir.0), manifest, configured)?;
     let bytes = std::fs::read(dir.0.join(TRACE_LEASE))?;
-    if !same_guid(&parse_lease(&bytes)?, &session.guid) {
+    let name_key = match configured {
+        Some(g) => parse_manifest_lease(&bytes, &g)?,
+        None => parse_lease(&bytes)?,
+    };
+    if service_logger(&name_key) != session.name {
         return Err(io::Error::other("Diagnostic trace lease mismatch"));
     }
     let direct = session.control(EVENT_TRACE_CONTROL_QUERY)?;
@@ -765,7 +842,7 @@ pub fn test_service_trace_lease() -> io::Result<()> {
         by_name.header.EnableFlags,
         by_name.header.LogFileNameOffset
     );
-    recover_service_trace(&dir.0)?;
+    recover_service_trace(&dir.0, configured)?;
     session.stopped = true;
     session.lease.take();
     let mut query = Properties::new(&session.name, GUID::from_u128(0), false);
@@ -799,16 +876,38 @@ mod lease_tests {
         let mut p = Properties::new(&name, guid, true);
         p.header.Wnode.Anonymous1.HistoricalContext = 42;
         p.header.LogFileMode |= EVENT_TRACE_STOP_ON_HYBRID_SHUTDOWN;
-        assert_eq!(recovery_handle(&guid, &p.header).unwrap().Value, 42);
+        assert_eq!(recovery_handle(&guid, &p.header, false).unwrap().Value, 42);
         p.header.LogFileMode ^=
             EVENT_TRACE_STOP_ON_HYBRID_SHUTDOWN | EVENT_TRACE_PERSIST_ON_HYBRID_SHUTDOWN;
-        assert!(recovery_handle(&guid, &p.header).is_err());
+        assert!(recovery_handle(&guid, &p.header, false).is_err());
         p.header.LogFileMode ^=
             EVENT_TRACE_STOP_ON_HYBRID_SHUTDOWN | EVENT_TRACE_PERSIST_ON_HYBRID_SHUTDOWN;
         p.header.Wnode.Guid = GUID::from_u128(1);
-        assert!(recovery_handle(&guid, &p.header).is_err());
+        assert!(recovery_handle(&guid, &p.header, false).is_err());
         p.header.Wnode.Guid = guid;
         p.header.EnableFlags = 0;
-        assert!(recovery_handle(&guid, &p.header).is_err());
+        assert!(recovery_handle(&guid, &p.header, false).is_err());
+    }
+    #[test]
+    fn manifest_lease_requires_exact_configured_guid_and_distinct_epoch() {
+        let g = GUID::from_u128(0x3d604f1a_fda4_4440_9abb_2354b14e3da2);
+        let epoch = GUID::from_u128(0x7683e9e4_fd24_4e64_986c_597691afaa9b);
+        let b = [b"FTR2".as_slice(), &guid_bytes(&g), &guid_bytes(&epoch)].concat();
+        assert!(same_guid(&parse_manifest_lease(&b, &g).unwrap(), &epoch));
+        assert!(parse_manifest_lease(&b, &epoch).is_err());
+        assert!(parse_manifest_lease(&b[..35], &g).is_err());
+        assert!(parse_lease(&b).is_err());
+        let repeat = [b"FTR2".as_slice(), &guid_bytes(&g), &guid_bytes(&g)].concat();
+        assert!(parse_manifest_lease(&repeat, &g).is_err());
+        let name = service_logger(&epoch);
+        let mut p = Properties::new(&name, g, true);
+        p.header.Wnode.Anonymous1.HistoricalContext = 42;
+        p.header.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_STOP_ON_HYBRID_SHUTDOWN;
+        p.header.EnableFlags = 0;
+        assert_eq!(recovery_handle(&g, &p.header, true).unwrap().Value, 42);
+        assert!(recovery_handle(&g, &p.header, false).is_err());
+        assert!(recovery_handle(&epoch, &p.header, true).is_err());
+        p.header.LogFileNameOffset = 1;
+        assert!(recovery_handle(&g, &p.header, true).is_err());
     }
 }

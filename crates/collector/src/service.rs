@@ -25,7 +25,10 @@ use windows_sys::Win32::{
 };
 pub const SERVICE_NAME: &str = "fluorite";
 pub const PIPE_NAME: &str = r"\\.\pipe\fluorite-read-v1";
+use windows_sys::core::GUID;
+
 static OPERATOR: OnceLock<String> = OnceLock::new();
+static MANIFEST_GUID: OnceLock<Option<GUID>> = OnceLock::new();
 static CONTROL: OnceLock<Control> = OnceLock::new();
 static EXIT: AtomicU32 = AtomicU32::new(0);
 
@@ -33,6 +36,7 @@ pub struct Config {
     pub operator: String,
     pub sid: String,
     pub(crate) dir: PathBuf,
+    pub(crate) manifest_guid: Option<GUID>,
 }
 #[derive(Default)]
 pub struct Control {
@@ -120,12 +124,17 @@ impl Status {
         check(unsafe { SetServiceStatus(self.0, &status) })
     }
 }
-fn preflight(operator: &str) -> Result<Config, u32> {
+fn preflight(operator: &str, manifest_guid: Option<GUID>) -> Result<Config, u32> {
     let operator = crate::service_security::operator_sid(operator).map_err(|_| 10u32)?;
     let sid = crate::service_security::service_identity().map_err(|_| 11u32)?;
     crate::service_security::installed_binary(&sid, &operator).map_err(|_| 12u32)?;
     let dir = crate::service_security::data_directory(&sid).map_err(|_| 13u32)?;
-    Ok(Config { operator, sid, dir })
+    Ok(Config {
+        operator,
+        sid,
+        dir,
+        manifest_guid,
+    })
 }
 fn wait_interruptible(control: &Control, duration: Duration) {
     let deadline = Instant::now() + duration;
@@ -197,11 +206,16 @@ impl Drop for OwnedSupervisor {
         }
     }
 }
-fn run_status(status: &Status, control: &'static Control, operator: &str) -> Result<(), u32> {
+fn run_status(
+    status: &Status,
+    control: &'static Control,
+    operator: &str,
+    manifest_guid: Option<GUID>,
+) -> Result<(), u32> {
     status
         .report(SERVICE_START_PENDING, 0, 1, 15_000)
         .map_err(|_| 1u32)?;
-    let config = preflight(operator)?;
+    let config = preflight(operator, manifest_guid)?;
     status
         .report(SERVICE_START_PENDING, 0, 2, 15_000)
         .map_err(|_| 1u32)?;
@@ -267,7 +281,9 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         return;
     }
     let status = Status(handle);
-    let result = std::panic::catch_unwind(|| run_status(&status, c, operator));
+    let result = std::panic::catch_unwind(|| {
+        run_status(&status, c, operator, MANIFEST_GUID.get().copied().flatten())
+    });
     let code = match result {
         Ok(Ok(())) => 0,
         Ok(Err(code)) => code,
@@ -277,7 +293,34 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     // No work after reporting STOPPED. All owned workers have joined.
     let _ = status.report(SERVICE_STOPPED, code, 0, 0);
 }
-pub fn dispatch(operator: &str) -> io::Result<()> {
+/// Require an installer-generated random UUID v4 in canonical form.
+/// Never accept a known system provider GUID, empty or ambiguous identity.
+pub(crate) fn parse_manifest_guid(value: &str) -> io::Result<GUID> {
+    if value.len() != 36
+        || !value.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+        || value.as_bytes()[14] != b'4'
+        || !matches!(
+            value.as_bytes()[19].to_ascii_lowercase(),
+            b'8' | b'9' | b'a' | b'b'
+        )
+    {
+        return Err(io::Error::other("Invalid manifest installer GUID"));
+    }
+    let raw = u128::from_str_radix(&value.replace('-', ""), 16)
+        .map_err(|_| io::Error::other("Invalid manifest installer GUID"))?;
+    Ok(GUID::from_u128(raw))
+}
+
+pub fn dispatch(operator: &str, manifest_guid: Option<GUID>) -> io::Result<()> {
+    MANIFEST_GUID
+        .set(manifest_guid)
+        .map_err(|_| io::Error::other("Service backend already initialized"))?;
     let operator = crate::service_security::operator_sid(operator)?;
     OPERATOR
         .set(operator)
@@ -468,5 +511,21 @@ mod tests {
         assert!(c.interrupted(2));
         c.power(18);
         assert!(c.interrupted(3));
+    }
+    #[test]
+    fn manifest_install_identity_requires_uuid_v4() {
+        let g = parse_manifest_guid("3d604f1a-fda4-4440-9abb-2354b14e3da2").unwrap();
+        assert_eq!(g.data1, 0x3d604f1a);
+        assert_eq!(g.data3, 0x4440);
+        assert_eq!(g.data4, [0x9a, 0xbb, 0x23, 0x54, 0xb1, 0x4e, 0x3d, 0xa2]);
+        for bad in [
+            "00000000-0000-0000-0000-000000000000",
+            "{3d604f1a-fda4-4440-9abb-2354b14e3da2}",
+            "3d604f1a-fda4-4440-1abb-2354b14e3da2",
+            "3d604f1a-fda4-2440-9abb-2354b14e3da2",
+            "abc",
+        ] {
+            assert!(parse_manifest_guid(bad).is_err());
+        }
     }
 }
