@@ -24,7 +24,7 @@ use windows_sys::Win32::{
     System::{
         IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
         Pipes::{
-            ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeServerProcessId,
+            ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId,
             ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_TYPE_BYTE, PIPE_WAIT,
         },
@@ -268,12 +268,24 @@ fn server(
         |ov, _| unsafe { ConnectNamedPipe(h.0, ov) },
         true,
     )?;
+    let reader = worker
+        .reader()
+        .map_err(|_| io::Error::other("Reader unavailable"))?;
+    serve_connected(h, allowed, deadline, |req| {
+        protocol::dispatch(&reader, recent, req)
+    })
+}
+fn serve_connected(
+    h: &Handle,
+    allowed: &str,
+    deadline: Instant,
+    dispatch: impl FnOnce(protocol::Request) -> io::Result<Vec<u8>>,
+) -> io::Result<()> {
     let (kind, body) = receive(h.0, protocol::REQUEST_MAX, deadline)?;
     authenticate(h.0, allowed)?;
     let req = protocol::parse(kind, &body)?;
-    let reply = protocol::dispatch(worker, recent, req)?;
+    let reply = dispatch(req)?;
     write(h.0, &reply, deadline)?;
-    // Do not discard unread bytes by closing immediately; bounded ACK.
     let mut ack = [0];
     read(h.0, &mut ack, deadline)?;
     if ack != [0xAC] {
@@ -309,6 +321,482 @@ fn exchange(h: &Handle, request: &[u8]) -> io::Result<(u8, Vec<u8>)> {
     let response = receive(h.0, protocol::RESPONSE_MAX, deadline)?;
     write(h.0, &[0xAC], deadline)?;
     Ok(response)
+}
+// One stable pipe instance; reconnect on the same handle rather than
+// surrendering its name between sessions. Only the dedicated transport thread
+// performs I/O or queries. The capture thread publishes immutable snapshots.
+use crate::destination::Recent;
+use fluorite_history::timeline::worker::Reader;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+
+#[derive(Default, Debug, Clone, Copy)]
+pub struct LiveStats {
+    pub completed: u64,
+    pub rejected: u64,
+    pub timed_out: u64,
+}
+pub struct LivePipe {
+    shared: Arc<Mutex<Option<Arc<Recent>>>>,
+    stop: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<io::Result<LiveStats>>>,
+}
+// Keep the same pending connect outstanding while idle. Poll only the
+// completion event plus stop flag; cancel/drain once on actual shutdown.
+fn accept_live(h: HANDLE, stop: &AtomicBool) -> io::Result<bool> {
+    let ev = Handle::new(unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) })?;
+    let mut over: OVERLAPPED = unsafe { std::mem::zeroed() };
+    over.hEvent = ev.0;
+    if unsafe { ConnectNamedPipe(h, &mut over) } != 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error().map(|v| v as u32) {
+        Some(ERROR_PIPE_CONNECTED) => return Ok(true),
+        Some(ERROR_IO_PENDING) => {}
+        _ => return Err(error),
+    }
+    loop {
+        let wait = unsafe { WaitForSingleObject(over.hEvent, 100) };
+        if wait == WAIT_OBJECT_0 {
+            let mut done = 0;
+            check(unsafe { GetOverlappedResult(h, &over, &mut done, 0) })?;
+            return Ok(true);
+        }
+        if wait != WAIT_TIMEOUT || stop.load(Ordering::Acquire) {
+            let err = if wait != WAIT_TIMEOUT {
+                Some(io::Error::last_os_error())
+            } else {
+                None
+            };
+            unsafe {
+                CancelIoEx(h, &over);
+                let mut ignored = 0;
+                GetOverlappedResult(h, &over, &mut ignored, 1);
+            }
+            return match err {
+                Some(e) => Err(e),
+                None => Ok(false),
+            };
+        }
+    }
+}
+impl LivePipe {
+    pub fn start(name: String, reader: Reader) -> io::Result<Self> {
+        let allowed = own_sid()?;
+        let shared = Arc::new(Mutex::new(None::<Arc<Recent>>));
+        let stop = Arc::new(AtomicBool::new(false));
+        let snapshots = Arc::clone(&shared);
+        let stopping = Arc::clone(&stop);
+        let (ready, wait) = std::sync::mpsc::sync_channel(1);
+        let join = std::thread::Builder::new()
+            .name("fluorite-local-read-interface".into())
+            .spawn(move || {
+                let h = match create(&name, &allowed) {
+                    Ok(h) => {
+                        let _ = ready.send(Ok(()));
+                        h
+                    }
+                    Err(e) => {
+                        let _ = ready.send(Err(e.to_string()));
+                        return Err(e);
+                    }
+                };
+                let mut stats = LiveStats::default();
+                while !stopping.load(Ordering::Acquire) {
+                    match accept_live(h.0, &stopping) {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(e) if matches!(e.raw_os_error(), Some(232 | 233)) => {
+                            unsafe {
+                                DisconnectNamedPipe(h.0);
+                            }
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                    if stopping.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let result = serve_connected(&h, &allowed, Instant::now() + DEADLINE, |req| {
+                        let snapshot = snapshots
+                            .lock()
+                            .map_err(|_| io::Error::other("Publisher unavailable"))?
+                            .clone();
+                        if stopping.load(Ordering::Acquire) {
+                            return Err(io::Error::other("Publisher stopping"));
+                        }
+                        protocol::dispatch(&reader, snapshot.as_deref(), req)
+                    });
+                    match result {
+                        Ok(()) => stats.completed += 1,
+                        Err(e) => {
+                            stats.rejected += 1;
+                            if e.kind() == io::ErrorKind::TimedOut {
+                                stats.timed_out += 1;
+                            }
+                        }
+                    }
+                    unsafe {
+                        DisconnectNamedPipe(h.0);
+                    }
+                    // Bound successful/failing client churn as well as concurrent
+                    // read admission; a single external client cannot flood DB.
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Ok(stats)
+            })?;
+        match wait.recv_timeout(Duration::from_secs(2)) {
+            Ok(Ok(())) => Ok(Self {
+                shared,
+                stop,
+                join: Some(join),
+            }),
+            outcome => {
+                stop.store(true, Ordering::Release);
+                let _ = join.join();
+                Err(io::Error::other(format!(
+                    "Local read interface startup: {outcome:?}"
+                )))
+            }
+        }
+    }
+    pub fn publish(&self, recent: &Recent) -> io::Result<()> {
+        if self.join.as_ref().is_none_or(|j| j.is_finished()) {
+            return Err(io::Error::other("Local read interface stopped"));
+        }
+        let copy = Arc::new(recent.clone());
+        *self
+            .shared
+            .lock()
+            .map_err(|_| io::Error::other("Publisher unavailable"))? = Some(copy);
+        Ok(())
+    }
+    pub fn finish(mut self) -> io::Result<LiveStats> {
+        self.stop.store(true, Ordering::Release);
+        self.join
+            .take()
+            .ok_or_else(|| io::Error::other("Interface not running"))?
+            .join()
+            .map_err(|_| io::Error::other("Interface panicked"))?
+    }
+}
+impl Drop for LivePipe {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+pub fn live_name(pid: u32) -> String {
+    format!(r"\\.\pipe\fluorite-live-fixture-{pid}")
+}
+fn connect_live(pid: u32) -> io::Result<Handle> {
+    let name = live_name(pid);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match open(&name, pid) {
+            Ok(h) => return Ok(h),
+            Err(e) if e.kind() != io::ErrorKind::PermissionDenied && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(30))
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+fn live_query(pid: u32, kind: u8, body: &[u8]) -> io::Result<Vec<u8>> {
+    let h = connect_live(pid)?;
+    let (code, reply) = exchange(&h, &protocol::frame(kind, body, protocol::REQUEST_MAX)?)?;
+    if code != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "Live view unavailable",
+        ));
+    }
+    Ok(reply)
+}
+fn u64_at(bytes: &[u8], at: usize) -> io::Result<u64> {
+    Ok(u64::from_le_bytes(
+        bytes
+            .get(at..at + 8)
+            .ok_or_else(|| io::Error::other("Short live reply"))?
+            .try_into()
+            .unwrap(),
+    ))
+}
+fn live_window(pid: u32) -> io::Result<(i64, i64)> {
+    let b = live_query(pid, 4, &[])?;
+    if b.len() != 16 {
+        return Err(io::Error::other("Invalid live window"));
+    }
+    let (start, end) = (u64_at(&b, 0)? as i64, u64_at(&b, 8)? as i64);
+    if start < 0 || end <= start || end - start > 300 {
+        return Err(io::Error::other("Invalid live window bounds"));
+    }
+    Ok((start, end))
+}
+fn verify_live_peers(pid: u32) -> io::Result<i64> {
+    let b = live_query(pid, 3, &[0])?;
+    if b.len() < 84 {
+        return Err(io::Error::other("Short peer reply"));
+    }
+    let (start, end) = (u64_at(&b, 0)? as i64, u64_at(&b, 8)? as i64);
+    if start < 0 || end <= start || end - start > 300 {
+        return Err(io::Error::other("Invalid peer window"));
+    }
+    let count = u32::from_le_bytes(b[80..84].try_into().unwrap()) as usize;
+    if count > 2560 || b.len() != 84 + 44 * count {
+        return Err(io::Error::other("Peer response count mismatch"));
+    }
+    let mut sums = [u64_at(&b, 56)?, u64_at(&b, 64)?, u64_at(&b, 72)?];
+    for i in 0..count {
+        let at = 84 + 44 * i;
+        if ![6, 17].contains(&b[at]) || ![4, 6].contains(&b[at + 1]) {
+            return Err(io::Error::other("Invalid peer protocol"));
+        }
+        for (j, sum) in sums.iter_mut().enumerate() {
+            *sum = sum
+                .checked_add(u64_at(&b, at + 20 + j * 8)?)
+                .ok_or_else(|| io::Error::other("Peer byte overflow"))?;
+        }
+    }
+    let mut req = Vec::new();
+    for n in [start, end, 1] {
+        req.extend(n.to_le_bytes());
+    }
+    req.push(0);
+    let g = live_query(pid, 2, &req)?;
+    let points = (end - start) as usize;
+    if g.len() != 20 + 64 * points
+        || u64_at(&g, 0)? != 1
+        || u64_at(&g, 8)? != 1
+        || u32::from_le_bytes(g[16..20].try_into().unwrap()) as usize != points
+    {
+        return Err(io::Error::other("Invalid graph response"));
+    }
+    let mut totals = [0u64; 3];
+    let mut observed = 0u64;
+    let mut complete = 0u64;
+    for i in 0..points {
+        let at = 20 + i * 64;
+        if u64_at(&g, at)? != (start + i as i64) as u64 {
+            return Err(io::Error::other("Graph ordering mismatch"));
+        }
+        for (j, sum) in totals.iter_mut().enumerate() {
+            *sum = sum
+                .checked_add(u64_at(&g, at + 8 + j * 8)?)
+                .ok_or_else(|| io::Error::other("Graph byte overflow"))?;
+        }
+        observed += u64_at(&g, at + 48)?;
+        complete += u64_at(&g, at + 56)?;
+    }
+    if totals != sums
+        || totals != [u64_at(&b, 32)?, u64_at(&b, 40)?, u64_at(&b, 48)?]
+        || observed != u64_at(&b, 16)?
+        || complete != u64_at(&b, 24)?
+    {
+        return Err(io::Error::other(
+            "Concurrent published peer/graph totals disagree",
+        ));
+    }
+    Ok(end)
+}
+pub fn live_client(pid: u32, seconds: u64) -> io::Result<()> {
+    if pid == 0 || !(15..=110).contains(&seconds) {
+        return Err(io::Error::other("Invalid diagnostic client parameters"));
+    }
+    let started = Instant::now();
+    let first = loop {
+        match live_window(pid) {
+            Ok((_, end)) => break end,
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    && started.elapsed() < Duration::from_secs(15) =>
+            {
+                std::thread::sleep(Duration::from_millis(300))
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    // Hold a partially transmitted request longer than the server deadline.
+    // The independent collector must continue to finalize and commit.
+    let stall = connect_live(pid)?;
+    write(stall.0, b"F", Instant::now() + Duration::from_secs(1))?;
+    std::thread::sleep(Duration::from_millis(4750));
+    drop(stall);
+    let mut verified = 0u64;
+    let mut advances = 0u64;
+    let mut last = first;
+    let mut max_ms = 0f64;
+    while started.elapsed() < Duration::from_secs(seconds) {
+        let t = Instant::now();
+        match verify_live_peers(pid) {
+            Ok(end) => {
+                if end < last {
+                    return Err(io::Error::other("Published watermark moved backwards"));
+                }
+                if end > last {
+                    advances += 1;
+                    last = end;
+                }
+                verified += 1;
+                max_ms = max_ms.max(t.elapsed().as_secs_f64() * 1000.);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    if verified < 5 || advances < 2 || last - first < 5 {
+        return Err(io::Error::other(
+            "Live reader did not observe ongoing capture",
+        ));
+    }
+    println!(
+        "Independent live reader: {verified} matched peer/graph replies, {advances} advancing committed windows spanning {}s; stalled client recovered; worst query pair {:.1}ms",
+        last - first,
+        max_ms
+    );
+    Ok(())
+}
+pub struct LiveClient(std::process::Child);
+impl LiveClient {
+    pub fn start(seconds: u64) -> io::Result<Self> {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        Ok(Self(
+            Command::new(std::env::current_exe()?)
+                .args([
+                    "ipc-live-client",
+                    &std::process::id().to_string(),
+                    &seconds.to_string(),
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .creation_flags(0x08000000)
+                .spawn()?,
+        ))
+    }
+    pub fn finish(mut self) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(s) = self.0.try_wait()? {
+                return if s.success() {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("Independent reader failed"))
+                };
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::other("Independent reader deadline"));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+}
+impl Drop for LiveClient {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+// Actual separate process exercising reconnects against a continuously
+// committed synthetic fixture without elevation or real-user traffic.
+pub fn live_selftest() -> Result<(), Box<dyn std::error::Error>> {
+    use fluorite_history::{
+        AppId,
+        timeline::{AppSecond, Policy, Second, TimelineBatch, worker::Worker},
+    };
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", self.0.display()));
+            }
+        }
+    }
+    let pid = std::process::id();
+    let scratch = Scratch(std::env::temp_dir().join(format!(
+        "fluorite-live-{pid}-{}.sqlite",
+        crate::identity::qpc()?
+    )));
+    let epoch = [0x61; 16];
+    let (worker, _) = Worker::start(scratch.0.clone(), Policy::default(), epoch, false)?;
+    let pipe = LivePipe::start(live_name(pid), worker.reader()?)?;
+    let mut recent = Recent::default();
+    let app = AppId::verified(r"C:\synthetic.exe")?;
+    let client = LiveClient::start(20)?;
+    let started = Instant::now();
+    for seq in 1..=22u64 {
+        let at = 10_000 + seq as i64;
+        let bytes = 100 + seq as u32;
+        let peer = crate::destination::Peer {
+            transport: crate::net::Protocol::Tcp,
+            address: "192.0.2.1:443".parse()?,
+        };
+        recent.advance(at);
+        recent.observe(
+            Some(r"C:\synthetic.exe"),
+            crate::destination::Net {
+                peer,
+                network: crate::attribution::Network {
+                    pid: 1,
+                    time: 0,
+                    direction: crate::net::Direction::Send,
+                    bytes,
+                },
+            },
+        );
+        let mut id = [0; 16];
+        id[..8].copy_from_slice(&seq.to_le_bytes());
+        let batch = TimelineBatch::new(
+            epoch,
+            seq,
+            id,
+            at + 1,
+            vec![Second {
+                at,
+                complete: true,
+                apps: vec![AppSecond {
+                    app: app.clone(),
+                    sent: bytes.into(),
+                    received: 0,
+                    events: 1,
+                }],
+            }],
+        )?;
+        worker
+            .try_write(batch)
+            .map_err(|_| io::Error::other("Synthetic live write admission"))?
+            .recv_timeout(Duration::from_secs(2))?
+            .outcome
+            .map_err(io::Error::other)?;
+        pipe.publish(&recent)?;
+        std::thread::sleep(
+            (started + Duration::from_secs(seq)).saturating_duration_since(Instant::now()),
+        );
+    }
+    client.finish()?;
+    let stats = pipe.finish()?;
+    if stats.completed < 10 || stats.timed_out != 1 {
+        return Err(io::Error::other("Unexpected live interface recovery counts").into());
+    }
+    let done = worker.shutdown()?;
+    if !done.clean || !done.checkpoint_complete {
+        return Err(io::Error::other("Synthetic writer shutdown incomplete").into());
+    }
+    println!(
+        "Synthetic continuous transport: {} completed requests, {} rejected, {} timeouts, clean shutdown.",
+        stats.completed, stats.rejected, stats.timed_out
+    );
+    Ok(())
 }
 // Disposable two-process test of the actual framed transport. The expected
 // peer PID is passed by the launching parent; installed clients must use SCM.
@@ -611,6 +1099,75 @@ mod tests {
             Worker::start(scratch.0.clone(), Policy::default(), [9; 16], false).unwrap();
         test(&worker);
         assert!(worker.shutdown().unwrap().clean);
+    }
+    #[test]
+    fn stable_live_pipe_reconnects_after_stall_while_writer_commits() {
+        use fluorite_history::timeline::{Second, TimelineBatch};
+        with_worker(|worker| {
+            let name = name();
+            let pipe = LivePipe::start(name.clone(), worker.reader().unwrap()).unwrap();
+            let connect = || {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    match open(&name, std::process::id()) {
+                        Ok(h) => break h,
+                        Err(e) if Instant::now() < deadline => {
+                            assert_ne!(e.kind(), io::ErrorKind::PermissionDenied);
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(e) => panic!("Reconnect failed: {e}"),
+                    }
+                }
+            };
+            let query = |kind, body: &[u8]| {
+                let h = connect();
+                exchange(
+                    &h,
+                    &protocol::frame(kind, body, protocol::REQUEST_MAX).unwrap(),
+                )
+                .unwrap()
+            };
+            assert_eq!(query(4, &[]).0, 1);
+            let stalled = connect();
+            write(stalled.0, b"F", Instant::now() + DEADLINE).unwrap();
+            let now = Instant::now();
+            let batch = TimelineBatch::new(
+                [9; 16],
+                1,
+                [8; 16],
+                10,
+                vec![Second {
+                    at: 9,
+                    complete: true,
+                    apps: vec![],
+                }],
+            )
+            .unwrap();
+            let receipt = worker
+                .try_write(batch)
+                .ok()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap();
+            assert!(receipt.outcome.is_ok());
+            assert!(now.elapsed() < Duration::from_secs(2));
+            let mut recent = Recent::default();
+            recent.advance(9);
+            pipe.publish(&recent).unwrap();
+            std::thread::sleep(Duration::from_millis(4500));
+            drop(stalled);
+            let (code, window) = query(4, &[]);
+            assert_eq!(code, 0);
+            assert_eq!(window, [9i64.to_le_bytes(), 10i64.to_le_bytes()].concat());
+            assert_eq!(query(3, &[0]).1.len(), 84);
+            assert_eq!(query(1, &[]).1.len(), 160);
+            // The pipe name has remained owned across every reconnection.
+            assert!(create(&name, &own_sid().unwrap()).is_err());
+            let start = Instant::now();
+            let stats = pipe.finish().unwrap();
+            assert!(start.elapsed() < Duration::from_secs(1));
+            assert!(stats.completed >= 4 && stats.timed_out == 1);
+        });
     }
     #[test]
     fn real_pipe_status_and_graph() {

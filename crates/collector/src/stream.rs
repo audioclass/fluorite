@@ -589,9 +589,17 @@ struct StreamReport {
     queries: u64,
     max_query_ms: f64,
 }
-fn aggregate(rx: Receiver<Event>, path: PathBuf, clock: Clock) -> Result<StreamReport> {
+fn aggregate(rx: Receiver<Event>, path: PathBuf, clock: Clock, live: bool) -> Result<StreamReport> {
     let mut model = Model::new(clock);
     let mut history = History::new(path)?;
+    let interface = if live {
+        Some(crate::pipe::LivePipe::start(
+            crate::pipe::live_name(std::process::id()),
+            history.worker.reader()?,
+        )?)
+    } else {
+        None
+    };
     let mut last_poll = Instant::now();
     let mut last_graph = Instant::now();
     let mut begun = false;
@@ -651,6 +659,12 @@ fn aggregate(rx: Receiver<Event>, path: PathBuf, clock: Clock) -> Result<StreamR
                 let until = clock.second(at) - LAG;
                 history.add(model.finalize(until, None)?)?;
                 history.confirm(until.min(model.next))?;
+                if let Some(p) = &interface
+                    && model.next > model.first
+                    && history.last_confirmed >= model.next
+                {
+                    p.publish(&model.recent)?;
+                }
             }
             Ok(Event::End {
                 at,
@@ -695,6 +709,16 @@ fn aggregate(rx: Receiver<Event>, path: PathBuf, clock: Clock) -> Result<StreamR
             Totals::default(),
         )?;
         return Err(io::Error::other("Final capture health reported loss").into());
+    }
+    if let Some(p) = interface {
+        let stats = p.finish()?;
+        println!(
+            "Local interface: {} completed, {} rejected, {} timed out; stopped cleanly",
+            stats.completed, stats.rejected, stats.timed_out
+        );
+        if stats.completed < 10 || stats.timed_out < 1 {
+            return Err(io::Error::other("Live interface recovery unqualified").into());
+        }
     }
     let (committed, confirmed, health_checks, queries, max_query_ms) = history.finish(end + 1)?;
     Ok(StreamReport {
@@ -927,15 +951,27 @@ fn verify_store(
 }
 /// No persistent service, firewall changes, or exported traffic data.
 pub fn run(seconds: u64, controlled: bool) -> Result<bool> {
-    run_inner(seconds, controlled, None)
+    run_inner(seconds, controlled, None, false)
 }
 pub fn run_load(seconds: u64, rate: u64) -> Result<bool> {
     if !(10..=120).contains(&seconds) || !(1..=128).contains(&rate) {
         return Err(io::Error::other("Invalid streaming load parameters").into());
     }
-    run_inner(seconds, true, Some(rate))
+    run_inner(seconds, true, Some(rate), false)
 }
-fn run_inner(seconds: u64, controlled: bool, load_rate: Option<u64>) -> Result<bool> {
+pub fn run_live_ordinary(seconds: u64) -> Result<bool> {
+    if !(30..=120).contains(&seconds) {
+        return Err(io::Error::other("Live interface ordinary test needs 30-120 seconds").into());
+    }
+    run_inner(seconds, false, None, true)
+}
+pub fn run_live(seconds: u64, rate: u64) -> Result<bool> {
+    if !(30..=120).contains(&seconds) || !(1..=128).contains(&rate) {
+        return Err(io::Error::other("Invalid live interface parameters").into());
+    }
+    run_inner(seconds, true, Some(rate), true)
+}
+fn run_inner(seconds: u64, controlled: bool, load_rate: Option<u64>, live: bool) -> Result<bool> {
     if !(10..=180).contains(&seconds) {
         return Err(io::Error::other("Streaming test duration must be 10-180 seconds").into());
     }
@@ -953,15 +989,19 @@ fn run_inner(seconds: u64, controlled: bool, load_rate: Option<u64>) -> Result<b
     let failed = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&failed);
     let aggregator = thread::spawn(move || {
-        let result = aggregate(rx, worker_path, clock).map_err(|e| e.to_string());
+        let result = aggregate(rx, worker_path, clock, live).map_err(|e| e.to_string());
         if result.is_err() {
             signal.store(true, Ordering::Release);
         }
         result
     });
     let mut cases = Vec::new();
+    let mut client = None;
     let captured = crate::etw::capture_stream(Ingress::new(tx), || {
         let mut duration = seconds;
+        if live {
+            client = Some(crate::pipe::LiveClient::start(seconds - 10)?);
+        }
         if let Some(f) = &fixture {
             if let Some(rate) = load_rate {
                 let paths = f.paths();
@@ -984,6 +1024,9 @@ fn run_inner(seconds: u64, controlled: bool, load_rate: Option<u64>) -> Result<b
         .join()
         .map_err(|_| io::Error::other("Aggregator panicked"))?
         .map_err(io::Error::other);
+    if let Some(c) = client {
+        c.finish()?;
+    }
     let report = aggregated?;
     let (capture, ()) = captured?;
     verify_store(

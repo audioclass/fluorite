@@ -1,6 +1,6 @@
 use fluorite_history::{
     AppId,
-    timeline::{Graph, MAX_GRAPH_POINTS, TierStatus, worker::Worker},
+    timeline::{Graph, MAX_GRAPH_POINTS, TierStatus, worker::Reader},
 };
 use std::io;
 
@@ -12,6 +12,7 @@ pub const HEADER: usize = 9;
 #[derive(Debug, PartialEq, Eq)]
 pub enum Request {
     Status,
+    LiveWindow,
     Peers {
         app: Option<AppId>,
     },
@@ -61,6 +62,7 @@ fn selector(kind: u8, bytes: &[u8]) -> io::Result<Option<AppId>> {
 pub fn parse(kind: u8, body: &[u8]) -> io::Result<Request> {
     match (kind, body) {
         (1, []) => Ok(Request::Status),
+        (4, []) => Ok(Request::LiveWindow),
         (3, [selector_kind, bytes @ ..]) if body.len() <= REQUEST_MAX => Ok(Request::Peers {
             app: selector(*selector_kind, bytes)?,
         }),
@@ -121,7 +123,7 @@ fn graph_body(g: Graph) -> Vec<u8> {
     out
 }
 fn peer_body(
-    worker: &Worker,
+    worker: &Reader,
     recent: &crate::destination::Recent,
     app: Option<AppId>,
 ) -> io::Result<Vec<u8>> {
@@ -221,12 +223,18 @@ fn peer_body(
 // Read-only, no SQL, files, executable launch, policy or firewall actions.
 // The sole worker owns the connection. Errors deliberately contain no paths.
 pub fn dispatch(
-    worker: &Worker,
+    worker: &Reader,
     recent: Option<&crate::destination::Recent>,
     req: Request,
 ) -> io::Result<Vec<u8>> {
     let result: fluorite_history::Result<Vec<u8>> = match req {
         Request::Status => worker.read_status().map(status_body),
+        Request::LiveWindow => recent
+            .map(|r| {
+                let (start, end) = r.range();
+                [start.to_le_bytes(), end.to_le_bytes()].concat()
+            })
+            .ok_or_else(|| invalid().into()),
         Request::Peers { app } => recent
             .ok_or_else(|| invalid().into())
             .and_then(|r| peer_body(worker, r, app).map_err(Into::into)),

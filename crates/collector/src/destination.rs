@@ -34,7 +34,7 @@ pub struct Net {
     pub network: Network,
     pub peer: Peer,
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Minute {
     start: i64,
     apps: HashMap<String, HashMap<Peer, Totals>>,
@@ -44,6 +44,7 @@ struct Minute {
 }
 /// Retains the current aligned UTC minute plus the previous four; no
 /// restart history claim. Exact application totals remain in the timeline.
+#[derive(Clone)]
 pub struct Recent {
     minutes: VecDeque<Minute>,
     first: Option<i64>,
@@ -114,6 +115,13 @@ impl Recent {
     /// independently committed app timeline over this very same interval.
     /// Global overflow is supplied separately and never attributed to a
     /// different app or fabricated as a specific destination.
+    pub fn range(&self) -> (i64, i64) {
+        let start = self
+            .minutes
+            .front()
+            .map_or(self.end, |m| m.start.max(self.first.unwrap_or(m.start)));
+        (start, self.end)
+    }
     pub fn detail(&self, app: Option<&str>) -> Detail {
         let start = self
             .minutes

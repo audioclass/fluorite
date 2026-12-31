@@ -157,6 +157,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let args: Vec<String> = std::env::args().collect();
     let command = args.get(1).map(String::as_str);
+    if command == Some("ipc-live-client") {
+        let pid = args
+            .get(2)
+            .ok_or_else(|| io::Error::other("Missing test PID"))?
+            .parse()?;
+        let seconds = args
+            .get(3)
+            .ok_or_else(|| io::Error::other("Missing test duration"))?
+            .parse()?;
+        return Ok(pipe::live_client(pid, seconds)?);
+    }
+    if command == Some("ipc-live-selftest") {
+        return pipe::live_selftest();
+    }
     if command == Some("ipc-selftest") {
         return pipe::selftest();
     }
@@ -279,6 +293,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             );
             clean && plausible
+        }
+        Some("stream-ipc-capture") => {
+            let seconds: u64 = args.get(2).map(String::as_str).unwrap_or("90").parse()?;
+            let clean = stream::run_live_ordinary(seconds)?;
+            metrics::print(start.elapsed())?;
+            println!(
+                "Live ordinary collector/IPC/history comparison: {}",
+                if clean { "PASS" } else { "NOT QUALIFIED" }
+            );
+            clean
+        }
+        Some("stream-ipc") => {
+            let seconds: u64 = args.get(2).map(String::as_str).unwrap_or("60").parse()?;
+            let rate: u64 = args.get(3).map(String::as_str).unwrap_or("64").parse()?;
+            let clean = stream::run_live(seconds, rate)?;
+            metrics::print(start.elapsed())?;
+            println!(
+                "Live collector/IPC/history comparison: {}",
+                if clean { "PASS" } else { "NOT QUALIFIED" }
+            );
+            clean
         }
         Some("stream-load") => {
             let seconds: u64 = args.get(2).map(String::as_str).unwrap_or("60").parse()?;

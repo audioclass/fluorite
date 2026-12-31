@@ -8,7 +8,7 @@ use crate::{AppId, EpochStart, Result};
 use std::{
     io,
     path::PathBuf,
-    sync::mpsc::{self, Receiver, SyncSender, TrySendError},
+    sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
     thread::{self, JoinHandle},
 };
 const CAPACITY: usize = 4;
@@ -68,9 +68,87 @@ fn close(db: &mut Timeline, epoch: [u8; 16], failed: bool) -> Result<Shutdown> {
         checkpoint_complete: db.checkpoint()?,
     })
 }
-fn serve(mut db: Timeline, epoch: [u8; 16], rx: Receiver<Request>) {
+enum ReadRequest {
+    Graph {
+        start: i64,
+        end: i64,
+        step: i64,
+        app: Option<AppId>,
+        reply: Reply<Graph>,
+    },
+    Status(Reply<[TierStatus; 4]>),
+}
+/// Cloneable read-only lane, independent of the bounded write/control queue.
+#[derive(Clone)]
+pub struct Reader {
+    tx: SyncSender<ReadRequest>,
+}
+impl Reader {
+    pub fn read_graph(&self, start: i64, end: i64, step: i64, app: Option<AppId>) -> Result<Graph> {
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .try_send(ReadRequest::Graph {
+                start,
+                end,
+                step,
+                app,
+                reply,
+            })
+            .map_err(|_| io::Error::other("Timeline busy"))?;
+        Ok(rx
+            .recv_timeout(std::time::Duration::from_secs(2))?
+            .map_err(io::Error::other)?)
+    }
+    pub fn read_status(&self) -> Result<[TierStatus; 4]> {
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .try_send(ReadRequest::Status(reply))
+            .map_err(|_| io::Error::other("Timeline busy"))?;
+        Ok(rx
+            .recv_timeout(std::time::Duration::from_secs(2))?
+            .map_err(io::Error::other)?)
+    }
+}
+fn service_read(db: &Timeline, request: ReadRequest) {
+    match request {
+        ReadRequest::Graph {
+            start,
+            end,
+            step,
+            app,
+            reply,
+        } => {
+            let _ = reply.send(
+                db.graph(start, end, step, app.as_ref())
+                    .map_err(|e| e.to_string()),
+            );
+        }
+        ReadRequest::Status(reply) => {
+            let _ = reply.send(db.status().map_err(|e| e.to_string()));
+        }
+    }
+}
+fn serve(mut db: Timeline, epoch: [u8; 16], rx: Receiver<Request>, reads: Receiver<ReadRequest>) {
     let mut failed = false;
-    while let Ok(request) = rx.recv() {
+    loop {
+        // Owner writes, control and shutdown win over queued external reads.
+        // One in-progress SQL read may finish, but readers cannot occupy
+        // a writer slot or keep the writer alive after its owner drops.
+        let request = match rx.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Disconnected) => break,
+            Err(TryRecvError::Empty) => {
+                if let Ok(query) = reads.try_recv() {
+                    service_read(&db, query);
+                    continue;
+                }
+                match rx.recv_timeout(std::time::Duration::from_millis(25)) {
+                    Ok(r) => r,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        };
         match request {
             Request::Write(batch, reply) => {
                 let outcome = db.write(&batch).map_err(|e| e.to_string());
@@ -127,6 +205,7 @@ fn serve(mut db: Timeline, epoch: [u8; 16], rx: Receiver<Request>) {
 }
 pub struct Worker {
     tx: Option<SyncSender<Request>>,
+    reader: Option<Reader>,
     join: Option<JoinHandle<()>>,
 }
 impl Worker {
@@ -137,6 +216,7 @@ impl Worker {
         recover_unclean: bool,
     ) -> Result<(Self, EpochStart)> {
         let (tx, rx) = mpsc::sync_channel(CAPACITY);
+        let (read_tx, read_rx) = mpsc::sync_channel(1);
         let (ready, wait) = mpsc::sync_channel(1);
         let join = thread::Builder::new()
             .name("fluorite-timeline-writer".into())
@@ -147,7 +227,7 @@ impl Worker {
                 }) {
                     Ok((db, start)) => {
                         if ready.send(Ok(start)).is_ok() {
-                            serve(db, epoch, rx)
+                            serve(db, epoch, rx, read_rx)
                         }
                     }
                     Err(e) => {
@@ -159,6 +239,7 @@ impl Worker {
             Ok(Ok(start)) => Ok((
                 Self {
                     tx: Some(tx),
+                    reader: Some(Reader { tx: read_tx }),
                     join: Some(join),
                 },
                 start,
@@ -203,34 +284,16 @@ impl Worker {
             .map_err(|_| io::Error::other("Timeline worker disconnected"))?;
         Ok(rx.recv()?.map_err(io::Error::other)?)
     }
-    // IPC callers may not wait indefinitely or fill the writer queue.
+    pub fn reader(&self) -> Result<Reader> {
+        self.reader
+            .clone()
+            .ok_or_else(|| io::Error::other("Timeline worker closed").into())
+    }
     pub fn read_graph(&self, start: i64, end: i64, step: i64, app: Option<AppId>) -> Result<Graph> {
-        let (reply, rx) = mpsc::channel();
-        self.tx
-            .as_ref()
-            .ok_or_else(|| io::Error::other("Timeline worker closed"))?
-            .try_send(Request::Graph {
-                start,
-                end,
-                step,
-                app,
-                reply,
-            })
-            .map_err(|_| io::Error::other("Timeline busy"))?;
-        Ok(rx
-            .recv_timeout(std::time::Duration::from_secs(2))?
-            .map_err(io::Error::other)?)
+        self.reader()?.read_graph(start, end, step, app)
     }
     pub fn read_status(&self) -> Result<[TierStatus; 4]> {
-        let (reply, rx) = mpsc::channel();
-        self.tx
-            .as_ref()
-            .ok_or_else(|| io::Error::other("Timeline worker closed"))?
-            .try_send(Request::Status(reply))
-            .map_err(|_| io::Error::other("Timeline busy"))?;
-        Ok(rx
-            .recv_timeout(std::time::Duration::from_secs(2))?
-            .map_err(io::Error::other)?)
+        self.reader()?.read_status()
     }
     pub fn change_retention(&self, seconds: i64, now: i64) -> Result<[TierStatus; 4]> {
         let (reply, rx) = mpsc::channel();
@@ -319,10 +382,39 @@ impl Drop for Worker {
 mod tests {
     use super::*;
     #[test]
+    fn full_external_read_lane_cannot_consume_owner_write_slot() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (rtx, rrx) = mpsc::sync_channel(1);
+        let (reply, _) = mpsc::channel();
+        rtx.try_send(ReadRequest::Status(reply)).ok().unwrap();
+        let worker = Worker {
+            tx: Some(tx),
+            reader: Some(Reader { tx: rtx }),
+            join: None,
+        };
+        assert!(worker.reader().unwrap().read_status().is_err());
+        let batch = TimelineBatch::new(
+            [1; 16],
+            1,
+            [2; 16],
+            10,
+            vec![super::super::Second {
+                at: 9,
+                complete: true,
+                apps: vec![],
+            }],
+        )
+        .unwrap();
+        assert!(worker.try_write(batch).is_ok());
+        assert!(matches!(rx.try_recv(), Ok(Request::Write(_, _))));
+        assert!(matches!(rrx.try_recv(), Ok(ReadRequest::Status(_))));
+    }
+    #[test]
     fn full_or_disconnected_queue_returns_original_immutable_batch() {
         let (tx, rx) = mpsc::sync_channel(0);
         let worker = Worker {
             tx: Some(tx),
+            reader: None,
             join: None,
         };
         let batch = TimelineBatch::new(
