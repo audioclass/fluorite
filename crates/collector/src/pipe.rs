@@ -337,13 +337,27 @@ pub(crate) fn service_query(
     kind: u8,
     body: &[u8],
 ) -> io::Result<Vec<u8>> {
-    let h = open(crate::service::PIPE_NAME, pid)?;
+    query_named(crate::service::PIPE_NAME, pid, verify, kind, body)
+}
+pub(crate) fn query_named(
+    name: &str,
+    pid: u32,
+    verify: impl FnOnce() -> io::Result<()>,
+    kind: u8,
+    body: &[u8],
+) -> io::Result<Vec<u8>> {
+    let h = open(name, pid)?;
     verify()?;
     let (code, response) = exchange(&h, &protocol::frame(kind, body, protocol::REQUEST_MAX)?)?;
     if code != 0 {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
-            "Service data unavailable",
+            if name == crate::service::PIPE_NAME {
+                "Service data unavailable".to_owned()
+            } else {
+                String::from_utf8(response)
+                    .unwrap_or_else(|_| "Firewall operation unavailable".to_owned())
+            },
         ));
     }
     Ok(response)
@@ -423,6 +437,68 @@ fn accept_live(h: HANDLE, stop: &AtomicBool) -> io::Result<bool> {
         }
     }
 }
+/// Separate firewall-only transport. The read-only collector protocol
+/// never interprets these operations. Authenticate before dispatch and
+/// close every bounded transaction before accepting the next client.
+pub(crate) fn firewall_serve(
+    name: &str,
+    allowed: &str,
+    owner: &str,
+    stop: &AtomicBool,
+    ready: impl FnOnce() -> io::Result<()>,
+    mut dispatch: impl FnMut(u8, &[u8]) -> io::Result<Vec<u8>>,
+) -> io::Result<()> {
+    let h = create_for(name, allowed, Some(owner))?;
+    ready()?;
+    while !stop.load(Ordering::Acquire) {
+        match accept_live(h.0, stop) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(e) if matches!(e.raw_os_error(), Some(232 | 233)) => {
+                unsafe {
+                    DisconnectNamedPipe(h.0);
+                };
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let deadline = Instant::now() + DEADLINE;
+        let result = (|| -> io::Result<()> {
+            let (kind, body) = receive(h.0, protocol::REQUEST_MAX, deadline)?;
+            authenticate(h.0, allowed)?;
+            if stop.load(Ordering::Acquire) {
+                return Err(io::Error::other("Firewall broker stopping"));
+            }
+            // Operation errors are scoped and bounded. No client command or
+            // caller-supplied rule identifiers are accepted.
+            let reply = match dispatch(kind, &body) {
+                Ok(b) => protocol::frame(0, &b, protocol::RESPONSE_MAX)?,
+                Err(e) => {
+                    let msg = e.to_string();
+                    let bytes = msg.as_bytes();
+                    protocol::frame(1, &bytes[..bytes.len().min(512)], protocol::RESPONSE_MAX)?
+                }
+            };
+            write(h.0, &reply, deadline)?;
+            let mut ack = [0];
+            read(h.0, &mut ack, deadline)?;
+            if ack != [0xAC] {
+                return Err(io::Error::other("Invalid reply acknowledgement"));
+            }
+            Ok(())
+        })();
+        let _ = result;
+        unsafe {
+            DisconnectNamedPipe(h.0);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
 impl LivePipe {
     pub fn start(name: String, reader: Reader) -> io::Result<Self> {
         Self::start_with(name, reader, own_sid()?, None)

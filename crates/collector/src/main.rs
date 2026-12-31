@@ -7,6 +7,10 @@ mod destination;
 #[cfg(windows)]
 mod etw;
 #[cfg(windows)]
+mod firewall;
+#[cfg(windows)]
+mod firewall_service;
+#[cfg(windows)]
 mod identity;
 #[cfg(windows)]
 mod lifecycle;
@@ -203,6 +207,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let guid = service::parse_manifest_guid(&args[3])?;
         return Ok(service::dispatch(&args[2], Some(guid))?);
+    }
+    if command == Some("firewall-service") {
+        if args.len() != 4 {
+            return Err(io::Error::other(
+                "Firewall service needs exact operator SID and installer UUID",
+            )
+            .into());
+        }
+        return Ok(firewall_service::dispatch(&args[2], &args[3])?);
+    }
+    if command == Some("firewall-request") {
+        if args.len() != 4 {
+            return Err(
+                io::Error::other("Expected firewall-request status|block|unblock path").into(),
+            );
+        }
+        let state = firewall_service::request(&args[2], &args[3])?;
+        println!("Managed firewall state: {state} (0 unmanaged, 1 block pair present, 2 partial)");
+        return Ok(());
     }
     if command == Some("service-read-test") {
         if args.len() != 2 {

@@ -1,0 +1,154 @@
+//! Privileged firewall broker only. No monitoring database, arbitrary
+//! commands, network listener, policy-wide writes or install function.
+//! The service's exact operator SID and install ID come from SCM config.
+use crate::{firewall, pipe, service, service_security};
+use std::{
+    io, ptr,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
+};
+use windows_sys::Win32::{
+    Foundation::{ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_SPECIFIC_ERROR},
+    System::Services::*,
+};
+pub const NAME: &str = "fluorite-firewall";
+pub const PIPE: &str = r"\\.\pipe\fluorite-firewall-v1";
+struct Config {
+    operator: String,
+    install: String,
+}
+static CONFIG: OnceLock<Config> = OnceLock::new();
+static STOP: AtomicBool = AtomicBool::new(false);
+static EXIT: AtomicU32 = AtomicU32::new(0);
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+fn report(handle: SERVICE_STATUS_HANDLE, state: u32, code: u32) -> io::Result<()> {
+    let status = SERVICE_STATUS {
+        dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+        dwCurrentState: state,
+        dwControlsAccepted: if state == SERVICE_RUNNING {
+            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+        } else {
+            0
+        },
+        dwWin32ExitCode: if code == 0 {
+            0
+        } else {
+            ERROR_SERVICE_SPECIFIC_ERROR
+        },
+        dwServiceSpecificExitCode: code,
+        dwCheckPoint: if state == SERVICE_START_PENDING || state == SERVICE_STOP_PENDING {
+            1
+        } else {
+            0
+        },
+        dwWaitHint: if state == SERVICE_START_PENDING || state == SERVICE_STOP_PENDING {
+            15000
+        } else {
+            0
+        },
+    };
+    if unsafe { SetServiceStatus(handle, &status) } == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+unsafe extern "system" fn control(
+    kind: u32,
+    _event: u32,
+    _data: *mut core::ffi::c_void,
+    _ctx: *mut core::ffi::c_void,
+) -> u32 {
+    match kind {
+        SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => STOP.store(true, Ordering::Release),
+        SERVICE_CONTROL_INTERROGATE => {}
+        _ => return ERROR_CALL_NOT_IMPLEMENTED,
+    }
+    0
+}
+fn run(h: SERVICE_STATUS_HANDLE, c: &Config) -> io::Result<()> {
+    report(h, SERVICE_START_PENDING, 0)?;
+    let sid = service_security::firewall_identity()?;
+    service_security::firewall_binary(&sid, &c.operator)?;
+    firewall::probe()?;
+    pipe::firewall_serve(
+        PIPE,
+        &c.operator,
+        &sid,
+        &STOP,
+        || report(h, SERVICE_RUNNING, 0),
+        |kind, body| {
+            let (op, path) = firewall::parse(kind, body)?;
+            let result = firewall::apply(&c.install, op, &path)?;
+            Ok(vec![result as u8])
+        },
+    )?;
+    report(h, SERVICE_STOP_PENDING, 0)?;
+    Ok(())
+}
+unsafe extern "system" fn main(_argc: u32, _argv: *mut *mut u16) {
+    let Some(config) = CONFIG.get() else {
+        EXIT.store(1, Ordering::Release);
+        return;
+    };
+    let h =
+        unsafe { RegisterServiceCtrlHandlerExW(wide(NAME).as_ptr(), Some(control), ptr::null()) };
+    if h.is_null() {
+        EXIT.store(1, Ordering::Release);
+        return;
+    }
+    let result = std::panic::catch_unwind(|| run(h, config));
+    let code = if matches!(result, Ok(Ok(()))) { 0 } else { 1 };
+    EXIT.store(code, Ordering::Release);
+    let _ = report(h, SERVICE_STOPPED, code);
+}
+pub fn dispatch(operator: &str, install: &str) -> io::Result<()> {
+    let operator = service_security::operator_sid(operator)?;
+    service::parse_manifest_guid(install)?;
+    CONFIG
+        .set(Config {
+            operator,
+            install: install.to_ascii_lowercase(),
+        })
+        .map_err(|_| io::Error::other("Broker already initialized"))?;
+    let mut name = wide(NAME);
+    let table = [
+        SERVICE_TABLE_ENTRYW {
+            lpServiceName: name.as_mut_ptr(),
+            lpServiceProc: Some(main),
+        },
+        SERVICE_TABLE_ENTRYW {
+            lpServiceName: ptr::null_mut(),
+            lpServiceProc: None,
+        },
+    ];
+    if unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if EXIT.load(Ordering::Acquire) != 0 {
+        return Err(io::Error::other(
+            "Firewall broker failed to start or terminated",
+        ));
+    }
+    Ok(())
+}
+pub fn request(op: &str, p: &str) -> io::Result<u8> {
+    let kind = match op {
+        "status" => 1,
+        "block" => 2,
+        "unblock" => 3,
+        _ => return Err(io::Error::other("Unknown firewall operation")),
+    };
+    let (_, path) = firewall::parse(kind, p.as_bytes())?;
+    service::pinned_server(NAME, |pid, verify| {
+        let response = pipe::query_named(PIPE, pid, verify, kind, path.as_bytes())?;
+        if response.len() != 1 || response[0] > 2 {
+            return Err(io::Error::other("Invalid broker reply"));
+        }
+        Ok(response[0])
+    })
+}

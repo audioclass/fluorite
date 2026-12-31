@@ -9,6 +9,8 @@ publish = false
 
 [target.'cfg(windows)'.dependencies]
 fluorite-history = { path = "../history" }
+sha2 = "0.10.9"
+windows = { version = "0.62.2", default-features = false, features = ["Win32_Foundation", "Win32_System_Com", "Win32_NetworkManagement_WindowsFirewall"] }
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_System_Diagnostics_Etw",

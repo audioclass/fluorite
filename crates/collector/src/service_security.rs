@@ -131,12 +131,18 @@ fn account_sid(account: &str) -> io::Result<Vec<usize>> {
     Ok(sid)
 }
 pub fn service_identity() -> io::Result<String> {
-    if crate::pipe::own_sid()? != LOCAL_SERVICE {
+    identity_for(SERVICE_ACCOUNT, LOCAL_SERVICE)
+}
+pub fn firewall_identity() -> io::Result<String> {
+    identity_for(r"NT SERVICE\fluorite-firewall", SYSTEM)
+}
+fn identity_for(account: &str, expected: &str) -> io::Result<String> {
+    if crate::pipe::own_sid()? != expected {
         return Err(io::Error::other(
-            "Service must run as LocalService, not SYSTEM or an interactive user",
+            "Service is not running under its configured principal",
         ));
     }
-    let mut sid = account_sid(SERVICE_ACCOUNT)?;
+    let mut sid = account_sid(account)?;
     let raw = sid.as_mut_ptr().cast();
     let service = sid_text(raw)?;
     if !service.starts_with("S-1-5-80-") {
@@ -310,8 +316,24 @@ fn code_read_only(mask: u32) -> bool {
     mask & !(0x8000_0000 | 0x2000_0000 | 0x0012_00a9) == 0
 }
 pub fn installed_binary(service: &str, operator: &str) -> io::Result<()> {
-    let dir = known_folder(&FOLDERID_ProgramFiles)?.join("fluorite");
-    let expected = dir.join("fluorite-collector.exe");
+    installed_binary_in(service, operator, "fluorite", "fluorite-collector.exe")
+}
+pub fn firewall_binary(service: &str, operator: &str) -> io::Result<()> {
+    installed_binary_in(
+        service,
+        operator,
+        "fluorite-firewall",
+        "fluorite-firewall.exe",
+    )
+}
+fn installed_binary_in(
+    service: &str,
+    operator: &str,
+    folder: &str,
+    filename: &str,
+) -> io::Result<()> {
+    let dir = known_folder(&FOLDERID_ProgramFiles)?.join(folder);
+    let expected = dir.join(filename);
     for part in dir.ancestors() {
         if !not_reparse(part)?.is_dir() {
             return Err(io::Error::other(

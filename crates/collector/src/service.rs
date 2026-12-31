@@ -393,11 +393,13 @@ fn running_pid(service: &Sc) -> io::Result<u32> {
     }
     Ok(state.dwProcessId)
 }
-pub fn read_test() -> io::Result<()> {
+pub fn pinned_server<T>(
+    name: &str,
+    work: impl FnOnce(u32, &dyn Fn() -> io::Result<()>) -> io::Result<T>,
+) -> io::Result<T> {
     let manager = Sc::new(unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT) })?;
-    let service = Sc::new(unsafe {
-        OpenServiceW(manager.0, wide(SERVICE_NAME).as_ptr(), SERVICE_QUERY_STATUS)
-    })?;
+    let service =
+        Sc::new(unsafe { OpenServiceW(manager.0, wide(name).as_ptr(), SERVICE_QUERY_STATUS) })?;
     let pid = running_pid(&service)?;
     let process = unsafe {
         OpenProcess(
@@ -423,21 +425,27 @@ pub fn read_test() -> io::Result<()> {
         Ok(())
     };
     verify()?;
-    let state = crate::pipe::service_query(pid, verify, 5, &[])?;
-    if state.len() != 9 || state[0] > 2 {
-        return Err(io::Error::other("Unexpected service state response"));
-    }
-    println!(
-        "Authenticated service read: state {} (0 warming, 1 available, 2 unavailable).",
-        state[0]
-    );
-    if state[0] == 1 {
-        crate::pipe::verify_peer_queries(|kind, body| {
-            crate::pipe::service_query(pid, verify, kind, body)
-        })?;
-        println!("Authenticated service peer and graph totals match exactly.");
-    }
-    Ok(())
+    work(pid, &verify)
+}
+
+pub fn read_test() -> io::Result<()> {
+    pinned_server(SERVICE_NAME, |pid, verify| {
+        let state = crate::pipe::service_query(pid, verify, 5, &[])?;
+        if state.len() != 9 || state[0] > 2 {
+            return Err(io::Error::other("Unexpected service state response"));
+        }
+        println!(
+            "Authenticated service read: state {} (0 warming, 1 available, 2 unavailable).",
+            state[0]
+        );
+        if state[0] == 1 {
+            crate::pipe::verify_peer_queries(|kind, body| {
+                crate::pipe::service_query(pid, verify, kind, body)
+            })?;
+            println!("Authenticated service peer and graph totals match exactly.");
+        }
+        Ok(())
+    })
 }
 #[cfg(test)]
 mod tests {
