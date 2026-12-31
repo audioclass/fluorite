@@ -448,7 +448,6 @@ struct App {
     row: AppRow,
     path: String,
     meta: Meta,
-    graph: Option<Graph>,
     activity: RecentActivity,
     rules: [DirectionRules; 2],
     traffic_listed: bool,
@@ -528,7 +527,6 @@ fn add_rule_only_apps(
                 title: name(path),
                 ..Default::default()
             },
-            graph: None,
             rules: rules.get(key).copied().unwrap_or_default(),
             traffic_listed: false,
         });
@@ -1006,7 +1004,6 @@ fn worker(
                             row,
                             path,
                             meta,
-                            graph: None,
                             rules,
                             traffic_listed: true,
                         })
@@ -1023,7 +1020,6 @@ fn worker(
                 sort_apps(&mut apps, req.sort, policy.is_some(), profile);
                 // Never request more than the visible rows (or an initial viewport).
                 // A slow/disconnected collector terminates the detail pass immediately.
-                let mut graph_ok = true;
                 let mut work_left = VISIBLE_LIMIT;
                 for (i, a) in apps.iter_mut().enumerate() {
                     if work_left == 0 {
@@ -1050,12 +1046,6 @@ fn worker(
                         cache.insert(a.row.key.clone(), metadata(&a.path));
                     }
                     a.meta = cache[&a.row.key].clone();
-                    if graph_ok {
-                        match model::graph(end.saturating_sub(40), end, 1, &a.row.selector()) {
-                            Ok(graph) => a.graph = Some(graph),
-                            Err(_) => graph_ok = false,
-                        }
-                    }
                 }
                 Ok(ReplyData::Catalog(Response {
                     apps,
@@ -1126,6 +1116,7 @@ pub enum Navigation {
 pub struct ProtectView {
     policy: Option<SharedPolicy>,
     policy_catalog_at: Option<Instant>,
+    sparks: Option<app_overview::SparkCache>,
     tx: Option<SyncSender<Request>>,
     rx: Option<Receiver<WorkerReply>>,
     waiting: bool,
@@ -1167,7 +1158,6 @@ impl ProtectView {
                         unreachable!()
                     };
                     let title = name(&path).trim_end_matches(".exe").to_owned();
-                    let graph = Some(demo_snapshot(Range::Live, &row.selector()).graph);
                     App {
                         row,
                         path,
@@ -1175,7 +1165,6 @@ impl ProtectView {
                             title,
                             ..Default::default()
                         },
-                        graph,
                         activity: RecentActivity::Observed,
                         rules: [DirectionRules::default(); 2],
                         traffic_listed: true,
@@ -1196,6 +1185,7 @@ impl ProtectView {
         Self {
             policy,
             policy_catalog_at: None,
+            sparks: None,
             tx,
             rx,
             waiting: false,
@@ -1630,6 +1620,18 @@ impl ProtectView {
 
     pub fn ui(&mut self, ui: &mut egui::Ui) -> Navigation {
         self.poll_mode(RequestMode::Catalog);
+        if let Some(data) = &self.data {
+            let sparks = self
+                .sparks
+                .get_or_insert_with(|| app_overview::SparkCache::new(ui.ctx().clone(), self.demo));
+            let eligible = data
+                .apps
+                .iter()
+                .filter(|a| a.traffic_listed && a.row.traffic != [0; 3])
+                .map(|a| a.row.key.clone());
+            let visible: Vec<_> = self.visible.iter().map(|p| format!("app:{p}")).collect();
+            sparks.poll(TrafficScope::All, Range::Live, eligible, &visible);
+        }
         let mut nav = Navigation::None;
         self.show_action_notice(ui);
         ui.horizontal(|ui| {
@@ -1736,7 +1738,7 @@ impl ProtectView {
                                     }
                                 }
                                 let graph_rect=egui::Rect::from_center_size(rects[4].center(),Vec2::new(rects[4].width().min(158.0),22.0));
-                                spark(ui,graph_rect,a.graph.as_ref());
+                                if let Some(sparks)=&self.sparks {sparks.paint(ui,graph_rect,&a.row.key);} else {spark(ui,graph_rect,None);}
                                 for (index,color,num) in [(5,MINT,a.row.traffic[1]),(6,LILAC,a.row.traffic[0])] {
                                     let mut cell=cell_ui(ui,index,rects[index]);
                                     let value=if a.traffic_listed {size(num)}else{"-".into()};
@@ -1847,9 +1849,9 @@ fn direction_menu(
     });
     choice
 }
-pub(super) fn spark(ui: &mut egui::Ui, r: egui::Rect, g: Option<&Graph>) {
+pub(super) fn spark(ui: &mut egui::Ui, r: egui::Rect, g: Option<&Graph>) -> egui::Response {
     // The chart is drawn inside its row, not a stacked widget.
-    let _response = ui.interact(
+    let response = ui.interact(
         r,
         ui.scope_id().with("recent-traffic"),
         egui::Sense::hover(),
@@ -1864,7 +1866,7 @@ pub(super) fn spark(ui: &mut egui::Ui, r: egui::Rect, g: Option<&Graph>) {
             FontId::proportional(10.0),
             MUTED,
         );
-        return;
+        return response;
     };
     let max = g
         .points
@@ -1892,6 +1894,7 @@ pub(super) fn spark(ui: &mut egui::Ui, r: egui::Rect, g: Option<&Graph>) {
         }
         render_segment(&p, &run, r.bottom(), col, true);
     }
+    response
 }
 
 #[cfg(test)]
@@ -1928,7 +1931,6 @@ fn protect_continuous_scroll_and_search_keep_exact_identity() {
                     title: format!("Example {n:03}"),
                     ..Default::default()
                 },
-                graph: None,
                 activity: RecentActivity::Unknown,
                 rules: [DirectionRules::default(); 2],
                 traffic_listed: true,
@@ -1956,7 +1958,9 @@ fn protect_continuous_scroll_and_search_keep_exact_identity() {
     assert!(view.visible.len() <= VISIBLE_LIMIT);
     assert_eq!(view.data.as_ref().unwrap().apps.len(), 100);
     output.drop_without_applying_deltas();
+    assert_eq!(view.sparks.as_ref().unwrap().len(), 100);
     let before = view.visible[0].clone();
+    let previous_key = format!("app:{before}");
     for _ in 0..8 {
         let output = ctx.run_ui(
             egui::RawInput {
@@ -1982,6 +1986,10 @@ fn protect_continuous_scroll_and_search_keep_exact_identity() {
         view.visible[0], before,
         "scrolling must advance the continuous list"
     );
+    let cache = view.sparks.as_ref().unwrap();
+    assert_eq!(cache.len(), 100);
+    assert!(cache.contains(&previous_key));
+    assert!(cache.contains(&format!("app:{}", view.visible[0])));
     view.search = "app099".into();
     let output = ctx.run_ui(egui::RawInput::default(), |ui| {
         view.ui(ui);
@@ -2032,7 +2040,6 @@ fn compact_rows_share_baseline_and_fit_window() {
                     version: format!("9.8.7.{n:03}"),
                     ..Default::default()
                 },
-                graph: None,
                 activity: RecentActivity::Observed,
                 rules: [DirectionRules {
                     allow_profiles: 2,

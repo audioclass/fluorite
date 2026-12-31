@@ -745,7 +745,7 @@ impl Fluorite {
                 ui.horizontal(|ui| {
                     ui.label(text(if self.detail.is_some() {"Application activity"}else{"Network activity"}).strong().size(19.0))
                         .on_hover_text(format!("Verified {}-second samples. Missing data is not zero traffic.", s.graph.step));
-                    ui.checkbox(&mut self.smooth, "Smooth");
+                    ui.checkbox(&mut self.smooth, "Smooth").on_hover_text("Live display uses a weighted six-second span. Exact measured values and history are unchanged.");
                     if fast_live {
                         let toggle = ui.toggle_value(&mut self.show_live_details, "Live details");
                         toggle.on_hover_text("Show the provisional 250 ms observations separate from verified history.");
@@ -819,7 +819,7 @@ impl Fluorite {
                     .get_or_insert_with(|| protect::ProtectView::new(ui.ctx().clone(), self.demo));
                 panel().inner_margin(10.).show(ui, |ui| {
                     let max = overview::apps_height(body_height, ui.cursor().top() - content_top);
-                    nav = table.ui(ui, &s, self.scope, max, protection);
+                    nav = table.ui(ui, &s, self.scope, self.range, max, protection);
                 });
                 if s.apps.complete < summary.complete {
                     ui.label(
@@ -977,21 +977,26 @@ fn display_rates(graph: &Graph, rx: bool, smooth: bool) -> Vec<Option<f64>> {
     if !smooth {
         return raw;
     }
+    // The one-second live graph uses a six-second span between the
+    // endpoints of a centered seven-sample triangular display filter.
+    // Preserve the prior coarser-history filter, without adding live latency.
+    let radius: isize = if step == 1 { 3 } else { 2 };
+    let center = (radius + 1) as f64;
     raw.iter()
         .enumerate()
         .map(|(i, v)| {
             v.map(|v| {
-                let mut sum = 3.0 * v;
-                let mut weight = 3.0;
+                let mut sum = center * v;
+                let mut weight = center;
                 for direction in [-1isize, 1] {
-                    for offset in 1..=2 {
+                    for offset in 1..=radius {
                         let Some(j) = i.checked_add_signed(direction * offset) else {
                             break;
                         };
                         let Some(Some(neighbor)) = raw.get(j) else {
                             break;
                         };
-                        let w = (3 - offset) as f64;
+                        let w = (radius + 1 - offset) as f64;
                         sum += w * neighbor;
                         weight += w;
                     }
@@ -1340,9 +1345,27 @@ fn display_smoothing_never_bridges_gaps_or_mutates_samples() {
     );
     assert_eq!(
         display_rates(&g, true, true),
-        vec![Some(60.0), Some(40.0), None, Some(1000.0)]
+        vec![Some(400.0 / 7.0), Some(300.0 / 7.0), None, Some(1000.0)]
     );
     assert_eq!(g.points[0].rx, 100);
+    let six_second_span = Graph {
+        step: 1,
+        resolution: 1,
+        points: (0..9)
+            .map(|i| Point {
+                rx: if i == 4 { 160 } else { 0 },
+                complete: 1,
+                ..Default::default()
+            })
+            .collect(),
+    };
+    let smoothed = display_rates(&six_second_span, true, true);
+    assert_eq!(smoothed[4], Some(40.0));
+    assert!(smoothed[1].unwrap() > 0.0);
+    assert!(smoothed[7].unwrap() > 0.0);
+    assert_eq!(smoothed[0], Some(0.0));
+    assert_eq!(smoothed[8], Some(0.0));
+    assert_eq!(six_second_span.points[4].rx, 160);
     let pts = [
         egui::pos2(0.0, 10.0),
         egui::pos2(4.0, 0.0),

@@ -37,6 +37,7 @@ impl Sort {
     }
 }
 struct DetailRequest {
+    generation: u64,
     scope: TrafficScope,
     keys: Vec<String>,
 }
@@ -68,6 +69,7 @@ impl RecentRates {
 // Rate reads are independent of the slower per-app history requests. Only
 // four sparklines per batch; the visible rows rotate fairly without backlog.
 struct GraphReply {
+    generation: u64,
     scope: TrafficScope,
     end: Option<i64>,
     graphs: HashMap<String, Graph>,
@@ -104,6 +106,7 @@ fn graph_worker(ctx: egui::Context) -> (SyncSender<DetailRequest>, Receiver<Grap
     std::thread::spawn(move || {
         while let Ok(req) = rx.recv() {
             let mut reply = GraphReply {
+                generation: req.generation,
                 scope: req.scope,
                 end: None,
                 graphs: HashMap::new(),
@@ -133,6 +136,219 @@ fn graph_worker(ctx: egui::Context) -> (SyncSender<DetailRequest>, Receiver<Grap
         }
     });
     (tx, results)
+}
+// The retained app list is capped at 101 rows by IPC, including unattributed
+// traffic. Each 40-point graph is ~2.5 KiB. The cache follows this measured
+// list, not the viewport; hidden Windows-rule-only rows do not qualify.
+const MAX_CACHED: usize = 101;
+const VISIBLE_REFRESH: Duration = Duration::from_secs(6);
+const HIDDEN_REFRESH: Duration = Duration::from_secs(30);
+#[derive(Clone)]
+struct CachedSpark {
+    end: i64,
+    fetched: Instant,
+    graph: Graph,
+}
+pub(super) struct SparkCache {
+    context: Option<(TrafficScope, Range)>,
+    generation: u64,
+    graphs: HashMap<String, CachedSpark>,
+    attempted: HashMap<String, Instant>,
+    next: Instant,
+    waiting: bool,
+    tx: Option<SyncSender<DetailRequest>>,
+    rx: Option<Receiver<GraphReply>>,
+    demo: bool,
+}
+impl SparkCache {
+    pub(super) fn new(ctx: egui::Context, demo: bool) -> Self {
+        let (tx, rx) = if demo {
+            (None, None)
+        } else {
+            let (tx, rx) = graph_worker(ctx);
+            (Some(tx), Some(rx))
+        };
+        Self {
+            context: None,
+            generation: 0,
+            graphs: HashMap::new(),
+            attempted: HashMap::new(),
+            next: Instant::now(),
+            waiting: false,
+            tx,
+            rx,
+            demo,
+        }
+    }
+    fn eligible(rows: impl Iterator<Item = String>) -> Vec<String> {
+        let mut keys: Vec<_> = rows.collect();
+        keys.sort_unstable();
+        keys.dedup();
+        keys.truncate(MAX_CACHED);
+        keys
+    }
+    fn choose(&self, keys: &[String], visible: &[String], now: Instant) -> Vec<String> {
+        let mut visible_due = Vec::new();
+        let mut hidden_due = Vec::new();
+        for key in keys {
+            let shown = visible.contains(key);
+            let interval = if shown {
+                VISIBLE_REFRESH
+            } else {
+                HIDDEN_REFRESH
+            };
+            let attempt = self.attempted.get(key);
+            let cached = self.graphs.get(key);
+            let due = cached.is_none_or(|g| now.saturating_duration_since(g.fetched) >= interval)
+                && attempt
+                    .is_none_or(|at| now.saturating_duration_since(*at) >= Duration::from_secs(3));
+            if !due {
+                continue;
+            }
+            let dest = if shown {
+                &mut visible_due
+            } else {
+                &mut hidden_due
+            };
+            dest.push(key.clone());
+        }
+        // Cold apps first, then least-recent attempts. The off-screen lane
+        // gets a slot even under continuous visible refresh; unused slots
+        // go to visible work.
+        let rank = |key: &String| {
+            (
+                self.graphs.contains_key(key),
+                self.attempted.get(key).copied(),
+                key.clone(),
+            )
+        };
+        visible_due.sort_by_key(rank);
+        hidden_due.sort_by_key(rank);
+        let take_visible = if hidden_due.is_empty() {
+            GRAPH_BATCH
+        } else {
+            GRAPH_BATCH - 1
+        };
+        let mut batch: Vec<_> = visible_due
+            .drain(..visible_due.len().min(take_visible))
+            .collect();
+        let remaining = GRAPH_BATCH - batch.len();
+        batch.extend(hidden_due.into_iter().take(remaining));
+        let remaining = GRAPH_BATCH - batch.len();
+        batch.extend(visible_due.into_iter().take(remaining));
+        batch
+    }
+    pub(super) fn poll(
+        &mut self,
+        scope: TrafficScope,
+        range: Range,
+        all: impl Iterator<Item = String>,
+        visible: &[String],
+    ) {
+        let keys = Self::eligible(all);
+        if self.context != Some((scope, range)) {
+            // Range changes affect app eligibility, not the 40-second mini
+            // chart window. Retain the intersection, but reject old replies.
+            if self.context.is_none_or(|(old, _)| old != scope) {
+                self.graphs.clear();
+                self.attempted.clear();
+            }
+            self.context = Some((scope, range));
+            self.generation = self.generation.wrapping_add(1);
+        }
+        if let Some(rx) = &self.rx
+            && let Ok(reply) = rx.try_recv()
+        {
+            self.waiting = false;
+            // Generation (not scope alone) prevents ABA replies after a user
+            // rapidly changes and returns to the same range/scope.
+            if reply.generation == self.generation
+                && reply.scope == scope
+                && let Some(end) = reply.end
+            {
+                for (key, graph) in reply.graphs {
+                    if keys.contains(&key)
+                        && graph.step == 1
+                        && graph.points.len() == WINDOW as usize
+                    {
+                        self.graphs.insert(
+                            key,
+                            CachedSpark {
+                                end,
+                                fetched: Instant::now(),
+                                graph,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        self.graphs.retain(|key, _| keys.contains(key));
+        self.attempted.retain(|key, _| keys.contains(key));
+        let now = Instant::now();
+        if self.demo {
+            // Synthetic preview only; deliberately warm every eligible key.
+            for key in keys {
+                self.graphs.entry(key.clone()).or_insert_with(|| {
+                    let selector = AppRow {
+                        key,
+                        traffic: [0; 3],
+                    }
+                    .selector();
+                    let mut graph = demo_snapshot(Range::Live, &selector).graph;
+                    if graph.points.len() > WINDOW as usize {
+                        graph.points = graph.points.split_off(graph.points.len() - WINDOW as usize);
+                    }
+                    CachedSpark {
+                        end: now_seconds(),
+                        fetched: now,
+                        graph,
+                    }
+                });
+            }
+            return;
+        }
+        if self.waiting || now < self.next {
+            return;
+        }
+        let batch = self.choose(&keys, visible, now);
+        if !batch.is_empty()
+            && let Some(tx) = &self.tx
+            && tx
+                .try_send(DetailRequest {
+                    generation: self.generation,
+                    scope,
+                    keys: batch.clone(),
+                })
+                .is_ok()
+        {
+            self.waiting = true;
+            for key in batch {
+                self.attempted.insert(key, now);
+            }
+            self.next = now + Duration::from_secs(1);
+        } else {
+            self.next = now + Duration::from_millis(250);
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn contains(&self, key: &str) -> bool {
+        self.graphs.contains_key(key)
+    }
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.graphs.len()
+    }
+    pub(super) fn paint(&self, ui: &mut egui::Ui, rect: egui::Rect, key: &str) {
+        let cached = self.graphs.get(key);
+        let response = protect::spark(ui, rect, cached.map(|c| &c.graph));
+        if let Some(c) = cached {
+            let age = now_seconds().saturating_sub(c.end).max(0);
+            response.on_hover_text(format!("Last 40 seconds of measured traffic. Window ended {age}s ago; gaps are unverified data."));
+        } else {
+            response.on_hover_text("No recent verified chart loaded.");
+        }
+    }
 }
 #[cfg(test)]
 fn latest(g: &Graph) -> Option<[u64; 2]> {
@@ -251,23 +467,19 @@ pub(super) struct AppTable {
     rate_tx: Option<SyncSender<TrafficScope>>,
     rate_rx: Option<Receiver<DetailReply>>,
     graph_scope: Option<TrafficScope>,
-    graphs: HashMap<String, (i64, Graph)>,
-    next: Instant,
-    waiting: bool,
-    graph_cursor: usize,
-    tx: Option<SyncSender<DetailRequest>>,
-    rx: Option<Receiver<GraphReply>>,
+    sparks: SparkCache,
+    demo_rate_next: Instant,
     textures: HashMap<String, egui::TextureHandle>,
     demo: bool,
 }
 impl AppTable {
     pub(super) fn new(ctx: egui::Context, demo: bool) -> Self {
-        let (tx, rx, rate_tx, rate_rx) = if demo {
-            (None, None, None, None)
+        let sparks = SparkCache::new(ctx.clone(), demo);
+        let (rate_tx, rate_rx) = if demo {
+            (None, None)
         } else {
-            let (t, r) = graph_worker(ctx.clone());
             let (rt, rr) = rate_worker(ctx);
-            (Some(t), Some(r), Some(rt), Some(rr))
+            (Some(rt), Some(rr))
         };
         Self {
             sort: Sort::Total,
@@ -280,25 +492,25 @@ impl AppTable {
             rate_tx,
             rate_rx,
             graph_scope: None,
-            graphs: HashMap::new(),
-            next: Instant::now(),
-            waiting: false,
-            graph_cursor: 0,
-            tx,
-            rx,
+            sparks,
+            demo_rate_next: Instant::now(),
             textures: HashMap::new(),
             demo,
         }
     }
-    fn poll(&mut self, scope: TrafficScope, keys: &[String]) {
+    fn poll(
+        &mut self,
+        scope: TrafficScope,
+        range: Range,
+        keys: &[String],
+        all: impl Iterator<Item = String>,
+    ) {
         if self.graph_scope != Some(scope) {
             self.graph_scope = Some(scope);
-            self.graphs.clear();
             self.detail = None;
-            self.graph_cursor = 0;
-            self.next = Instant::now();
             self.rate_next = Instant::now();
         }
+        self.sparks.poll(scope, range, all, keys);
         if let Some(rx) = &self.rate_rx
             && let Ok(reply) = rx.try_recv()
         {
@@ -307,50 +519,29 @@ impl AppTable {
                 self.detail = Some(reply);
             }
         }
-        if let Some(rx) = &self.rx
-            && let Ok(reply) = rx.try_recv()
-        {
-            self.waiting = false;
-            if reply.scope == scope
-                && let Some(end) = reply.end
-            {
-                for (key, graph) in reply.graphs {
-                    if keys.contains(&key) {
-                        self.graphs.insert(key, (end, graph));
-                    }
-                }
-            }
-        }
-        self.graphs.retain(|k, _| keys.contains(k));
         if self.demo {
-            // Demo rows are deliberately synthetic and never query the host.
-            let end = now_seconds();
-            if Instant::now() >= self.next {
-                let mut rates = HashMap::new();
-                for k in keys.iter().take(MAX_VISIBLE) {
-                    let selector = AppRow {
-                        key: k.clone(),
-                        traffic: [0; 3],
-                    }
-                    .selector();
-                    let mut g = demo_snapshot(Range::Live, &selector).graph;
-                    if g.points.len() > WINDOW as usize {
-                        g.points = g.points.split_off(g.points.len() - WINDOW as usize);
-                    }
-                    if let Some(p) = g.points.last().filter(|p| p.complete == 1) {
-                        rates.insert(k.clone(), [p.rx, p.tx]);
-                    }
-                    self.graphs.insert(k.clone(), (end, g));
-                }
+            if Instant::now() >= self.demo_rate_next {
+                let rates = self
+                    .sparks
+                    .graphs
+                    .iter()
+                    .filter_map(|(k, c)| {
+                        c.graph
+                            .points
+                            .last()
+                            .filter(|p| p.complete == 1)
+                            .map(|p| (k.clone(), [p.rx, p.tx]))
+                    })
+                    .collect();
                 self.detail = Some(DetailReply {
                     scope,
-                    end: Some(end),
+                    end: Some(now_seconds()),
                     recent: Some(RecentRates {
                         rows: rates,
                         fully_listed: false,
                     }),
                 });
-                self.next = Instant::now() + Duration::from_secs(1);
+                self.demo_rate_next = Instant::now() + Duration::from_secs(1);
             }
             return;
         }
@@ -360,21 +551,6 @@ impl AppTable {
         {
             self.rate_waiting = tx.try_send(scope).is_ok();
             self.rate_next = Instant::now() + Duration::from_secs(1);
-        }
-        if !self.waiting
-            && Instant::now() >= self.next
-            && !keys.is_empty()
-            && let Some(tx) = &self.tx
-        {
-            let count = keys.len().min(GRAPH_BATCH);
-            let batch = (0..count)
-                .map(|i| keys[(self.graph_cursor + i) % keys.len()].clone())
-                .collect();
-            self.waiting = tx.try_send(DetailRequest { scope, keys: batch }).is_ok();
-            if self.waiting {
-                self.graph_cursor = (self.graph_cursor + count) % keys.len();
-            }
-            self.next = Instant::now() + Duration::from_secs(1);
         }
     }
     fn change_sort(&mut self, sort: Sort) {
@@ -390,6 +566,7 @@ impl AppTable {
         ui: &mut egui::Ui,
         s: &Snapshot,
         scope: TrafficScope,
+        range: Range,
         max_height: f32,
         protect: &mut protect::ProtectView,
     ) -> Navigation {
@@ -436,7 +613,16 @@ impl AppTable {
         } else {
             self.visible.clone()
         };
-        self.poll(scope, &keys);
+        self.poll(
+            scope,
+            range,
+            &keys,
+            s.apps
+                .rows
+                .iter()
+                .filter(|r| r.traffic != [0; 3])
+                .map(|r| r.key.clone()),
+        );
         let paths = keys
             .iter()
             .filter_map(|k| k.strip_prefix("app:").map(str::to_owned))
@@ -525,7 +711,6 @@ impl AppTable {
                 let row=rows[i]; if visible.len()<MAX_VISIBLE{visible.push(row.key.clone());}
                 let meta=s.app_meta.get(&row.key);
                 let name=title(row,&s.app_meta);
-                let g=self.graphs.get(&row.key).filter(|(end,_)|self.demo||(0..=12).contains(&(now_seconds()-*end))).map(|(_,g)|g);
                 let rates=fresh.and_then(|d|app_rate(d,&row.key));
                 ui.push_id(&row.key,|ui|{
                     let mut c=cell(ui,0,columns[0]);
@@ -540,7 +725,7 @@ impl AppTable {
                         if c.add(egui::Button::new(text(&name).size(12.5)).frame(false).wrap_mode(egui::TextWrapMode::Truncate)).on_hover_text(format!("{name}\n{path}\nOpen application details")).clicked(){nav=Navigation::Details(path,name.clone());}
                     }else{label(&mut c,muted(&name).size(12.5));}
                     let spark_rect=egui::Rect::from_center_size(columns[1].center(),Vec2::new(columns[1].width().min(155.),19.));
-                    protect::spark(ui,spark_rect,g);
+                    self.sparks.paint(ui,spark_rect,&row.key);
                     for (j,color,value) in [(2,MINT,rates.map(|r|rate(r[0]))),(3,LILAC,rates.map(|r|rate(r[1]))),(4,MINT,Some(size(row.traffic[1]))),(5,LILAC,Some(size(row.traffic[0]))),(6,TEXT,Some(connections::total_size(row.traffic)))]{
                         let mut c=cell(ui,j,columns[j]);let known=value.is_some();
                         let value=value.unwrap_or_else(||"-".into());
@@ -553,8 +738,6 @@ impl AppTable {
         });
         if visible != self.visible {
             self.visible = visible;
-            self.graph_cursor = 0;
-            self.next = Instant::now();
             ui.ctx().request_repaint();
         }
         if rows.is_empty() && !other {
@@ -699,4 +882,144 @@ mod tests {
             runs.iter().max().unwrap()
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn spark_cache_is_bounded_fair_and_preserves_range_intersection() {
+    let ctx = egui::Context::default();
+    let mut cache = SparkCache::new(ctx, true);
+    cache.demo = false; // no real workers; fake replies only
+    let all = (0..150)
+        .map(|i| format!(r"app:C:\Demo\{i:03}.exe"))
+        .collect::<Vec<_>>();
+    let eligible = SparkCache::eligible(all.iter().cloned());
+    assert_eq!(eligible.len(), 101);
+    let visible = eligible[..20].to_vec();
+    let now = Instant::now();
+    let batch = cache.choose(&eligible, &visible, now);
+    assert_eq!(batch.len(), GRAPH_BATCH);
+    assert!(batch.iter().any(|k| !visible.contains(k)));
+    assert!(batch.iter().any(|k| visible.contains(k)));
+    for key in &batch {
+        cache.attempted.insert(key.clone(), now);
+    }
+    let next = cache.choose(&eligible, &visible, now);
+    assert!(next.iter().all(|k| !batch.contains(k)));
+    cache.context = Some((TrafficScope::All, Range::Live));
+    let old = eligible[0].clone();
+    let other = eligible[1].clone();
+    let mut graph = demo_snapshot(
+        Range::Live,
+        &AppRow {
+            key: old.clone(),
+            traffic: [0; 3],
+        }
+        .selector(),
+    )
+    .graph;
+    graph.points = graph.points.split_off(graph.points.len() - WINDOW as usize);
+    graph.points[10].complete = 0; // a real gap must never be replaced with zero traffic
+    let old_bytes = graph.points[11].tx;
+    cache.graphs.insert(
+        old.clone(),
+        CachedSpark {
+            end: now_seconds() - 60,
+            fetched: now - Duration::from_secs(60),
+            graph: graph.clone(),
+        },
+    );
+    cache.graphs.insert(
+        other.clone(),
+        CachedSpark {
+            end: now_seconds() - 60,
+            fetched: now - Duration::from_secs(60),
+            graph,
+        },
+    );
+    cache.poll(
+        TrafficScope::All,
+        Range::Hour,
+        [old.clone()].into_iter(),
+        &[],
+    );
+    assert!(cache.contains(&old));
+    assert!(!cache.contains(&other));
+    assert_eq!(cache.graphs[&old].graph.points[10].complete, 0);
+    assert_eq!(cache.graphs[&old].graph.points[11].tx, old_bytes);
+    cache.poll(
+        TrafficScope::Network,
+        Range::Hour,
+        [old.clone()].into_iter(),
+        &[],
+    );
+    assert!(!cache.contains(&old));
+}
+#[cfg(test)]
+#[test]
+fn overview_entrypoint_keeps_warmed_offscreen_sparks_when_scrolled() {
+    let ctx = egui::Context::default();
+    let mut app = Fluorite::new(&eframe::CreationContext::_new_kittest(ctx.clone()), true);
+    let snapshot = app.snapshot.as_mut().unwrap();
+    let traffic = snapshot.apps.total.map(|n| n / 50);
+    snapshot.apps.rows = (0..50)
+        .map(|i| AppRow {
+            key: format!(r"app:C:\Demo\app{i:03}.exe"),
+            traffic,
+        })
+        .collect();
+    snapshot.apps.other = std::array::from_fn(|i| snapshot.apps.total[i] - traffic[i] * 50);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut draw = |events| {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1320., 900.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| eframe::App::ui(&mut app, ui, &mut frame),
+        )
+    };
+    draw(vec![]).drop_without_applying_deltas();
+    draw(vec![]).drop_without_applying_deltas();
+    drop(draw);
+    let table = app.app_table.as_ref().unwrap();
+    let before = table.visible.clone();
+    assert_eq!(table.sparks.len(), 50);
+    assert!(!before.is_empty());
+    let mut draw = |events| {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1320., 900.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| eframe::App::ui(&mut app, ui, &mut frame),
+        )
+    };
+    for _ in 0..8 {
+        draw(vec![
+            egui::Event::PointerMoved(egui::pos2(700., 750.)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0., -140.),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ])
+        .drop_without_applying_deltas();
+    }
+    drop(draw);
+    let table = app.app_table.as_ref().unwrap();
+    assert_ne!(table.visible, before);
+    assert_eq!(table.sparks.len(), 50);
+    assert!(before.iter().all(|k| table.sparks.contains(k)));
+    assert!(table.visible.iter().all(|k| table.sparks.contains(k)));
 }
