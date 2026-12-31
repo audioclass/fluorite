@@ -823,6 +823,17 @@ fn aggregate_owned(
         max_query_ms,
     })
 }
+fn reconcile_service_results<T, U>(
+    capture: io::Result<T>,
+    aggregate: std::result::Result<U, String>,
+) -> Result<(T, U)> {
+    match (capture, aggregate) {
+        (Ok(c), Ok(a)) => Ok((c, a)),
+        (Err(c), Ok(_)) => Err(c.into()),
+        (Ok(_), Err(a)) => Err(io::Error::other(a).into()),
+        (Err(c), Err(a)) => Err(io::Error::other(format!("Capture: {c}; aggregator: {a}")).into()),
+    }
+}
 // One service-owned capture epoch, controlled by the SCM supervisor. The
 // owner lease persists across epochs; all ETW and writer threads join before
 // the next one starts. The service never starts test traffic or test clients.
@@ -870,11 +881,10 @@ pub fn service_epoch(
             }
             Ok(())
         });
-        let report = aggregator
+        let aggregated = aggregator
             .join()
-            .map_err(|_| io::Error::other("Service aggregator panicked"))?
-            .map_err(io::Error::other)?;
-        let (capture, ()) = captured?;
+            .map_err(|_| io::Error::other("Service aggregator panicked"))?;
+        let ((capture, ()), report) = reconcile_service_results(captured, aggregated)?;
         let ingress = capture
             .streaming
             .ok_or_else(|| io::Error::other("Service capture end unavailable"))?;
@@ -1346,6 +1356,16 @@ pub fn run_lifecycle() -> Result<bool> {
 mod tests {
     use super::*;
     use crate::{attribution::Network, net::Direction};
+    #[test]
+    fn service_start_failure_keeps_original_capture_error() {
+        let c: io::Result<()> = Err(io::Error::other("StartTraceW: Access denied"));
+        let a: std::result::Result<(), String> =
+            Err("Capture ended without terminal marker".into());
+        let error = reconcile_service_results(c, a).unwrap_err().to_string();
+        assert!(error.contains("StartTraceW: Access denied"));
+        assert!(error.contains("Capture ended without terminal marker"));
+        assert_eq!(reconcile_service_results(Ok(4), Ok(5)).unwrap(), (4, 5));
+    }
     fn clock() -> Clock {
         Clock {
             anchor: 1000,
