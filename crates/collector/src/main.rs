@@ -14,6 +14,10 @@ mod firewall_policy;
 mod firewall_service;
 #[cfg(windows)]
 mod identity;
+#[cfg(all(windows, feature = "lab-wfp"))]
+#[allow(dead_code)]
+#[path = "../examples/wfp-lab.rs"]
+mod lab_wfp;
 #[cfg(windows)]
 mod lifecycle;
 #[cfg(windows)]
@@ -218,6 +222,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .into());
         }
         return Ok(firewall_service::dispatch(&args[2], &args[3])?);
+    }
+    #[cfg(feature = "lab-wfp")]
+    if command == Some("firewall-wfp-lab") {
+        if args.len() != 3 {
+            return Err(io::Error::other("Expected one lab scope operation").into());
+        }
+        return Ok(firewall_service::wfp_lab_test(&args[2])?);
     }
     if command == Some("firewall-rule-test") {
         if args.len() == 4 && args[2] == "review" {

@@ -7,6 +7,9 @@ repository.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+lab-wfp = []
+
 [target.'cfg(windows)'.dependencies]
 fluorite-history = { path = "../history" }
 sha2 = "0.10.9"

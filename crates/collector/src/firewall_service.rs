@@ -83,6 +83,21 @@ fn run(h: SERVICE_STATUS_HANDLE, c: &Config) -> io::Result<()> {
         &STOP,
         || report(h, SERVICE_RUNNING, 0),
         |kind, body| {
+            #[cfg(feature = "lab-wfp")]
+            if (8..=11).contains(&kind) {
+                if !body.is_empty() {
+                    return Err(io::Error::other("Invalid lab scope request"));
+                }
+                let op = match kind {
+                    8 => "status",
+                    9 => "install",
+                    10 => "remove",
+                    11 => "events",
+                    _ => unreachable!(),
+                };
+                crate::lab_wfp::win::run_action(op)?;
+                return Ok(vec![0]);
+            }
             if kind == 4 {
                 if !body.is_empty() {
                     return Err(io::Error::other("Invalid policy probe request"));
@@ -184,6 +199,25 @@ pub fn rule_test(kind: u8, id: &str, token: Option<&str>) -> io::Result<()> {
         let text =
             String::from_utf8(reply).map_err(|_| io::Error::other("Invalid rule review reply"))?;
         print!("{text}");
+        Ok(())
+    })
+}
+
+#[cfg(feature = "lab-wfp")]
+pub fn wfp_lab_test(op: &str) -> io::Result<()> {
+    let kind = match op {
+        "status" => 8,
+        "install" => 9,
+        "remove" => 10,
+        "events" => 11,
+        _ => return Err(io::Error::other("Unknown lab operation")),
+    };
+    service::pinned_server(NAME, |pid, verify| {
+        let reply = pipe::query_named(PIPE, pid, verify, kind, &[])?;
+        if reply != [0] {
+            return Err(io::Error::other("Invalid lab response"));
+        }
+        println!("Lab-only WFP {op} succeeded");
         Ok(())
     })
 }
