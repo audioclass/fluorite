@@ -272,6 +272,7 @@ struct DirectionRules {
     conditional: bool,
     owned_candidate: bool,
     owned: bool,
+    external_full: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DirectionLabel {
@@ -285,7 +286,9 @@ impl DirectionRules {
     fn label(self, valid: bool, policy: Option<ProfilePolicy>, index: usize) -> DirectionLabel {
         if !valid {
             DirectionLabel::Unknown
-        } else if self.owned && self.owned_candidate && policy.is_some_and(|p| p.all_enabled) {
+        } else if (self.external_full || self.owned && self.owned_candidate)
+            && policy.is_some_and(|p| p.all_enabled)
+        {
             DirectionLabel::Blocked
         } else if self.deny || self.owned || self.conditional {
             DirectionLabel::Custom
@@ -331,7 +334,7 @@ impl DirectionLabel {
                 "Allowed by current Windows defaults or existing app rules within their original scopes. Other Windows restrictions may still apply."
             }
             Self::Blocked => {
-                "Verified fluorite directional block; other Windows policy still applies."
+                "Verified app-wide Windows block in this direction. Other Windows policy still applies; review existing rules to change a non-fluorite block."
             }
             Self::Custom => {
                 "Existing Windows restrictions or conditional rules. Review in Advanced."
@@ -372,6 +375,62 @@ fn summary_rules(rules: &[model::RuleRow]) -> HashMap<String, [DirectionRules; 2
         }
     }
     summary
+}
+// The compact effective inventory alone cannot say whether a deny covers
+// every port/address/profile. Only a positive read-only broker proof permits
+// the red Blocked label for someone else's rule. Ownership remains separate.
+const BLOCK_PROOF_BATCH: usize = 4;
+#[derive(Default)]
+struct ExternalBlockProofs {
+    pending: Vec<model::RuleRow>,
+}
+impl ExternalBlockProofs {
+    fn reset(&mut self, rules: &[model::RuleRow]) {
+        let paths = exact_rule_paths(rules);
+        self.pending = rules
+            .iter()
+            .filter(|r| {
+                r.enabled == 1
+                    && r.action == 4
+                    && matches!(r.direction, 1 | 2)
+                    && matches!(r.profiles, 0 | 7 | 2147483647)
+                    && r.package.is_empty()
+                    && paths.contains_key(&r.app.to_ascii_lowercase())
+            })
+            .cloned()
+            .collect();
+        self.pending.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    }
+    fn qualify(
+        &mut self,
+        visible: &[String],
+        summary: &mut HashMap<String, [DirectionRules; 2]>,
+        verify: impl FnOnce(&[model::RuleRow]) -> Option<Vec<bool>>,
+    ) {
+        self.pending.retain(|r| {
+            !summary
+                .get(&r.app.to_ascii_lowercase())
+                .is_some_and(|s| s[(r.direction - 1) as usize].external_full)
+        });
+        if self.pending.is_empty() {
+            return;
+        }
+        // Search/visible apps take priority. At most four native scope proofs
+        // per foreground refresh; never retry an uncertain result in a tight loop.
+        self.pending
+            .sort_by_key(|r| !visible.iter().any(|p| p.eq_ignore_ascii_case(&r.app)));
+        let batch = self
+            .pending
+            .drain(..self.pending.len().min(BLOCK_PROOF_BATCH))
+            .collect::<Vec<_>>();
+        if let Some(proofs) = verify(&batch).filter(|p| p.len() == batch.len()) {
+            for (r, verified) in batch.iter().zip(proofs) {
+                if verified && let Some(e) = summary.get_mut(&r.app.to_ascii_lowercase()) {
+                    e[(r.direction - 1) as usize].external_full = true;
+                }
+            }
+        }
+    }
 }
 #[derive(Clone, Copy, Debug)]
 struct ProfilePolicy {
@@ -668,6 +727,7 @@ fn worker(ctx: egui::Context) -> (SyncSender<Request>, Receiver<WorkerReply>) {
         let mut policy: Option<HashMap<String, [DirectionRules; 2]>> = None;
         let mut policy_at: Option<Instant> = None;
         let mut rule_paths = HashMap::new();
+        let mut external_proofs = ExternalBlockProofs::default();
         let mut profile = None;
         while let Ok(req) = rx.recv() {
             let action_error = req.action.as_ref().and_then(|(path, op)| {
@@ -686,12 +746,21 @@ fn worker(ctx: egui::Context) -> (SyncSender<Request>, Receiver<WorkerReply>) {
                     .ok()
                     .map(|rules| {
                         rule_paths = exact_rule_paths(&rules);
+                        external_proofs.reset(&rules);
                         summary_rules(&rules)
                     });
                 if policy.is_none() {
                     rule_paths.clear();
+                    external_proofs.pending.clear();
                 }
                 profile = profile_policy();
+            }
+            if let Some(summary) = &mut policy {
+                external_proofs.qualify(
+                    req.visible.as_deref().unwrap_or_default(),
+                    summary,
+                    |batch| model::full_block_proofs(batch).ok(),
+                );
             }
             let mut fetch = || -> Result<ReplyData, String> {
                 if req.mode == RequestMode::Quick {
@@ -1249,6 +1318,13 @@ impl ProtectView {
                             ui.label(muted(direction).strong());
                             ui.label(RichText::new(label.caption()).color(label.color()));
                         });
+                        if label==DirectionLabel::Blocked && !rule.owned {
+                            if ui.add_enabled(enabled,egui::Button::new(format!("Allow {direction} (review existing block)")))
+                                .on_hover_text("Existing Windows rule: review its exact scope and explicitly edit it in Advanced. No automatic removal.")
+                                .clicked(){advanced=true;ui.close();}
+                            ui.separator();
+                            continue;
+                        }
                         let (action, op, help) = if rule.owned {
                             (format!("Allow {direction} (restore permissions)"),
                              if i == 0 {Op::UnblockInbound} else {Op::UnblockOutbound},
@@ -1490,6 +1566,10 @@ fn direction_menu(
                     if owned {
                         if ui.button("Allow (restore permissions)").on_hover_text("Remove only fluorite's directional block. Existing Windows rules are unchanged.").clicked() {
                             choice = Some(DirectionChoice::Operation(allow)); ui.close();
+                        }
+                    } else if label==DirectionLabel::Blocked {
+                        if ui.button("Allow (review existing block)").on_hover_text("Existing Windows rule: review its exact scope before explicitly editing it. No automatic removal.").clicked(){
+                            choice=Some(DirectionChoice::Advanced);ui.close();
                         }
                     } else {
                         if ui.button("Block").on_hover_text("Block this application's selected direction on all profiles.").clicked() {
@@ -1941,28 +2021,42 @@ mod direction_tests {
                 DirectionLabel::Allowed,
                 false,
                 "Block",
-                model::DirectionalOperation::BlockInbound,
+                Some(model::DirectionalOperation::BlockInbound),
             ),
             (
                 1,
                 DirectionLabel::Allowed,
                 false,
                 "Block",
-                model::DirectionalOperation::BlockOutbound,
+                Some(model::DirectionalOperation::BlockOutbound),
             ),
             (
                 0,
                 DirectionLabel::Blocked,
                 true,
                 "Allow (restore permissions)",
-                model::DirectionalOperation::UnblockInbound,
+                Some(model::DirectionalOperation::UnblockInbound),
             ),
             (
                 1,
                 DirectionLabel::Blocked,
                 true,
                 "Allow (restore permissions)",
-                model::DirectionalOperation::UnblockOutbound,
+                Some(model::DirectionalOperation::UnblockOutbound),
+            ),
+            (
+                0,
+                DirectionLabel::Blocked,
+                false,
+                "Allow (review existing block)",
+                None,
+            ),
+            (
+                1,
+                DirectionLabel::Blocked,
+                false,
+                "Allow (review existing block)",
+                None,
             ),
         ] {
             let ctx = egui::Context::default();
@@ -1993,9 +2087,76 @@ mod direction_tests {
             let item = text_pos(&out.shapes, menu).expect("visible menu choice");
             out.drop_without_applying_deltas();
             let (out, choice) = frame(&ctx, index, label, owned, click(item));
-            assert!(matches!(choice, Some(DirectionChoice::Operation(op)) if op == expected));
+            match expected {
+                Some(expected) => {
+                    assert!(matches!(choice,Some(DirectionChoice::Operation(op)) if op==expected))
+                }
+                None => assert!(matches!(choice, Some(DirectionChoice::Advanced))),
+            }
             out.drop_without_applying_deltas();
         }
+    }
+
+    #[test]
+    fn verified_foreign_full_block_is_red_without_claiming_ownership() {
+        let p = r"C:\Example\unowned.exe";
+        let other = r"C:\Example\other.exe";
+        let mut rows = vec![
+            rule(p, 1, 4, 0),
+            rule(p, 2, 4, 0),
+            rule(other, 1, 4, 0),
+            rule(p, 1, 4, 2),
+        ];
+        for (i, r) in rows.iter_mut().enumerate() {
+            r.id = format!("rule{i}");
+        }
+        let mut summaries = summary_rules(&rows);
+        let mut cache = ExternalBlockProofs::default();
+        cache.reset(&rows);
+        assert_eq!(cache.pending.len(), 3, "partial profile is not a candidate");
+        assert_eq!(
+            summaries[&p.to_ascii_lowercase()][0].label(true, private(), 0),
+            DirectionLabel::Custom
+        );
+        cache.qualify(&[p.to_owned()], &mut summaries, |batch| {
+            assert_eq!(batch[0].app, p);
+            assert_eq!(batch[1].app, p);
+            assert!(batch.len() <= BLOCK_PROOF_BATCH);
+            Some(batch.iter().map(|r| r.app == p).collect())
+        });
+        let d = summaries[&p.to_ascii_lowercase()];
+        assert_eq!(d[0].label(true, private(), 0), DirectionLabel::Blocked);
+        assert_eq!(d[1].label(true, private(), 1), DirectionLabel::Blocked);
+        assert!(!d[0].owned && !d[1].owned);
+        assert_eq!(
+            aggregate_status(
+                d[0].label(true, private(), 0),
+                d[1].label(true, private(), 1)
+            )
+            .0,
+            "Blocked"
+        );
+        assert_eq!(
+            summaries[&other.to_ascii_lowercase()][0].label(true, private(), 0),
+            DirectionLabel::Custom
+        );
+        assert_eq!(
+            d[0].label(
+                true,
+                Some(ProfilePolicy {
+                    all_enabled: false,
+                    ..private().unwrap()
+                }),
+                0
+            ),
+            DirectionLabel::Custom
+        );
+        // A new inventory snapshot cannot inherit an earlier proof.
+        let refreshed = summary_rules(&rows);
+        assert_eq!(
+            refreshed[&p.to_ascii_lowercase()][0].label(true, private(), 0),
+            DirectionLabel::Custom
+        );
     }
     #[test]
     #[ignore = "read-only Windows profile inspection"]
@@ -2085,20 +2246,36 @@ fn overview_quick_popup_submits_exact_direction() {
     }
     let path = String::from(r"C:\Test\same.exe");
     let other = String::from(r"C:\Other\same.exe");
-    for (index, owned, action, expected) in [
-        (0, false, "Block Inbound", Op::BlockInbound),
-        (1, false, "Block Outbound", Op::BlockOutbound),
+    for (index, owned, external, action, expected) in [
+        (0, false, false, "Block Inbound", Some(Op::BlockInbound)),
+        (1, false, false, "Block Outbound", Some(Op::BlockOutbound)),
         (
             0,
             true,
+            false,
             "Allow Inbound (restore permissions)",
-            Op::UnblockInbound,
+            Some(Op::UnblockInbound),
         ),
         (
             1,
             true,
+            false,
             "Allow Outbound (restore permissions)",
-            Op::UnblockOutbound,
+            Some(Op::UnblockOutbound),
+        ),
+        (
+            0,
+            false,
+            true,
+            "Allow Inbound (review existing block)",
+            None,
+        ),
+        (
+            1,
+            false,
+            true,
+            "Allow Outbound (review existing block)",
+            None,
         ),
     ] {
         let ctx = egui::Context::default();
@@ -2110,6 +2287,7 @@ fn overview_quick_popup_submits_exact_direction() {
         let mut rules = [DirectionRules::default(); 2];
         rules[index].owned = owned;
         rules[index].owned_candidate = owned;
+        rules[index].external_full = external;
         view.quick = Some(QuickResponse {
             rules: [
                 (path.clone(), rules),
@@ -2144,37 +2322,49 @@ fn overview_quick_popup_submits_exact_direction() {
             ]
         };
         let mut frame = |events| {
-            ctx.run_ui(
+            let mut nav = Navigation::None;
+            let output = ctx.run_ui(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600., 400.))),
                     events,
                     ..Default::default()
                 },
                 |ui| {
-                    assert!(matches!(view.quick_control(ui, &path), Navigation::None));
+                    nav = view.quick_control(ui, &path);
                 },
-            )
+            );
+            (output, nav)
         };
-        let out = frame(vec![]);
-        let caption = if owned { "Restricted" } else { "Allowed" };
+        let (out, _) = frame(vec![]);
+        let caption = if owned || external {
+            "Restricted"
+        } else {
+            "Allowed"
+        };
         let trigger = out
             .shapes
             .iter()
             .find_map(|s| find(&s.shape, caption))
             .expect("aggregate status trigger");
         out.drop_without_applying_deltas();
-        frame(click(trigger)).drop_without_applying_deltas();
-        let out = frame(vec![]);
+        frame(click(trigger)).0.drop_without_applying_deltas();
+        let (out, _) = frame(vec![]);
         let item = out
             .shapes
             .iter()
             .find_map(|s| find(&s.shape, action))
             .expect("explicit direction action");
         out.drop_without_applying_deltas();
-        frame(click(item)).drop_without_applying_deltas();
-        let req = rx.try_recv().expect("explicit click submits one action");
-        assert_eq!(req.mode, RequestMode::Quick);
-        assert_eq!(req.action, Some((path.clone(), expected)));
+        let (out, nav) = frame(click(item));
+        out.drop_without_applying_deltas();
+        if let Some(expected) = expected {
+            assert!(matches!(nav, Navigation::None));
+            let req = rx.try_recv().expect("explicit click submits one action");
+            assert_eq!(req.mode, RequestMode::Quick);
+            assert_eq!(req.action, Some((path.clone(), expected)));
+        } else {
+            assert!(matches!(nav,Navigation::Rules(Some(p)) if p==path));
+        }
         assert!(rx.try_recv().is_err());
     }
 }

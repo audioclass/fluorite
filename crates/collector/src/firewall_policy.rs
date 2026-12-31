@@ -726,6 +726,24 @@ fn enforcement(row: &IWbemClassObject) -> io::Result<bool> {
         _ => Ok(false),
     }
 }
+// A Full status alongside InactiveProfile applies to current active
+// profiles; every other status or an all-inactive result is insufficient.
+fn full_enforcement_values<T: Copy + Into<u32>>(values: &[T]) -> bool {
+    values.iter().any(|v| (*v).into() == 1) && values.iter().all(|v| matches!((*v).into(), 1 | 5))
+}
+fn full_block_enforcement(row: &IWbemClassObject) -> io::Result<bool> {
+    use windows::Win32::System::Variant::{VT_ARRAY, VT_I2, VT_I4, VT_UI2, VT_UI4};
+    let v = prop(row, w!("EnforcementStatus"))?;
+    match v.vt().0 ^ VT_ARRAY.0 {
+        x if x == VT_I4.0 || x == VT_UI4.0 => Ok(full_enforcement_values(&unsafe {
+            array_values::<u32>(&v, &[x])
+        }?)),
+        x if x == VT_UI2.0 || x == VT_I2.0 => Ok(full_enforcement_values(&unsafe {
+            array_values::<u16>(&v, &[x])
+        }?)),
+        _ => Ok(false),
+    }
+}
 fn false_or_empty(row: &IWbemClassObject, name: PCWSTR) -> io::Result<bool> {
     let v = prop(row, name)?;
     Ok(matches!(v.vt(), VT_EMPTY | VT_NULL) || !bool::try_from(&v).map_err(err)?)
@@ -815,6 +833,188 @@ fn inspect_scope(
     }
     result.simple = simple && seen.len() == 7;
     Ok(result)
+}
+#[derive(Debug)]
+struct FullBlockSelector {
+    id: String,
+    source: String,
+    source_type: u32,
+    app: String,
+    direction: u32,
+}
+fn parse_full_block_selectors(body: &[u8]) -> io::Result<Vec<FullBlockSelector>> {
+    let invalid = || io::Error::other("Invalid full-block selector");
+    let (&count, mut remaining) = body.split_first().ok_or_else(invalid)?;
+    if !(1..=8).contains(&count) || body.len() > crate::protocol::REQUEST_MAX {
+        return Err(invalid());
+    }
+    fn field(body: &mut &[u8]) -> io::Result<String> {
+        let invalid = || io::Error::other("Invalid full-block selector field");
+        let n = u16::from_le_bytes(body.get(..2).ok_or_else(invalid)?.try_into().unwrap()) as usize;
+        let s =
+            std::str::from_utf8(body.get(2..2 + n).ok_or_else(invalid)?).map_err(|_| invalid())?;
+        if s.contains(['\0', '\r', '\n']) {
+            return Err(invalid());
+        }
+        *body = &body[2 + n..];
+        Ok(s.to_owned())
+    }
+    let mut selectors = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let direction = u32::from(*remaining.first().ok_or_else(invalid)?);
+        let source_type =
+            u32::from_le_bytes(remaining.get(1..5).ok_or_else(invalid)?.try_into().unwrap());
+        remaining = &remaining[5..];
+        let id = field(&mut remaining)?;
+        let source = field(&mut remaining)?;
+        let app = field(&mut remaining)?;
+        if !valid_id(&id)
+            || source.is_empty()
+            || source.len() > 700
+            || !matches!(direction, 1 | 2)
+            || app.is_empty()
+        {
+            return Err(invalid());
+        }
+        selectors.push(FullBlockSelector {
+            id,
+            source,
+            source_type,
+            app,
+            direction,
+        });
+    }
+    if !remaining.is_empty() {
+        return Err(invalid());
+    }
+    Ok(selectors)
+}
+fn full_block_proof(
+    session: &Session,
+    selector: &FullBlockSelector,
+    deadline: Instant,
+) -> io::Result<bool> {
+    if crate::firewall::path(&selector.app).is_err() {
+        return Ok(false);
+    }
+    let rows = session.rows(
+        &format!(
+            "SELECT * FROM MSFT_NetFirewallRule WHERE InstanceID='{}'",
+            selector.id
+        ),
+        1,
+        deadline,
+    )?;
+    let Some(row) = rows.first() else {
+        return Ok(false);
+    };
+    if string(row, w!("InstanceID"))? != selector.id
+        || nullable_string(row, w!("PolicyStoreSource"))? != selector.source
+        || number(row, w!("PolicyStoreSourceType"))? != selector.source_type
+        || number(row, w!("Enabled"))? != 1
+        || number(row, w!("Action"))? != 4
+        || number(row, w!("Direction"))? != selector.direction
+        || !full_block_enforcement(row)?
+    {
+        return Ok(false);
+    }
+    let scope = inspect_scope(session, row, deadline)?;
+    Ok(scope.full_app_block(&selector.app, selector.direction))
+}
+pub fn full_block_proofs(body: &[u8]) -> io::Result<Vec<u8>> {
+    let selectors = parse_full_block_selectors(body)?;
+    let deadline = Instant::now() + Duration::from_millis(3000);
+    let session = Session::store("ActiveStore", true)?;
+    // Any absent, changed, ambiguous, unsupported, or timed-out proof is false.
+    Ok(selectors
+        .iter()
+        .map(|s| {
+            u8::from(
+                Instant::now() < deadline
+                    && full_block_proof(&session, s, deadline).unwrap_or(false),
+            )
+        })
+        .collect())
+}
+#[cfg(test)]
+mod full_block_tests {
+    use super::*;
+    fn request(id: &str, source: &str, source_type: u32, app: &str, direction: u8) -> Vec<u8> {
+        let mut b = vec![1, direction];
+        b.extend(source_type.to_le_bytes());
+        for s in [id, source, app] {
+            encode_string(&mut b, s).unwrap();
+        }
+        b
+    }
+    #[test]
+    fn enforcement_requires_active_and_no_other_codes() {
+        assert!(full_enforcement_values(&[1u16]));
+        assert!(full_enforcement_values(&[5u32, 1, 1, 1]));
+        assert!(!full_enforcement_values(&[5u32, 5]));
+        assert!(!full_enforcement_values(&[] as &[u32]));
+        for v in [0u32, 2, 3, 4, 6, 7, 8, 9, 10, 99] {
+            assert!(!full_enforcement_values(&[1, 5, v]));
+        }
+    }
+    #[test]
+    fn selectors_are_exact_bounded_and_complete() {
+        let b = request("test-rule", "PersistentStore", 1, r"C:\test.exe", 2);
+        let selectors = parse_full_block_selectors(&b).unwrap();
+        assert_eq!(selectors[0].id, "test-rule");
+        assert_eq!(selectors[0].source, "PersistentStore");
+        assert_eq!(selectors[0].source_type, 1);
+        assert_eq!(selectors[0].app, r"C:\test.exe");
+        assert_eq!(selectors[0].direction, 2);
+        for n in 0..b.len() {
+            assert!(parse_full_block_selectors(&b[..n]).is_err());
+        }
+        let mut excessive = b.clone();
+        excessive[0] = 9;
+        assert!(parse_full_block_selectors(&excessive).is_err());
+        let mut trailer = b.clone();
+        trailer.push(0);
+        assert!(parse_full_block_selectors(&trailer).is_err());
+        assert!(
+            parse_full_block_selectors(&request("x' OR", "PersistentStore", 1, r"C:\test.exe", 2))
+                .is_err()
+        );
+        assert!(
+            parse_full_block_selectors(&request("x", "PersistentStore", 1, r"C:\test.exe", 3))
+                .is_err()
+        );
+        assert!(parse_full_block_selectors(&request("x", "PersistentStore", 1, "", 2)).is_err());
+        assert!(parse_full_block_selectors(&request("x", "", 1, r"C:\test.exe", 2)).is_err());
+        let mut eight = vec![8];
+        for _ in 0..8 {
+            eight.extend(&b[1..]);
+        }
+        assert_eq!(parse_full_block_selectors(&eight).unwrap().len(), 8);
+    }
+    #[test]
+    #[ignore = "Read-only live native policy proof, requires explicit fixture environment"]
+    fn native_full_block_read_only() {
+        let value = |name| std::env::var(name).expect("fixture variable missing");
+        let id = value("FLUORITE_PROOF_ID");
+        let source = value("FLUORITE_PROOF_SOURCE");
+        let source_type = value("FLUORITE_PROOF_SOURCE_TYPE").parse().unwrap();
+        let app = value("FLUORITE_PROOF_APP");
+        let direction = value("FLUORITE_PROOF_DIRECTION").parse().unwrap();
+        let b = request(&id, &source, source_type, &app, direction);
+        assert_eq!(full_block_proofs(&b).unwrap(), [1]);
+        let wrong_direction = request(&id, &source, source_type, &app, 3 - direction);
+        assert_eq!(full_block_proofs(&wrong_direction).unwrap(), [0]);
+        let wrong_app = request(
+            &id,
+            &source,
+            source_type,
+            r"C:\fluorite-proof-wrong.exe",
+            direction,
+        );
+        assert_eq!(full_block_proofs(&wrong_app).unwrap(), [0]);
+        let wrong_source = request(&id, "WrongStore", source_type, &app, direction);
+        assert_eq!(full_block_proofs(&wrong_source).unwrap(), [0]);
+    }
 }
 fn clean(s: &str) -> String {
     s.replace(['\n', '\r', '\t'], " ")

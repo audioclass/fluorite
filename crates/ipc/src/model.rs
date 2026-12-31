@@ -690,6 +690,137 @@ pub fn rule_status(id: &str, source: &str) -> io::Result<RuleStatus> {
     })
 }
 
+// New read-only kind 21. Legacy inventory/status formats remain untouched.
+fn encode_full_block_selector(row: &RuleRow) -> io::Result<Vec<u8>> {
+    if !matches!(row.direction, 1 | 2) || row.enabled != 1 || row.action != 4 {
+        return Err(fail());
+    }
+    if row.id.len() > 240
+        || !row
+            .id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.:-{}".contains(&c))
+        || row.source.len() > 700
+    {
+        return Err(fail());
+    }
+    let mut b = vec![row.direction as u8];
+    b.extend(row.source_type.to_le_bytes());
+    for s in [&row.id, &row.source, &row.app] {
+        if s.is_empty() || s.len() > u16::MAX as usize || s.contains(['\0', '\r', '\n']) {
+            return Err(fail());
+        }
+        b.extend((s.len() as u16).to_le_bytes());
+        b.extend(s.as_bytes());
+    }
+    if b.len() >= REQUEST_MAX {
+        return Err(fail());
+    }
+    Ok(b)
+}
+fn decode_full_block_proofs(b: &[u8], count: usize) -> io::Result<Vec<bool>> {
+    if b.len() != count || b.iter().any(|v| *v > 1) {
+        return Err(fail());
+    }
+    Ok(b.iter().map(|v| *v == 1).collect())
+}
+/// Positional proofs of a currently enforced, unrestricted exact application
+/// block in the requested direction. False means no proof, not an allow verdict.
+/// At most eight rows; split frames to stay within the existing transport cap.
+pub fn full_block_proofs(rows: &[RuleRow]) -> io::Result<Vec<bool>> {
+    if rows.len() > 8 {
+        return Err(fail());
+    }
+    full_block_proofs_with(rows, |b| request(Endpoint::Firewall, 21, b))
+}
+fn full_block_proofs_with(
+    rows: &[RuleRow],
+    send: impl Fn(&[u8]) -> io::Result<Vec<u8>>,
+) -> io::Result<Vec<bool>> {
+    if rows.len() > 8 {
+        return Err(fail());
+    }
+    let mut result = vec![false; rows.len()];
+    let mut b = vec![0u8];
+    let mut indices = Vec::new();
+    let flush = |b: &[u8], indices: &[usize], result: &mut [bool]| -> io::Result<()> {
+        for (&idx, proof) in indices
+            .iter()
+            .zip(decode_full_block_proofs(&send(b)?, indices.len())?)
+        {
+            result[idx] = proof;
+        }
+        Ok(())
+    };
+    for (idx, row) in rows.iter().enumerate() {
+        let Ok(selector) = encode_full_block_selector(row) else {
+            continue;
+        };
+        if b.len() + selector.len() > REQUEST_MAX {
+            flush(&b, &indices, &mut result)?;
+            b = vec![0];
+            indices.clear();
+        }
+        b.extend(selector);
+        b[0] += 1;
+        indices.push(idx);
+    }
+    if b[0] != 0 {
+        flush(&b, &indices, &mut result)?;
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod full_block_tests {
+    use super::*;
+    fn sample() -> RuleRow {
+        RuleRow {
+            id: "test-rule".into(),
+            name: "".into(),
+            source: "PersistentStore".into(),
+            group: "".into(),
+            app: r"C:\test.exe".into(),
+            package: "".into(),
+            source_type: 1,
+            enabled: 1,
+            direction: 2,
+            action: 4,
+            profiles: 0,
+            editable: false,
+        }
+    }
+    #[test]
+    fn skips_invalid_rows_and_splits_bounded_frames() {
+        let mut huge = sample();
+        huge.app = "x".repeat(2048);
+        let mut unsupported = sample();
+        unsupported.id = "bad'identifier".into();
+        let mut long = sample();
+        long.app = format!(r"C:\{}.exe", "x".repeat(700));
+        let calls = std::cell::Cell::new(0);
+        let result = full_block_proofs_with(&[long.clone(), huge, unsupported, long], |b| {
+            calls.set(calls.get() + 1);
+            assert!(b.len() <= REQUEST_MAX);
+            assert_eq!(b[0], 1);
+            Ok(vec![1])
+        })
+        .unwrap();
+        assert_eq!(result, [true, false, false, true]);
+        assert_eq!(calls.get(), 2);
+        assert!(
+            full_block_proofs_with(&vec![sample(); 9], |_| panic!("over limit must not send"))
+                .is_err()
+        );
+    }
+    #[test]
+    fn decoding_is_positional_and_strict() {
+        assert_eq!(decode_full_block_proofs(&[1, 0], 2).unwrap(), [true, false]);
+        assert!(decode_full_block_proofs(&[1], 2).is_err());
+        assert!(decode_full_block_proofs(&[1, 2], 2).is_err());
+        assert!(full_block_proofs(&[]).unwrap().is_empty());
+    }
+}
 pub const YEAR: i64 = 366 * 86400;
 fn decode_retention(b: &[u8]) -> io::Result<i64> {
     if b.len() != 8 {

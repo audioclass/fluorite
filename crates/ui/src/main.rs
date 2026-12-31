@@ -1750,7 +1750,7 @@ impl FirewallView {
                         .min_col_width((width - 90.0).max(140.0) / 4.0)
                         .spacing([12., 8.])
                         .show(ui, |ui| {
-                            for label in ["RULE", "DIRECTION", "ACTION", "ADMIN STATUS"] {
+                            for label in ["RULE", "DIRECTION", "ACTION", "ENABLED"] {
                                 ui.label(muted(label).size(11.));
                             }
                             ui.end_row();
