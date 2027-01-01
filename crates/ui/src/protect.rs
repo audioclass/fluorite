@@ -269,23 +269,39 @@ impl RecentActivity {
         (Some(Self::NoneAttributed), "Quiet"),
         (Some(Self::Unknown), "Unknown activity"),
     ];
-    fn label(self) -> &'static str {
+    fn label(self, fixed: bool) -> &'static str {
         match self {
-            Self::Observed => "Recent traffic",
-            Self::NoneAttributed => "Quiet",
+            Self::Observed => {
+                if fixed {
+                    "Range traffic"
+                } else {
+                    "Live traffic"
+                }
+            }
+            Self::NoneAttributed => {
+                if fixed {
+                    "No traffic"
+                } else {
+                    "Quiet"
+                }
+            }
             Self::Unknown => "Unknown activity",
         }
     }
 }
+#[cfg(test)]
 fn classify_recent(recent: Option<&Apps>, key: &str) -> RecentActivity {
+    classify_activity(recent, key, 40)
+}
+fn classify_activity(recent: Option<&Apps>, key: &str, seconds: u64) -> RecentActivity {
     let Some(recent) = recent else {
         return RecentActivity::Unknown;
     };
     let row = recent.rows.iter().find(|r| r.key == key);
     if row.is_some_and(|r| r.traffic != [0; 3]) {
         RecentActivity::Observed
-    } else if recent.complete == 40
-        && recent.observed == 40
+    } else if recent.complete == seconds
+        && recent.observed == seconds
         && (row.is_some() || recent.other == [0; 3])
     {
         // This only asserts nothing was attributed to the exact path; unknown
@@ -646,6 +662,7 @@ fn add_rule_only_apps(
     paths: &HashMap<String, String>,
     rules: &HashMap<String, [DirectionRules; 2]>,
     recent: Option<&Apps>,
+    seconds: u64,
 ) {
     let known: std::collections::HashSet<_> =
         apps.iter().map(|a| a.path.to_ascii_lowercase()).collect();
@@ -658,7 +675,7 @@ fn add_rule_only_apps(
             traffic: [0; 3],
         };
         apps.push(App {
-            activity: classify_recent(recent, &row.key),
+            activity: classify_activity(recent, &row.key, seconds),
             row,
             path: path.clone(),
             meta: Meta {
@@ -1584,10 +1601,18 @@ fn worker(
                 let (start, aligned, step) = req.range.bounds(end);
                 let list = model::apps_scoped(start, aligned, step, req.scope)
                     .map_err(|e| e.to_string())?;
-                let recent = model::apps_scoped(end.saturating_sub(40), end, 1, req.scope).ok();
+                let fixed = matches!(req.range, Range::Fixed(_));
+                let recent = if fixed {
+                    None
+                } else {
+                    model::apps_scoped(end.saturating_sub(40), end, 1, req.scope).ok()
+                };
+                let sample = if fixed { Some(&list) } else { recent.as_ref() };
+                let seconds = if fixed { (aligned - start) as u64 } else { 40 };
                 let mut apps: Vec<_> = list
                     .rows
-                    .into_iter()
+                    .iter()
+                    .cloned()
                     .filter_map(|row| {
                         let AppSelector::Path(path) = row.selector() else {
                             return None;
@@ -1602,7 +1627,7 @@ fn worker(
                             .copied()
                             .unwrap_or_default();
                         Some(App {
-                            activity: classify_recent(recent.as_ref(), &row.key),
+                            activity: classify_activity(sample, &row.key, seconds),
                             row,
                             path,
                             meta,
@@ -1632,6 +1657,7 @@ fn worker(
                         &recent_paths,
                         policy.unwrap_or(&empty),
                         Some(recent),
+                        40,
                     );
                 }
                 let empty = HashMap::new();
@@ -1639,7 +1665,8 @@ fn worker(
                     &mut apps,
                     &known_rule_paths,
                     policy.unwrap_or(&empty),
-                    recent.as_ref(),
+                    sample,
+                    seconds,
                 );
                 for app in &mut apps {
                     if let Some(meta) = cache.get(&app.row.key) {
@@ -1976,12 +2003,17 @@ impl ProtectView {
         self.next = Instant::now();
         self.error = None;
         if self.demo {
-            let rows = demo_snapshot(range, &AppSelector::All).apps.rows;
+            let sample = demo_snapshot(range, &AppSelector::All).apps;
             if let Some(data) = &mut self.data {
                 for app in &mut data.apps {
-                    if let Some(row) = rows.iter().find(|r| r.key == app.row.key) {
+                    if let Some(row) = sample.rows.iter().find(|r| r.key == app.row.key) {
                         app.row.traffic = row.traffic;
                     }
+                    app.activity = if matches!(range, Range::Fixed(_)) {
+                        classify_activity(Some(&sample), &app.row.key, range.values().0 as u64)
+                    } else {
+                        RecentActivity::Observed
+                    };
                 }
             }
         } else {
@@ -2509,8 +2541,9 @@ impl ProtectView {
                 .filter(|a| a.activity == RecentActivity::Observed)
                 .map(|a| a.row.key.clone());
             let visible: Vec<_> = self.visible.iter().map(|p| format!("app:{p}")).collect();
-            sparks.poll(self.scope, Range::Live, eligible, &visible);
+            sparks.poll(self.scope, self.range, eligible, &visible);
         }
+        let fixed = matches!(self.range, Range::Fixed(_));
         let mut nav = Navigation::None;
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
@@ -2577,9 +2610,10 @@ impl ProtectView {
                 });
             });
             ui.horizontal_wrapped(|ui| {
-                ui.label(muted("ACTIVITY").size(11.0).strong());
-                for (state,label) in RecentActivity::ALL {
-                    ui.selectable_value(&mut self.activity_filter,state,label).on_hover_text("Based on the last 40 seconds of measured app traffic, not whether a process is running.");
+                ui.label(muted(if fixed{"RANGE ACTIVITY"}else{"LIVE ACTIVITY"}).size(11.0).strong());
+                for (state,_) in RecentActivity::ALL {
+                    let label=state.map_or("All",|state|state.label(fixed));
+                    ui.selectable_value(&mut self.activity_filter,state,label).on_hover_text(if fixed{"Based on measured app traffic within the selected interval, not whether a process is running."}else{"Based on the last 40 seconds of measured app traffic, not whether a process is running."});
                 }
             });
             ui.add_space(8.0);
@@ -2597,11 +2631,11 @@ impl ProtectView {
                 // the scroll bar gutter. Each row is one horizontally aligned line.
                 let table_width = (ui.available_width() - 12.0).max(1.0);
                 let (head, _) = ui.allocate_exact_size(Vec2::new(table_width, 22.0), egui::Sense::hover());
-                for (i,(rect,heading)) in table_cells(head).into_iter().zip(["APPLICATION","VERSION","INBOUND","OUTBOUND","TRAFFIC","DOWNLOAD","UPLOAD"]).enumerate() {
+                for (i,(rect,heading)) in table_cells(head).into_iter().zip(["APPLICATION","VERSION","INBOUND","OUTBOUND",if fixed{"RANGE TRAFFIC"}else{"LIVE TRAFFIC"},"DOWNLOAD","UPLOAD"]).enumerate() {
                     let mut cell=cell_ui(ui,i,rect);
                     let color=match i {5=>MINT,6=>LILAC,_=>MUTED};
                     cell_label(&mut cell,RichText::new(heading).color(color).size(10.5).strong())
-                        .on_hover_text(match i {4=>"Last 40 seconds of activity.",5|6=>"Measured bytes in the selected timeframe and traffic scope.",_=>heading});
+                        .on_hover_text(match i {4=>if fixed{"Measured traffic within the selected interval."}else{"Live: last 40 seconds of activity."},5|6=>"Measured bytes in the selected timeframe and traffic scope.",_=>heading});
                 }
                 ui.separator();
                 let mut visible = Vec::new();
@@ -2637,7 +2671,7 @@ impl ProtectView {
                                 }
                                 let title=RichText::new(&a.meta.title).color(app_title_color(a.activity)).size(12.5);
                                 if name_ui.add(egui::Button::selectable(false,title).wrap_mode(egui::TextWrapMode::Truncate))
-                                    .on_hover_text(format!("{}\n{}\n{} - click for details",a.meta.title,a.path,a.activity.label())).clicked(){chosen=Some((a.path.clone(), a.meta.title.clone()))}
+                                    .on_hover_text(format!("{}\n{}\n{} - click for details",a.meta.title,a.path,a.activity.label(fixed))).clicked(){chosen=Some((a.path.clone(), a.meta.title.clone()))}
                                 let mut version=cell_ui(ui,1,rects[1]);
                                 let version_text=if a.meta.version.is_empty() {"-"}else{&a.meta.version};
                                 cell_label(&mut version,muted(version_text).size(11.5)).on_hover_text(version_text);
@@ -2885,6 +2919,38 @@ pub(super) fn spark(ui: &mut egui::Ui, r: egui::Rect, g: Option<&Graph>) -> egui
         render_segment(&p, &run, r.bottom(), col, true);
     }
     response
+}
+
+#[cfg(test)]
+#[test]
+fn pinned_activity_respects_range_duration_instead_of_live_tail() {
+    let sample = Apps {
+        resolution: 5,
+        observed: 300,
+        complete: 300,
+        total: [20, 30, 1],
+        other: [0; 3],
+        rows: vec![AppRow {
+            key: "app:present".into(),
+            traffic: [20, 30, 1],
+        }],
+    };
+    assert_eq!(
+        classify_activity(Some(&sample), "app:present", 300),
+        RecentActivity::Observed
+    );
+    assert_eq!(
+        classify_activity(Some(&sample), "app:absent", 300),
+        RecentActivity::NoneAttributed
+    );
+    assert_eq!(
+        classify_activity(Some(&sample), "app:absent", 600),
+        RecentActivity::Unknown
+    );
+    assert_eq!(
+        classify_recent(Some(&sample), "app:absent"),
+        RecentActivity::Unknown
+    );
 }
 
 #[cfg(test)]
@@ -3772,13 +3838,13 @@ mod direction_tests {
         let paths = exact_rule_paths(&rules);
         let summary = summary_rules(&rules);
         let mut apps = Vec::new();
-        add_rule_only_apps(&mut apps, &paths, &summary, None);
+        add_rule_only_apps(&mut apps, &paths, &summary, None, 40);
         assert_eq!(apps.len(), 2);
         assert!(apps.iter().all(|a| !a.traffic_listed));
         let app = apps.iter().find(|a| a.path == path).unwrap();
         assert_eq!(app.activity, RecentActivity::Unknown);
         assert!(matches_search(app, "app.exe"));
-        add_rule_only_apps(&mut apps, &paths, &summary, None);
+        add_rule_only_apps(&mut apps, &paths, &summary, None, 40);
         assert_eq!(apps.len(), 2);
     }
 

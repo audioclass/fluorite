@@ -5,6 +5,7 @@ use protect::Navigation;
 const WINDOW: i64 = 40;
 const MAX_VISIBLE: usize = 32;
 const GRAPH_BATCH: usize = 4;
+const HISTORY_SPARK_POINTS: usize = 96;
 const ROW: f32 = 24.0;
 const GAP: f32 = 7.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,20 +26,33 @@ impl Sort {
         Self::DownNow,
         Self::UpNow,
     ];
-    fn label(self) -> &'static str {
+    fn label(self, fixed: bool) -> &'static str {
         match self {
             Self::Name => "Name",
             Self::Total => "Total",
             Self::Download => "Download",
             Self::Upload => "Upload",
-            Self::DownNow => "Down now",
-            Self::UpNow => "Up now",
+            Self::DownNow => {
+                if fixed {
+                    "Avg down"
+                } else {
+                    "Live down"
+                }
+            }
+            Self::UpNow => {
+                if fixed {
+                    "Avg up"
+                } else {
+                    "Live up"
+                }
+            }
         }
     }
 }
 struct DetailRequest {
     generation: u64,
     scope: TrafficScope,
+    range: Range,
     keys: Vec<String>,
 }
 struct DetailReply {
@@ -100,6 +114,61 @@ fn rate_worker(ctx: egui::Context) -> (SyncSender<TrafficScope>, Receiver<Detail
     });
     (tx, results)
 }
+/// Query fewer exact aligned bins when possible. Never trim the selected
+/// interval just to make a miniature graph cheaper.
+fn spark_query(w: time_range::FixedWindow) -> (i64, i64, i64) {
+    let count = (w.end - w.start) / w.step;
+    let min_factor = (count + HISTORY_SPARK_POINTS as i64 - 1) / HISTORY_SPARK_POINTS as i64;
+    if min_factor > 1 {
+        for factor in min_factor..=count / 16 {
+            let step = w.step * factor;
+            if w.start % step == 0 && w.end % step == 0 {
+                return (w.start, w.end, step);
+            }
+        }
+    }
+    (w.start, w.end, w.step)
+}
+
+/// Display-only bounded samples; group contiguous complete bins into a
+/// per-second rate. A group containing even one gap is not drawn. This graph
+/// is never used to calculate totals, history or live rates.
+fn compact_history_spark(g: Graph) -> Graph {
+    let count = g.points.len();
+    let bins = count.min(HISTORY_SPARK_POINTS);
+    let mut points = Vec::with_capacity(bins);
+    for i in 0..bins {
+        let chunk = &g.points[i * count / bins..(i + 1) * count / bins];
+        let verified = chunk
+            .iter()
+            .all(|p| p.complete == g.step as u64 && p.observed == g.step as u64);
+        let seconds = chunk.len() as u128 * g.step as u128;
+        let rx = chunk
+            .iter()
+            .map(|p| p.rx as u128)
+            .sum::<u128>()
+            .div_ceil(seconds);
+        let tx = chunk
+            .iter()
+            .map(|p| p.tx as u128)
+            .sum::<u128>()
+            .div_ceil(seconds);
+        points.push(Point {
+            start: chunk[0].start,
+            rx: rx as u64,
+            tx: tx as u64,
+            complete: u64::from(verified),
+            observed: u64::from(verified),
+            ..Default::default()
+        });
+    }
+    Graph {
+        step: 1,
+        resolution: g.resolution,
+        points,
+    }
+}
+
 fn graph_worker(ctx: egui::Context) -> (SyncSender<DetailRequest>, Receiver<GraphReply>) {
     let (tx, rx) = mpsc::sync_channel::<DetailRequest>(1);
     let (out, results) = mpsc::sync_channel(1);
@@ -111,9 +180,17 @@ fn graph_worker(ctx: egui::Context) -> (SyncSender<DetailRequest>, Receiver<Grap
                 end: None,
                 graphs: HashMap::new(),
             };
-            if let Ok((LiveState::Available, Some(end))) = model::live_state()
-                && end >= WINDOW
-            {
+            let fixed = matches!(req.range, Range::Fixed(_));
+            let bounds = match req.range {
+                Range::Fixed(w) => Some(spark_query(w)),
+                _ => model::live_state()
+                    .ok()
+                    .and_then(|(state, end)| {
+                        end.filter(|&e| state == LiveState::Available && e >= WINDOW)
+                    })
+                    .map(|end| (end - WINDOW, end, 1)),
+            };
+            if let Some((start, end, step)) = bounds {
                 reply.end = Some(end);
                 for key in req.keys.into_iter().take(GRAPH_BATCH) {
                     let selector = AppRow {
@@ -121,11 +198,16 @@ fn graph_worker(ctx: egui::Context) -> (SyncSender<DetailRequest>, Receiver<Grap
                         traffic: [0; 3],
                     }
                     .selector();
-                    match model::graph_scoped(end - WINDOW, end, 1, &selector, req.scope) {
-                        Ok(g) => {
-                            reply.graphs.insert(key, g);
+                    match model::graph_scoped(start, end, step, &selector, req.scope) {
+                        Ok(g)
+                            if g.step == step
+                                && g.points.len() == ((end - start) / step) as usize =>
+                        {
+                            reply
+                                .graphs
+                                .insert(key, if fixed { compact_history_spark(g) } else { g });
                         }
-                        Err(_) => break,
+                        _ => break,
                     }
                 }
             }
@@ -138,8 +220,8 @@ fn graph_worker(ctx: egui::Context) -> (SyncSender<DetailRequest>, Receiver<Grap
     (tx, results)
 }
 // The retained app list is capped at 101 rows by IPC, including unattributed
-// traffic. Each 40-point graph is ~2.5 KiB. The cache follows this measured
-// list, not the viewport; hidden Windows-rule-only rows do not qualify.
+// traffic. Live charts have 40 points; historical charts are reduced in the
+// worker to at most 96 display samples. No raw long-range graphs are cached.
 const MAX_CACHED: usize = 101;
 const VISIBLE_REFRESH: Duration = Duration::from_secs(6);
 const HIDDEN_REFRESH: Duration = Duration::from_secs(30);
@@ -199,7 +281,11 @@ impl SparkCache {
             };
             let attempt = self.attempted.get(key);
             let cached = self.graphs.get(key);
-            let due = cached.is_none_or(|g| now.saturating_duration_since(g.fetched) >= interval)
+            let fixed = self
+                .context
+                .is_some_and(|(_, r)| matches!(r, Range::Fixed(_)));
+            let due = cached
+                .is_none_or(|g| !fixed && now.saturating_duration_since(g.fetched) >= interval)
                 && attempt
                     .is_none_or(|at| now.saturating_duration_since(*at) >= Duration::from_secs(3));
             if !due {
@@ -247,9 +333,13 @@ impl SparkCache {
     ) {
         let keys = Self::eligible(all);
         if self.context != Some((scope, range)) {
-            // Range changes affect app eligibility, not the 40-second mini
-            // chart window. Retain the intersection, but reject old replies.
-            if self.context.is_none_or(|(old, _)| old != scope) {
+            // Rolling presets share the same live 40s mini charts; a pinned
+            // range owns a different history cache and must never show live data.
+            if self.context.is_none_or(|(old, previous)| {
+                old != scope
+                    || matches!(previous, Range::Fixed(_))
+                    || matches!(range, Range::Fixed(_))
+            }) {
                 self.graphs.clear();
                 self.attempted.clear();
             }
@@ -269,7 +359,14 @@ impl SparkCache {
                 for (key, graph) in reply.graphs {
                     if keys.contains(&key)
                         && graph.step == 1
-                        && graph.points.len() == WINDOW as usize
+                        && match range {
+                            Range::Fixed(w) => {
+                                end == w.end
+                                    && graph.points.len() <= HISTORY_SPARK_POINTS
+                                    && !graph.points.is_empty()
+                            }
+                            _ => graph.points.len() == WINDOW as usize,
+                        }
                     {
                         self.graphs.insert(
                             key,
@@ -295,12 +392,19 @@ impl SparkCache {
                         traffic: [0; 3],
                     }
                     .selector();
-                    let mut graph = demo_snapshot(Range::Live, &selector).graph;
-                    if graph.points.len() > WINDOW as usize {
+                    let fixed = matches!(range, Range::Fixed(_));
+                    let mut graph =
+                        demo_snapshot(if fixed { range } else { Range::Live }, &selector).graph;
+                    if fixed {
+                        graph = compact_history_spark(graph);
+                    } else if graph.points.len() > WINDOW as usize {
                         graph.points = graph.points.split_off(graph.points.len() - WINDOW as usize);
                     }
                     CachedSpark {
-                        end: now_seconds(),
+                        end: match range {
+                            Range::Fixed(w) => w.end,
+                            _ => now_seconds(),
+                        },
                         fetched: now,
                         graph,
                     }
@@ -318,6 +422,7 @@ impl SparkCache {
                 .try_send(DetailRequest {
                     generation: self.generation,
                     scope,
+                    range,
                     keys: batch.clone(),
                 })
                 .is_ok()
@@ -353,11 +458,16 @@ impl SparkCache {
     pub(super) fn paint(&self, ui: &mut egui::Ui, rect: egui::Rect, key: &str) {
         let cached = self.graphs.get(key);
         let response = protect::spark(ui, rect, cached.map(|c| &c.graph));
-        if let Some(c) = cached {
+        let fixed = self
+            .context
+            .is_some_and(|(_, r)| matches!(r, Range::Fixed(_)));
+        if fixed {
+            response.on_hover_text(if cached.is_some(){"Selected interval: average measured rates per displayed bucket; unverified data is a gap."}else{"Selected interval chart not loaded."});
+        } else if let Some(c) = cached {
             let age = now_seconds().saturating_sub(c.end).max(0);
-            response.on_hover_text(format!("Last 40 seconds of measured traffic. Window ended {age}s ago; gaps are unverified data."));
+            response.on_hover_text(format!("Live: last 40 seconds of measured traffic. Window ended {age}s ago; gaps are unverified data."));
         } else {
-            response.on_hover_text("No recent verified chart loaded.");
+            response.on_hover_text("No live verified chart loaded.");
         }
     }
 }
@@ -388,15 +498,50 @@ fn title(row: &AppRow, meta: &HashMap<String, Arc<protect::Meta>>) -> String {
     meta.get(&row.key)
         .map_or_else(|| name(&row.key), |m| m.title.clone())
 }
-fn traffic_amount(sort: Sort, row: &AppRow, details: Option<&DetailReply>) -> Option<u128> {
+#[derive(Clone, Copy)]
+enum RateView<'a> {
+    Live(Option<&'a DetailReply>),
+    History(Option<u64>),
+}
+fn verified_average_seconds(apps: &Apps) -> Option<u64> {
+    (apps.observed > 0 && apps.complete == apps.observed).then_some(apps.observed)
+}
+fn rate_for_display(bytes: u64, seconds: u64) -> String {
+    if bytes > 0 && bytes < seconds {
+        "<1 B/s".into()
+    } else {
+        rate(bytes / seconds)
+    }
+}
+impl RateView<'_> {
+    fn display(self, row: &AppRow) -> [Option<String>; 2] {
+        match self {
+            Self::Live(d) => d
+                .and_then(|d| app_rate(d, &row.key))
+                .map_or([None, None], |r| [Some(rate(r[0])), Some(rate(r[1]))]),
+            Self::History(seconds) => seconds.map_or([None, None], |n| {
+                [
+                    Some(rate_for_display(row.traffic[1], n)),
+                    Some(rate_for_display(row.traffic[0], n)),
+                ]
+            }),
+        }
+    }
+}
+fn traffic_amount(sort: Sort, row: &AppRow, details: RateView<'_>) -> Option<u128> {
     match sort {
         Sort::Name => None,
         Sort::Download => Some(row.traffic[1] as u128),
         Sort::Upload => Some(row.traffic[0] as u128),
         Sort::Total => Some(row.traffic[0] as u128 + row.traffic[1] as u128),
-        Sort::DownNow | Sort::UpNow => details
-            .and_then(|d| app_rate(d, &row.key))
-            .map(|r| r[usize::from(sort == Sort::UpNow)] as u128),
+        Sort::DownNow | Sort::UpNow => match details {
+            RateView::Live(details) => details
+                .and_then(|d| app_rate(d, &row.key))
+                .map(|r| r[usize::from(sort == Sort::UpNow)] as u128),
+            RateView::History(seconds) => {
+                seconds.map(|_| row.traffic[usize::from(sort == Sort::DownNow)] as u128)
+            }
+        },
     }
 }
 fn sorted_rows<'a>(
@@ -405,7 +550,7 @@ fn sorted_rows<'a>(
     sort: Sort,
     descending: bool,
     needle: &str,
-    details: Option<&DetailReply>,
+    details: RateView<'_>,
 ) -> Vec<&'a AppRow> {
     let mut found: Vec<_> = rows
         .iter()
@@ -455,12 +600,13 @@ fn cells(rect: egui::Rect) -> [egui::Rect; 8] {
     })
 }
 fn cell(ui: &mut egui::Ui, i: usize, rect: egui::Rect) -> egui::Ui {
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .id_salt(i)
-            .max_rect(rect)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-    );
+    let mut child = ui.new_child(egui::UiBuilder::new().id_salt(i).max_rect(rect).layout(
+        if i == 7 {
+            egui::Layout::right_to_left(egui::Align::Center)
+        } else {
+            egui::Layout::left_to_right(egui::Align::Center)
+        },
+    ));
     child.set_clip_rect(ui.clip_rect().intersect(rect));
     child
 }
@@ -530,6 +676,10 @@ impl AppTable {
                 self.detail = Some(reply);
             }
         }
+        if matches!(range, Range::Fixed(_)) {
+            self.detail = None;
+            return;
+        }
         if self.demo {
             if Instant::now() >= self.demo_rate_next {
                 let rates = self
@@ -582,6 +732,8 @@ impl AppTable {
         protect: &mut protect::ProtectView,
     ) -> Navigation {
         let mut nav = Navigation::None;
+        let fixed = matches!(range, Range::Fixed(_));
+        let measured = verified_average_seconds(&s.apps);
         ui.spacing_mut().interact_size.y = 20.0;
         ui.spacing_mut().button_padding.y = 2.0;
         ui.spacing_mut().item_spacing.y = 2.0;
@@ -589,11 +741,11 @@ impl AppTable {
             ui.label(text("Top applications").size(19.0).strong());
             let old = self.sort;
             egui::ComboBox::from_id_salt("overview-app-sort")
-                .selected_text(format!("Sort: {}", self.sort.label()))
+                .selected_text(format!("Sort: {}", self.sort.label(fixed)))
                 .width(112.)
                 .show_ui(ui, |ui| {
                     for sort in Sort::ALL {
-                        ui.selectable_value(&mut self.sort, sort, sort.label());
+                        ui.selectable_value(&mut self.sort, sort, sort.label(fixed));
                     }
                 });
             if old != self.sort {
@@ -615,7 +767,11 @@ impl AppTable {
                 self.sort,
                 self.descending,
                 &needle,
-                None,
+                if fixed {
+                    RateView::History(measured)
+                } else {
+                    RateView::Live(None)
+                },
             )
             .iter()
             .take(12)
@@ -643,9 +799,19 @@ impl AppTable {
         let (head, _) = ui.allocate_exact_size(Vec2::new(w, 22.), egui::Sense::hover());
         let headings = [
             ("APP", Some(Sort::Name)),
-            ("TRAFFIC", None),
-            ("DOWN NOW", Some(Sort::DownNow)),
-            ("UP NOW", Some(Sort::UpNow)),
+            (
+                if fixed {
+                    "RANGE TRAFFIC"
+                } else {
+                    "LIVE TRAFFIC"
+                },
+                None,
+            ),
+            (
+                if fixed { "AVG DOWN" } else { "LIVE DOWN" },
+                Some(Sort::DownNow),
+            ),
+            (if fixed { "AVG UP" } else { "LIVE UP" }, Some(Sort::UpNow)),
             ("DOWNLOAD", Some(Sort::Download)),
             ("UPLOAD", Some(Sort::Upload)),
             ("TOTAL", Some(Sort::Total)),
@@ -694,13 +860,18 @@ impl AppTable {
             .detail
             .as_ref()
             .filter(|d| self.demo || current(d, scope, now_seconds()));
+        let rates_view = if fixed {
+            RateView::History(measured)
+        } else {
+            RateView::Live(fresh)
+        };
         let rows = sorted_rows(
             &s.apps.rows,
             &s.app_meta,
             self.sort,
             self.descending,
             &needle,
-            fresh,
+            rates_view,
         );
         if self.textures.len() > 192 {
             self.textures.retain(|key, _| s.app_meta.contains_key(key));
@@ -716,13 +887,14 @@ impl AppTable {
                 let columns=cells(rect);
                 if i==rows.len(){
                     let mut c=cell(ui,0,columns[0]);label(&mut c,muted("Other applications").size(12.)).on_hover_text("Measured traffic outside the listed apps; included in totals.");
+                    if fixed && let Some(seconds)=measured { for (j,n,color) in [(2,s.apps.other[1],MINT),(3,s.apps.other[0],LILAC)] {let mut c=cell(ui,j,columns[j]);label(&mut c,RichText::new(rate_for_display(n,seconds)).color(color).size(11.)).on_hover_text("Average across verified observed seconds in this interval.");} }
                     for (j,n) in [(4,size(s.apps.other[1])),(5,size(s.apps.other[0])),(6,connections::total_size(s.apps.other))]{let mut c=cell(ui,j,columns[j]);label(&mut c,text(n).size(11.));}
                     continue;
                 }
                 let row=rows[i]; if visible.len()<MAX_VISIBLE{visible.push(row.key.clone());}
                 let meta=s.app_meta.get(&row.key);
                 let name=title(row,&s.app_meta);
-                let rates=fresh.and_then(|d|app_rate(d,&row.key));
+                let rates=rates_view.display(row);
                 ui.push_id(&row.key,|ui|{
                     let mut c=cell(ui,0,columns[0]);
                     if let Some(img)=meta.and_then(|m|m.icon.as_ref()){
@@ -737,10 +909,10 @@ impl AppTable {
                     }else{label(&mut c,muted(&name).size(12.5));}
                     let spark_rect=egui::Rect::from_center_size(columns[1].center(),Vec2::new(columns[1].width().min(155.),19.));
                     self.sparks.paint(ui,spark_rect,&row.key);
-                    for (j,color,value) in [(2,MINT,rates.map(|r|rate(r[0]))),(3,LILAC,rates.map(|r|rate(r[1]))),(4,MINT,Some(size(row.traffic[1]))),(5,LILAC,Some(size(row.traffic[0]))),(6,TEXT,Some(connections::total_size(row.traffic)))]{
+                    for (j,color,value) in [(2,MINT,rates[0].clone()),(3,LILAC,rates[1].clone()),(4,MINT,Some(size(row.traffic[1]))),(5,LILAC,Some(size(row.traffic[0]))),(6,TEXT,Some(connections::total_size(row.traffic)))]{
                         let mut c=cell(ui,j,columns[j]);let known=value.is_some();
                         let value=value.unwrap_or_else(||"-".into());
-                        label(&mut c,RichText::new(value).color(if known{color}else{MUTED}).size(11.)).on_hover_text(if j<=3{"Latest verified attributed one-second sample; typically a few seconds behind live."}else{"Measured bytes in the chosen time range."});
+                        label(&mut c,RichText::new(value).color(if known{color}else{MUTED}).size(11.)).on_hover_text(if j<=3 {if fixed {"Average over verified observed seconds in the selected range; gaps excluded. Unverified observations suppress the average."}else{"Live: latest verified attributed one-second sample; typically a few seconds behind live."}}else{"Measured bytes in the chosen time range."});
                     }
                     let mut c=cell(ui,7,columns[7]);
                     if let AppSelector::Path(path)=row.selector(){let n=protect.quick_control(&mut c,&path);if !matches!(n,Navigation::None){nav=n;}}else{label(&mut c,muted("-"));}
@@ -762,6 +934,117 @@ impl AppTable {
 mod tests {
     use super::*;
     #[test]
+    fn historical_spark_bounds_are_exact_and_cache_is_small() {
+        let w = time_range::FixedWindow::new(3600, 7200, 1).unwrap();
+        let (start, end, step) = spark_query(w);
+        assert_eq!((start, end), (3600, 7200));
+        assert_eq!(start % step, 0);
+        assert_eq!(end % step, 0);
+        assert!((end - start) / step <= HISTORY_SPARK_POINTS as i64);
+        let odd = time_range::FixedWindow::new(3601, 7600, 1).unwrap();
+        let (start, end, step) = spark_query(odd);
+        assert_eq!((start, end), (odd.start, odd.end));
+        assert_eq!(start % step, 0);
+        assert_eq!(end % step, 0);
+        let mut graph = Graph {
+            step: 1,
+            resolution: 1,
+            points: (0..4096)
+                .map(|i| Point {
+                    start: i,
+                    rx: 200,
+                    tx: 2,
+                    observed: 1,
+                    complete: 1,
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        graph.points[1023].complete = 0;
+        let mini = compact_history_spark(graph);
+        assert_eq!(mini.points.len(), HISTORY_SPARK_POINTS);
+        assert_eq!(mini.points.iter().filter(|p| p.complete == 0).count(), 1);
+        assert!(
+            mini.points
+                .iter()
+                .filter(|p| p.complete == 1)
+                .all(|p| p.rx == 200 && p.tx == 2)
+        );
+    }
+    #[test]
+    fn historical_averages_exclude_missing_data_and_sort_by_measured_bytes() {
+        let sample = |observed, complete| Apps {
+            resolution: 1,
+            observed,
+            complete,
+            total: [400, 2000, 3],
+            other: [0; 3],
+            rows: vec![],
+        };
+        assert_eq!(verified_average_seconds(&sample(10, 10)), Some(10));
+        assert_eq!(verified_average_seconds(&sample(10, 9)), None);
+        assert_eq!(verified_average_seconds(&sample(0, 0)), None);
+        let rows = vec![
+            AppRow {
+                key: "app:a".into(),
+                traffic: [4, 2000, 1],
+            },
+            AppRow {
+                key: "app:b".into(),
+                traffic: [50, 400, 2],
+            },
+        ];
+        let history = RateView::History(Some(10));
+        assert_eq!(
+            history.display(&rows[0]),
+            [Some("200 B/s".into()), Some("<1 B/s".into())]
+        );
+        assert_eq!(RateView::History(None).display(&rows[0]), [None, None]);
+        assert_eq!(
+            sorted_rows(&rows, &HashMap::new(), Sort::DownNow, true, "", history)[0].key,
+            "app:a"
+        );
+        assert_eq!(
+            sorted_rows(&rows, &HashMap::new(), Sort::UpNow, true, "", history)[0].key,
+            "app:b"
+        );
+    }
+    #[test]
+    fn pinned_cache_replaces_live_and_never_requeries_loaded_history() {
+        let ctx = egui::Context::default();
+        let mut cache = SparkCache::new(ctx, true);
+        let app = r"app:C:\Demo\Browser.exe".to_owned();
+        let keys = [app.clone()];
+        cache.poll(
+            TrafficScope::Network,
+            Range::Live,
+            keys.iter().cloned(),
+            &keys,
+        );
+        assert_eq!(cache.graphs[&app].graph.points.len(), 40);
+        let fixed = time_range::FixedWindow::new(3600, 7200, 1).unwrap();
+        cache.poll(
+            TrafficScope::Network,
+            Range::Fixed(fixed),
+            keys.iter().cloned(),
+            &keys,
+        );
+        assert_eq!(cache.graphs[&app].end, 7200);
+        assert_eq!(cache.graphs[&app].graph.points.len(), 96);
+        assert!(
+            cache
+                .choose(&keys, &keys, Instant::now() + Duration::from_secs(120))
+                .is_empty()
+        );
+        cache.poll(
+            TrafficScope::Network,
+            Range::Live,
+            keys.iter().cloned(),
+            &keys,
+        );
+        assert_eq!(cache.graphs[&app].graph.points.len(), 40);
+    }
+    #[test]
     fn sort_preserves_full_paths_ties_and_unknown_rates() {
         let r = |p: &str, tx, rx| AppRow {
             key: format!("app:{p}"),
@@ -774,7 +1057,7 @@ mod tests {
         ];
         let meta = HashMap::new();
         let keys = |sort, descending| {
-            sorted_rows(&rows, &meta, sort, descending, "", None)
+            sorted_rows(&rows, &meta, sort, descending, "", RateView::Live(None))
                 .iter()
                 .map(|r| r.key.clone())
                 .collect::<Vec<_>>()
@@ -803,7 +1086,15 @@ mod tests {
             }),
         };
         assert_eq!(
-            sorted_rows(&rows, &meta, Sort::DownNow, false, "", Some(&d))[0].key,
+            sorted_rows(
+                &rows,
+                &meta,
+                Sort::DownNow,
+                false,
+                "",
+                RateView::Live(Some(&d))
+            )[0]
+            .key,
             rows[1].key
         );
         assert!(current(&d, TrafficScope::Network, 103));
@@ -838,6 +1129,48 @@ mod tests {
         no_traffic.recent = RecentRates::from_apps(sample(0, [0; 3]));
         assert_eq!(app_rate(&no_traffic, &rows[0].key), None);
     }
+    #[test]
+    #[ignore = "requires installed collector; read-only, aggregate evidence only"]
+    fn pinned_native_app_graphs_match_selected_totals() {
+        let (state, end) = model::live_state().expect("live state");
+        assert_eq!(state, LiveState::Available);
+        let end = end.unwrap();
+        for (duration, step) in [(300, 1), (86400, 60)] {
+            let end = end - end.rem_euclid(step);
+            let w = time_range::FixedWindow::new(end - duration, end, step).unwrap();
+            let (start, end, query_step) = spark_query(w);
+            let apps = model::apps_scoped(w.start, w.end, w.step, TrafficScope::Network)
+                .expect("pinned totals");
+            let t = Instant::now();
+            let mut verified = 0;
+            for row in apps.rows.iter().take(6) {
+                let graph = model::graph_scoped(
+                    start,
+                    end,
+                    query_step,
+                    &row.selector(),
+                    TrafficScope::Network,
+                )
+                .expect("pinned chart");
+                let actual = graph.points.iter().fold([0u128; 3], |mut sum, p| {
+                    sum[0] += p.tx as u128;
+                    sum[1] += p.rx as u128;
+                    sum[2] += p.events as u128;
+                    sum
+                });
+                assert_eq!(actual, row.traffic.map(u128::from));
+                assert!(compact_history_spark(graph).points.len() <= HISTORY_SPARK_POINTS);
+                verified += 1;
+            }
+            assert!(verified > 0);
+            println!(
+                "{}s pinned history: {verified} exact per-app byte/event matches in {}ms; query step {query_step}s",
+                duration,
+                t.elapsed().as_millis()
+            );
+        }
+    }
+
     #[test]
     #[ignore = "requires the installed collector; read-only, no app paths logged"]
     fn live_recent_per_app_reads_agree_and_are_bounded() {

@@ -580,3 +580,34 @@ mode: date selection, month navigation, six time-step buttons, one-second
 applied change, manual confirmation, drag, shared views and rolling preset
 all passed. 85 UI tests passed (5 environment-specific ignored), strict UI
 Clippy passed; no collector or firewall code changes.
+
+### Pinned-range presentation and responsive header
+
+The range editor now uses the application modal/palette, exact aligned date
+and hour/minute/second rows, and only actionable invalid or adjusted-range
+notices. The calendar remains keyboard accessible; exact date/time selection,
+invalid future dates and stepping were exercised in the native demo.
+
+Rolling presets explicitly label live rates and traffic. Pinned ranges show
+historical app sparklines and average rates from the selected window; gaps
+are not treated as zero (only verified observed seconds are averaged, and
+unverified observations suppress the average). Firewall traffic/activity
+uses the pinned interval while rule controls continue to show actual current
+Windows policy. Recent endpoint detail remains separately recent. Historical
+sparklines request exact bounds, choose compatible coarser bins when possible,
+compact to at most 96 display samples per app, and do not refresh cached
+pinned charts on a live timer. Scope/range changes invalidate historical
+caches and stale results. The foreground worker is still bounded at four
+queries per batch and 101 cached charts.
+
+ANVIL read-only qualification matched all 12 selected app byte/event totals
+against exact per-app graphs (six each for five-minute and 24-hour windows;
+373 ms and 377 ms respectively). Native demo verified live and historical
+headers, firewall view, date modal, pinned range through resize, and rolling
+preset restoration. The final exact UI was visually checked at 984x688 and
+850x640. Headless geometry regressions passed at 850, 984, 1320 and 1920
+pixels, confirming the reserved right-side totals card never covers the
+scope selector and rule dropdowns end at their zebra stripes. 90 UI tests
+passed, six environment-specific tests ignored (one explicitly run on
+ANVIL), strict UI Clippy passed. No service binary or Windows firewall
+changes were made.

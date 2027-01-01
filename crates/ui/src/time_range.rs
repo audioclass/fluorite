@@ -297,13 +297,6 @@ fn parse_local(text: &str, tz: &DYNAMIC_TIME_ZONE_INFORMATION) -> Result<i64, St
     resolve_local(LocalStamp::parse(text)?, tz)
 }
 
-pub(super) fn local_stamp(unix: i64) -> String {
-    local_timezone()
-        .ok()
-        .and_then(|tz| to_local(unix, &tz))
-        .map_or_else(|| format!("Unix {unix}"), LocalStamp::full)
-}
-
 pub(super) fn range_caption(window: FixedWindow) -> String {
     if let Ok(tz) = local_timezone()
         && let Some(start) = to_local(window.start, &tz)
@@ -467,13 +460,19 @@ impl StampEditor {
     fn calendar(&mut self, ui: &mut egui::Ui, label: &str) {
         let stamp = self.stamp;
         let date = format!("{:04}-{:02}-{:02}", stamp.year, stamp.month, stamp.day);
+        ui.spacing_mut().interact_size.y = 34.0;
         egui::ComboBox::from_id_salt((label, "date"))
             .selected_text(date)
-            .width(142.0)
+            .width(168.0)
             .height(300.0)
+            .popup_style(egui::style::StyleModifier::new(|style| {
+                style.visuals.window_fill = PANEL;
+                style.visuals.window_stroke = Stroke::new(1.0, BORDER);
+                style.spacing.interact_size.y = 24.0;
+            }))
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show_ui(ui, |ui| {
-                ui.set_min_width(232.0);
+                ui.set_min_width(236.0);
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(self.month.shift(-1).is_some(), egui::Button::new("<"))
@@ -483,15 +482,17 @@ impl StampEditor {
                         self.month = self.month.shift(-1).unwrap();
                     }
                     ui.add_sized(
-                        [166.0, 24.0],
+                        [158.0, 26.0],
                         egui::Label::new(
                             RichText::new(format!(
                                 "{} {}",
                                 MONTHS[self.month.month as usize - 1],
                                 self.month.year
                             ))
-                            .strong(),
-                        ),
+                            .strong()
+                            .color(TEXT),
+                        )
+                        .halign(egui::Align::Center),
                     );
                     if ui
                         .add_enabled(self.month.shift(1).is_some(), egui::Button::new(">"))
@@ -507,7 +508,10 @@ impl StampEditor {
                     .spacing([2.0, 2.0])
                     .show(ui, |ui| {
                         for day in ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"] {
-                            ui.add_sized([31.0, 20.0], egui::Label::new(muted(day).size(12.0)));
+                            ui.add_sized(
+                                [31.0, 20.0],
+                                egui::Label::new(muted(day).size(12.0)).halign(egui::Align::Center),
+                            );
                         }
                         ui.end_row();
                         for row in 0..6 {
@@ -522,7 +526,25 @@ impl StampEditor {
                                     if ui
                                         .add_sized(
                                             [31.0, 27.0],
-                                            egui::Button::selectable(selected, day.to_string()),
+                                            egui::Button::new(
+                                                RichText::new(day.to_string()).color(if selected {
+                                                    BG
+                                                } else {
+                                                    TEXT
+                                                }),
+                                            )
+                                            .fill(if selected {
+                                                LILAC
+                                            } else {
+                                                Color32::TRANSPARENT
+                                            })
+                                            .stroke(
+                                                if selected {
+                                                    Stroke::NONE
+                                                } else {
+                                                    Stroke::new(1.0, Color32::TRANSPARENT)
+                                                },
+                                            ),
                                         )
                                         .on_hover_text(format!(
                                             "{} {}, {}",
@@ -544,68 +566,144 @@ impl StampEditor {
             .response
             .on_hover_text(format!("Choose {label} date"));
     }
-    fn controls(&mut self, ui: &mut egui::Ui, label: &str) {
-        ui.push_id(label, |ui| {
-            ui.horizontal(|ui| {
-                self.calendar(ui, label);
-                ui.add_space(6.0);
-                let h = time_stepper(ui, &mut self.stamp.hour, 23, label, "Hour");
-                let m = time_stepper(ui, &mut self.stamp.minute, 59, label, "Minute");
-                let s = time_stepper(ui, &mut self.stamp.second, 59, label, "Second");
-                if h != 0 || m != 0 || s != 0 {
-                    self.adjust_time(h * 3600 + m * 60 + s);
-                }
-            });
-        });
+    fn row(&mut self, ui: &mut egui::Ui, label: &str) {
+        let (row, _) =
+            ui.allocate_exact_size(Vec2::new(RANGE_WIDTH, FIELD_HEIGHT), egui::Sense::hover());
+        let mut label_ui = range_cell(ui, row, 0, (label, "label"));
+        label_ui.add(egui::Label::new(text(label).strong()));
+        let mut date_ui = range_cell(ui, row, 1, (label, "date"));
+        self.calendar(&mut date_ui, label);
+        let h = time_stepper(
+            ui,
+            range_column(row, 2),
+            &mut self.stamp.hour,
+            23,
+            label,
+            "Hour",
+        );
+        let m = time_stepper(
+            ui,
+            range_column(row, 3),
+            &mut self.stamp.minute,
+            59,
+            label,
+            "Minute",
+        );
+        let s = time_stepper(
+            ui,
+            range_column(row, 4),
+            &mut self.stamp.second,
+            59,
+            label,
+            "Second",
+        );
+        if h != 0 || m != 0 || s != 0 {
+            self.adjust_time(h * 3600 + m * 60 + s);
+        }
     }
 }
 
-/// The number accepts direct keyboard input and the two visible buttons
-/// step the local wall time, carrying across adjacent fields when needed.
-fn time_stepper(ui: &mut egui::Ui, value: &mut u16, max: u16, endpoint: &str, label: &str) -> i64 {
+const RANGE_WIDTH: f32 = 480.0;
+const FIELD_HEIGHT: f32 = 34.0;
+const RANGE_COLUMNS: [f32; 5] = [44.0, 168.0, 76.0, 76.0, 76.0];
+const COLUMN_GAP: f32 = 10.0;
+fn range_column(row: egui::Rect, index: usize) -> egui::Rect {
+    let x = row.left() + RANGE_COLUMNS[..index].iter().sum::<f32>() + COLUMN_GAP * index as f32;
+    egui::Rect::from_min_size(
+        egui::pos2(x, row.top()),
+        Vec2::new(RANGE_COLUMNS[index], row.height()),
+    )
+}
+fn range_cell(
+    ui: &mut egui::Ui,
+    row: egui::Rect,
+    index: usize,
+    id: impl std::hash::Hash + std::fmt::Debug,
+) -> egui::Ui {
+    ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(id)
+            .max_rect(range_column(row, index))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    )
+}
+
+/// All three widgets share the same 34px row rectangle, so the date,
+/// time values, labels and two step arrows align independently of grid baselines.
+fn time_stepper(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    value: &mut u16,
+    max: u16,
+    endpoint: &str,
+    label: &str,
+) -> i64 {
+    let mut cell = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt((endpoint, label))
+            .max_rect(rect),
+    );
+    let arrow_width = 22.0;
+    let number = egui::Rect::from_min_max(
+        rect.min,
+        egui::pos2(rect.right() - arrow_width - 4.0, rect.bottom()),
+    );
+    cell.put(
+        number,
+        egui::DragValue::new(value)
+            .range(0..=max)
+            .speed(1)
+            .custom_formatter(|v, _| format!("{:02}", v as u16)),
+    )
+    .on_hover_text(format!("Enter {label} (24-hour local time)"));
+    let upper = egui::Rect::from_min_max(
+        egui::pos2(rect.right() - arrow_width, rect.top()),
+        egui::pos2(rect.right(), rect.center().y - 1.0),
+    );
+    let lower = egui::Rect::from_min_max(
+        egui::pos2(rect.right() - arrow_width, rect.center().y + 1.0),
+        rect.max,
+    );
     let mut step = 0;
-    ui.push_id(label, |ui| {
-        ui.vertical(|ui| {
-            ui.label(muted(label).size(11.0));
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                ui.add_sized(
-                    [33.0, 32.0],
-                    egui::DragValue::new(value)
-                        .range(0..=max)
-                        .speed(1)
-                        .custom_formatter(|v, _| format!("{:02}", v as u16)),
-                )
-                .on_hover_text(format!("Enter {label} (24-hour local time)"));
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    if step_button(ui, true, &format!("Increase {endpoint} {label}")) {
-                        step += 1;
-                    }
-                    if step_button(ui, false, &format!("Decrease {endpoint} {label}")) {
-                        step -= 1;
-                    }
-                });
-            });
-        });
-    });
+    if step_button(
+        &mut cell,
+        upper,
+        true,
+        &format!("Increase {endpoint} {label}"),
+    ) {
+        step += 1;
+    }
+    if step_button(
+        &mut cell,
+        lower,
+        false,
+        &format!("Decrease {endpoint} {label}"),
+    ) {
+        step -= 1;
+    }
     step
 }
 
-fn step_button(ui: &mut egui::Ui, up: bool, name: &str) -> bool {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(20.0, 16.0), egui::Sense::click());
+fn step_button(ui: &mut egui::Ui, rect: egui::Rect, up: bool, name: &str) -> bool {
+    let response = ui.interact(rect, ui.scope_id().with(up), egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
-    let style = ui.style().interact(&response);
     let center = rect.center();
-    ui.painter().rect_filled(rect, 4.0, style.weak_bg_fill);
+    let fill = if response.is_pointer_button_down_on() {
+        BORDER
+    } else if response.hovered() || response.has_focus() {
+        Color32::from_rgb(51, 61, 82)
+    } else {
+        ELEVATED
+    };
+    ui.painter().rect_filled(rect, 4.0, fill);
     let y = if up { -3.0 } else { 3.0 };
     ui.painter().line_segment(
         [center + Vec2::new(-4.0, -y), center + Vec2::new(0.0, y)],
-        style.fg_stroke,
+        Stroke::new(1.35, if response.hovered() { LILAC } else { MUTED }),
     );
     ui.painter().line_segment(
         [center + Vec2::new(0.0, y), center + Vec2::new(4.0, -y)],
-        style.fg_stroke,
+        Stroke::new(1.35, if response.hovered() { LILAC } else { MUTED }),
     );
     let clicked = response.clicked();
     response.on_hover_text(name);
@@ -639,61 +737,113 @@ impl RangeEditor {
     }
 
     pub fn ui(&mut self, ctx: &egui::Context, watermark: Option<i64>) -> EditorOutcome {
-        let mut open = true;
         let mut result = EditorOutcome::Open;
-        egui::Window::new("Custom time range")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(430.0)
+        let modal = egui::Modal::new(egui::Id::unique("custom-time-range"))
+            .frame(panel())
             .show(ctx, |ui| {
-                ui.label(muted("Choose a start and end in local time (24-hour clock)."));
-                egui::Grid::new("custom-range-fields")
-                    .num_columns(2).spacing([10.0, 8.0])
-                    .show(ui, |ui| {
-                        ui.label(text("Start"));
-                        if let Some(start) = &mut self.start { start.controls(ui,"Start"); } else { ui.label(muted("Local time unavailable")); }
-                        ui.end_row();
-                        ui.label(text("End"));
-                        if let Some(end) = &mut self.end { end.controls(ui,"End"); } else { ui.label(muted("Local time unavailable")); }
-                        ui.end_row();
+                ui.set_width(RANGE_WIDTH);
+                ui.horizontal(|ui| {
+                    ui.label(text("Custom time range").size(22.0).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(muted("LOCAL TIME / 24H").size(11.0).strong());
                     });
+                });
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(5.0);
+                let (header, _) =
+                    ui.allocate_exact_size(Vec2::new(RANGE_WIDTH, 18.0), egui::Sense::hover());
+                for (index, label) in [(1, "DATE"), (2, "HOUR"), (3, "MINUTE"), (4, "SECOND")] {
+                    let mut cell = range_cell(ui, header, index, ("header", index));
+                    if index == 1 {
+                        cell.label(muted(label).size(11.0).strong());
+                    } else {
+                        cell.put(
+                            range_column(header, index),
+                            egui::Label::new(muted(label).size(11.0).strong())
+                                .halign(egui::Align::Center),
+                        );
+                    }
+                }
+                ui.add_space(4.0);
+                if let Some(start) = &mut self.start {
+                    start.row(ui, "Start");
+                } else {
+                    ui.label(muted("Start unavailable"));
+                }
+                ui.add_space(6.0);
+                if let Some(end) = &mut self.end {
+                    end.row(ui, "End");
+                } else {
+                    ui.label(muted("End unavailable"));
+                }
                 let choice = (|| {
                     let raw = watermark.ok_or("Waiting for finalized history.")?;
                     let tz = local_timezone()?;
-                    let start = resolve_local(self.start.as_ref().ok_or("Start date unavailable")?.stamp, &tz)?;
-                    let end = resolve_local(self.end.as_ref().ok_or("End date unavailable")?.stamp, &tz)?;
+                    let start = resolve_local(
+                        self.start.as_ref().ok_or("Start date unavailable")?.stamp,
+                        &tz,
+                    )?;
+                    let end =
+                        resolve_local(self.end.as_ref().ok_or("End date unavailable")?.stamp, &tz)?;
                     let window = manual_window(start, end, raw)?;
                     Ok::<_, String>((window, start != window.start || end != window.end))
                 })();
-                if let Some(raw) = watermark {
-                    ui.label(muted(format!("Latest available: {}", local_stamp(raw))).size(11.0));
-                }
                 match &choice {
                     Ok((window, true)) => {
-                        ui.label(RichText::new(format!("Only complete {}s bins can be queried; selected interval will be {}.", window.step, range_caption(*window))).size(12.0).color(AMBER));
-                    }
-                    Ok((window, false)) => {
-                        ui.label(muted(format!("{}s history resolution. Gaps remain visible where traffic was not collected.", window.step)).size(12.0));
+                        ui.add_space(7.0);
+                        ui.label(
+                            RichText::new(format!("Range adjusted to {}.", range_caption(*window)))
+                                .size(12.0)
+                                .color(AMBER),
+                        );
                     }
                     Err(error) => {
+                        ui.add_space(7.0);
                         ui.label(RichText::new(error).color(AMBER).size(12.0));
                     }
+                    _ => {}
                 }
-                ui.horizontal(|ui| {
-                    if let Ok((window, aligned)) = choice {
-                        if ui.button(if aligned {"Apply aligned range"} else {"Apply range"}).clicked() {
-                            result = EditorOutcome::Apply(window);
-                        }
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let enabled = choice.is_ok();
+                    let label = if matches!(choice, Ok((_, true))) {
+                        "Apply aligned range"
                     } else {
-                        ui.add_enabled(false, egui::Button::new("Apply range"));
+                        "Apply range"
+                    };
+                    let apply = ui
+                        .add_enabled(
+                            enabled,
+                            egui::Button::new(RichText::new(label).strong().color(if enabled {
+                                BG
+                            } else {
+                                MUTED
+                            }))
+                            .fill(if enabled { MINT } else { ELEVATED })
+                            .min_size(Vec2::new(132.0, 34.0)),
+                        )
+                        .clicked();
+                    if apply && let Ok((window, _)) = choice {
+                        result = EditorOutcome::Apply(window);
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui
+                        .add(egui::Button::new("Cancel").min_size(Vec2::new(82.0, 34.0)))
+                        .clicked()
+                    {
                         result = EditorOutcome::Cancel;
                     }
                 });
             });
-        if !open { EditorOutcome::Cancel } else { result }
+        // Modal dismiss must not turn a calendar's outside-click into an
+        // abandoned edit. Escape first closes the nested calendar popup.
+        if !modal.any_popup_open && modal.should_close() && matches!(result, EditorOutcome::Open) {
+            EditorOutcome::Cancel
+        } else {
+            result
+        }
     }
 }
 

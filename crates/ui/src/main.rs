@@ -641,10 +641,16 @@ impl Fluorite {
                 });
                 ui.add_space(4.0);
                 ui.separator();
-                ui.horizontal_wrapped(|ui| {
-                    if ui.available_width() < 900.0 {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                    }
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x=12.0;
+                    let width=ui.available_width();
+                    // Reserve the right column before laying out controls, so a
+                    // pinned caption wraps within the left column at small widths.
+                    let left=(width-304.0-ui.spacing().item_spacing.x).max(1.0);
+                    ui.allocate_ui_with_layout(Vec2::new(left,34.0),egui::Layout::top_down(egui::Align::Min),|ui| {
+                        ui.set_width(left);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x=if left<700.0{4.0}else{8.0};
                     ui.label(muted("TIME").size(11.0).strong());
                     let mut range = self.range;
                     for r in Range::ALL {
@@ -667,22 +673,21 @@ impl Fluorite {
                             .unwrap_or_else(time_range::now_seconds);
                         self.range_editor = Some(time_range::RangeEditor::new(self.range, watermark));
                     }
+                    let mut scope = self.scope;
+                    scope_picker(ui, &mut scope, "global-traffic-scope");
                     if let Range::Fixed(window) = range {
                         ui.label(muted(time_range::range_caption(window)).size(11.0))
                             .on_hover_text("Pinned historical interval (local time). Choose a preset to return to the rolling time window.");
                     }
-                    let mut scope = self.scope;
-                    scope_picker(ui, &mut scope, "global-traffic-scope");
                     if range != self.range || scope != self.scope {
                         self.range = range;
                         self.scope = scope;
                         self.change();
                     }
-                    let summary = self
-                        .snapshot
-                        .as_ref()
-                        .map(|s| overview::Summary::from_apps(&s.apps, self.range));
-                    overview::compact_totals(ui, summary, self.range);
+                        });
+                    });
+                    let summary=self.snapshot.as_ref().map(|s|overview::Summary::from_apps(&s.apps,self.range));
+                    overview::compact_totals(ui,summary,self.range);
                 });
             });
     }
@@ -837,9 +842,9 @@ impl Fluorite {
             ui.horizontal(|ui| {
                 ui.label(text("Traffic overview").size(25.0).strong());
                 if let Some((rx, tx, kind)) = &live {
-                    ui.label(RichText::new(format!("↓ {rx}")).color(MINT))
+                    ui.label(RichText::new(format!("LIVE DOWN {rx}")).color(MINT))
                         .on_hover_text(format!("Current {kind} rate"));
-                    ui.label(RichText::new(format!("↑ {tx}")).color(LILAC))
+                    ui.label(RichText::new(format!("LIVE UP {tx}")).color(LILAC))
                         .on_hover_text(format!("Current {kind} rate"));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -876,7 +881,7 @@ impl Fluorite {
                 if self.scope == TrafficScope::Network && summary.observed < summary.elapsed {
                     ui.label(muted("Earlier traffic may not have a network-only breakdown. Choose All traffic to see older totals.").size(11.0));
                 }
-                let shift = if self.error.is_none() && s.live {
+                let shift = if self.range == Range::Live && self.error.is_none() && s.live {
                     self.shift_at.map_or(0.0, |start| {
                         let t = (start.elapsed().as_secs_f32() / 0.28).min(1.0);
                         if t < 1.0 {

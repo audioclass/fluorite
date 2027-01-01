@@ -571,4 +571,98 @@ mod tests {
             output.drop_without_applying_deltas();
         }
     }
+    #[test]
+    fn shared_totals_and_overview_rule_edges_remain_aligned_when_resized() {
+        fn collect(
+            shape: &egui::Shape,
+            texts: &mut Vec<(String, egui::Rect)>,
+            rects: &mut Vec<(Color32, egui::Rect)>,
+        ) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    texts.push((t.galley.text().to_owned(), t.visual_bounding_rect()))
+                }
+                egui::Shape::Rect(r) => rects.push((r.fill, r.rect)),
+                egui::Shape::Vec(children) => {
+                    for c in children {
+                        collect(c, texts, rects);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for width in [850., 984., 1320., 1920.] {
+            let ctx = egui::Context::default();
+            let mut app = Fluorite::new(&eframe::CreationContext::_new_kittest(ctx.clone()), true);
+            let end = time_range::now_seconds();
+            app.range = Range::Fixed(time_range::FixedWindow::new(end - 300, end, 1).unwrap());
+            app.change();
+            let mut frame = eframe::Frame::_new_kittest();
+            let input = || egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(width, 900.),
+                )),
+                ..Default::default()
+            };
+            ctx.run_ui(input(), |ui| eframe::App::ui(&mut app, ui, &mut frame))
+                .drop_without_applying_deltas();
+            let output = ctx.run_ui(input(), |ui| eframe::App::ui(&mut app, ui, &mut frame));
+            let (mut texts, mut rects) = (vec![], vec![]);
+            for s in &output.shapes {
+                collect(&s.shape, &mut texts, &mut rects);
+            }
+            let scope = texts.iter().find(|(t, _)| t == "Network only").unwrap().1;
+            let total = texts
+                .iter()
+                .filter(|(t, _)| t == "DOWNLOAD")
+                .min_by(|a, b| a.1.top().total_cmp(&b.1.top()))
+                .unwrap()
+                .1;
+            let card_left = total.left() - 8.;
+            assert!(
+                card_left > width - 350. && scope.right() + 21. <= card_left,
+                "{width}: scope {scope:?}, card {total:?}"
+            );
+            assert!(texts.iter().any(|(t, _)| t == "AVG DOWN"));
+            assert!(texts.iter().any(|(t, _)| t == "RANGE TRAFFIC"));
+            let stripes: Vec<_> = rects
+                .iter()
+                .filter(|(color, r)| {
+                    *color == ELEVATED.gamma_multiply(0.4)
+                        && r.width() > width * 0.7
+                        && r.height() <= 26.
+                })
+                .collect();
+            assert!(!stripes.is_empty(), "{width}: no zebra stripe");
+            for (_, stripe) in stripes {
+                if texts
+                    .iter()
+                    .any(|(t, r)| t == "Other applications" && stripe.contains(r.center()))
+                {
+                    continue;
+                }
+                let aligned = rects.iter().any(|(color, r)| {
+                    *color == ELEVATED
+                        && r.width() <= 115.
+                        && r.height() > 14.
+                        && r.height() <= 28.
+                        && (r.center().y - stripe.center().y).abs() < 5.
+                        && (r.right() - stripe.right()).abs() < 2.
+                });
+                assert!(
+                    aligned,
+                    "{width}: no dropdown aligned to stripe {stripe:?}; candidates={:?}",
+                    rects
+                        .iter()
+                        .filter(|(_, r)| r.width() <= 130.
+                            && r.height() > 12.
+                            && (r.center().y - stripe.center().y).abs() < 8.
+                            && r.right() > stripe.right() - 150.)
+                        .collect::<Vec<_>>()
+                );
+            }
+            output.drop_without_applying_deltas();
+        }
+    }
 }
