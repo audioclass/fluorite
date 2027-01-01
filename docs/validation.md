@@ -569,3 +569,14 @@ was tested across broker stop/restart, not a separate guest reboot; earlier
 isolated persistent gate tests covered process exit. AppContainer runtime
 traffic remains a separate qualification. All 268 automated tests passed
 (14 environment-specific tests ignored), with strict all-target Clippy.
+
+The calendar picker replaces typed date-time strings with independent Start
+and End month grids, previous/next month navigation and keyboard-editable
+24-hour fields with individually accessible up/down buttons. Stepping carries
+across adjacent time fields and dates; leap-day and calendar-boundary tests
+pass. Existing timezone/DST rejection and retained-bin alignment remain
+unchanged. The exact UI-only release was exercised in Windows11-Lab demo
+mode: date selection, month navigation, six time-step buttons, one-second
+applied change, manual confirmation, drag, shared views and rolling preset
+all passed. 85 UI tests passed (5 environment-specific ignored), strict UI
+Clippy passed; no collector or firewall code changes.

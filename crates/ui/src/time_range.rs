@@ -137,6 +137,7 @@ impl LocalStamp {
         }
     }
 
+    #[cfg(test)]
     fn parse(text: &str) -> Result<Self, String> {
         let bytes = text.trim().as_bytes();
         let format_error = || "Use YYYY-MM-DD HH:MM[:SS] (local time).".to_owned();
@@ -277,8 +278,7 @@ fn local_candidates(
     Ok(candidates)
 }
 
-fn parse_local(text: &str, tz: &DYNAMIC_TIME_ZONE_INFORMATION) -> Result<i64, String> {
-    let stamp = LocalStamp::parse(text)?;
+fn resolve_local(stamp: LocalStamp, tz: &DYNAMIC_TIME_ZONE_INFORMATION) -> Result<i64, String> {
     match &local_candidates(stamp, tz)?[..] {
         [only] => Ok(*only),
         [] => Err(
@@ -290,6 +290,11 @@ fn parse_local(text: &str, tz: &DYNAMIC_TIME_ZONE_INFORMATION) -> Result<i64, St
                 .into(),
         ),
     }
+}
+
+#[cfg(test)]
+fn parse_local(text: &str, tz: &DYNAMIC_TIME_ZONE_INFORMATION) -> Result<i64, String> {
+    resolve_local(LocalStamp::parse(text)?, tz)
 }
 
 pub(super) fn local_stamp(unix: i64) -> String {
@@ -367,9 +372,249 @@ fn manual_window(start: i64, end: i64, watermark: i64) -> Result<FixedWindow, St
     Err("Selected interval is outside retained resolution.".into())
 }
 
+const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CalendarMonth {
+    year: u16,
+    month: u16,
+}
+impl CalendarMonth {
+    fn of(stamp: LocalStamp) -> Self {
+        Self {
+            year: stamp.year,
+            month: stamp.month,
+        }
+    }
+    fn shift(self, by: i32) -> Option<Self> {
+        let index = i32::from(self.year) * 12 + i32::from(self.month) - 1 + by;
+        let year = index.div_euclid(12);
+        (1970..=9999).contains(&year).then_some(Self {
+            year: year as u16,
+            month: (index.rem_euclid(12) + 1) as u16,
+        })
+    }
+    fn days(self) -> u16 {
+        match self.month {
+            4 | 6 | 9 | 11 => 30,
+            2 if self.year.is_multiple_of(4)
+                && (!self.year.is_multiple_of(100) || self.year.is_multiple_of(400)) =>
+            {
+                29
+            }
+            2 => 28,
+            _ => 31,
+        }
+    }
+    fn first_weekday(self) -> usize {
+        let stamp = LocalStamp {
+            year: self.year,
+            month: self.month,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+        };
+        // Sunday = 0; 1970-01-01 was Thursday.
+        ((naive_seconds(&stamp.system()).expect("valid calendar month") / 86400 + 4) % 7) as usize
+    }
+    fn select(self, stamp: &mut LocalStamp, day: u16) -> bool {
+        if !(1..=self.days()).contains(&day) {
+            return false;
+        }
+        stamp.year = self.year;
+        stamp.month = self.month;
+        stamp.day = day;
+        true
+    }
+}
+
+struct StampEditor {
+    stamp: LocalStamp,
+    month: CalendarMonth,
+}
+impl StampEditor {
+    fn new(stamp: LocalStamp) -> Self {
+        Self {
+            stamp,
+            month: CalendarMonth::of(stamp),
+        }
+    }
+    fn adjust_time(&mut self, seconds: i64) {
+        if let Some(next) = naive_seconds(&self.stamp.system())
+            .and_then(|v| v.checked_add(seconds))
+            .and_then(universal_system)
+            .map(|s| LocalStamp::from_system(&s))
+            && (1970..=9999).contains(&next.year)
+        {
+            self.stamp = next;
+            self.month = CalendarMonth::of(next);
+        }
+    }
+    fn calendar(&mut self, ui: &mut egui::Ui, label: &str) {
+        let stamp = self.stamp;
+        let date = format!("{:04}-{:02}-{:02}", stamp.year, stamp.month, stamp.day);
+        egui::ComboBox::from_id_salt((label, "date"))
+            .selected_text(date)
+            .width(142.0)
+            .height(300.0)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show_ui(ui, |ui| {
+                ui.set_min_width(232.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(self.month.shift(-1).is_some(), egui::Button::new("<"))
+                        .on_hover_text("Previous month")
+                        .clicked()
+                    {
+                        self.month = self.month.shift(-1).unwrap();
+                    }
+                    ui.add_sized(
+                        [166.0, 24.0],
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "{} {}",
+                                MONTHS[self.month.month as usize - 1],
+                                self.month.year
+                            ))
+                            .strong(),
+                        ),
+                    );
+                    if ui
+                        .add_enabled(self.month.shift(1).is_some(), egui::Button::new(">"))
+                        .on_hover_text("Next month")
+                        .clicked()
+                    {
+                        self.month = self.month.shift(1).unwrap();
+                    }
+                });
+                ui.separator();
+                let first = self.month.first_weekday();
+                egui::Grid::new((label, "month-grid"))
+                    .spacing([2.0, 2.0])
+                    .show(ui, |ui| {
+                        for day in ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"] {
+                            ui.add_sized([31.0, 20.0], egui::Label::new(muted(day).size(12.0)));
+                        }
+                        ui.end_row();
+                        for row in 0..6 {
+                            for col in 0..7 {
+                                let slot = row * 7 + col;
+                                if slot < first || slot - first >= usize::from(self.month.days()) {
+                                    ui.allocate_space(Vec2::new(31.0, 27.0));
+                                } else {
+                                    let day = (slot - first + 1) as u16;
+                                    let selected = self.month == CalendarMonth::of(self.stamp)
+                                        && self.stamp.day == day;
+                                    if ui
+                                        .add_sized(
+                                            [31.0, 27.0],
+                                            egui::Button::selectable(selected, day.to_string()),
+                                        )
+                                        .on_hover_text(format!(
+                                            "{} {}, {}",
+                                            MONTHS[self.month.month as usize - 1],
+                                            day,
+                                            self.month.year
+                                        ))
+                                        .clicked()
+                                    {
+                                        self.month.select(&mut self.stamp, day);
+                                        ui.close();
+                                    }
+                                }
+                            }
+                            ui.end_row();
+                        }
+                    });
+            })
+            .response
+            .on_hover_text(format!("Choose {label} date"));
+    }
+    fn controls(&mut self, ui: &mut egui::Ui, label: &str) {
+        ui.push_id(label, |ui| {
+            ui.horizontal(|ui| {
+                self.calendar(ui, label);
+                ui.add_space(6.0);
+                let h = time_stepper(ui, &mut self.stamp.hour, 23, label, "Hour");
+                let m = time_stepper(ui, &mut self.stamp.minute, 59, label, "Minute");
+                let s = time_stepper(ui, &mut self.stamp.second, 59, label, "Second");
+                if h != 0 || m != 0 || s != 0 {
+                    self.adjust_time(h * 3600 + m * 60 + s);
+                }
+            });
+        });
+    }
+}
+
+/// The number accepts direct keyboard input and the two visible buttons
+/// step the local wall time, carrying across adjacent fields when needed.
+fn time_stepper(ui: &mut egui::Ui, value: &mut u16, max: u16, endpoint: &str, label: &str) -> i64 {
+    let mut step = 0;
+    ui.push_id(label, |ui| {
+        ui.vertical(|ui| {
+            ui.label(muted(label).size(11.0));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.add_sized(
+                    [33.0, 32.0],
+                    egui::DragValue::new(value)
+                        .range(0..=max)
+                        .speed(1)
+                        .custom_formatter(|v, _| format!("{:02}", v as u16)),
+                )
+                .on_hover_text(format!("Enter {label} (24-hour local time)"));
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    if step_button(ui, true, &format!("Increase {endpoint} {label}")) {
+                        step += 1;
+                    }
+                    if step_button(ui, false, &format!("Decrease {endpoint} {label}")) {
+                        step -= 1;
+                    }
+                });
+            });
+        });
+    });
+    step
+}
+
+fn step_button(ui: &mut egui::Ui, up: bool, name: &str) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(20.0, 16.0), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
+    let style = ui.style().interact(&response);
+    let center = rect.center();
+    ui.painter().rect_filled(rect, 4.0, style.weak_bg_fill);
+    let y = if up { -3.0 } else { 3.0 };
+    ui.painter().line_segment(
+        [center + Vec2::new(-4.0, -y), center + Vec2::new(0.0, y)],
+        style.fg_stroke,
+    );
+    ui.painter().line_segment(
+        [center + Vec2::new(0.0, y), center + Vec2::new(4.0, -y)],
+        style.fg_stroke,
+    );
+    let clicked = response.clicked();
+    response.on_hover_text(name);
+    clicked
+}
+
 pub(super) struct RangeEditor {
-    start: String,
-    end: String,
+    start: Option<StampEditor>,
+    end: Option<StampEditor>,
 }
 
 pub(super) enum EditorOutcome {
@@ -381,9 +626,15 @@ pub(super) enum EditorOutcome {
 impl RangeEditor {
     pub fn new(range: Range, watermark: i64) -> Self {
         let (start, end, _) = range.bounds(watermark);
+        let tz = local_timezone().ok();
+        let local = |value| {
+            tz.as_ref()
+                .and_then(|tz| to_local(value, tz))
+                .map(StampEditor::new)
+        };
         Self {
-            start: local_stamp(start),
-            end: local_stamp(end),
+            start: local(start),
+            end: local(end),
         }
     }
 
@@ -396,29 +647,27 @@ impl RangeEditor {
             .resizable(false)
             .default_width(430.0)
             .show(ctx, |ui| {
-                ui.label(muted("Enter local dates and times (YYYY-MM-DD HH:MM:SS)."));
+                ui.label(muted("Choose a start and end in local time (24-hour clock)."));
                 egui::Grid::new("custom-range-fields")
                     .num_columns(2).spacing([10.0, 8.0])
                     .show(ui, |ui| {
                         ui.label(text("Start"));
-                        ui.add(egui::TextEdit::singleline(&mut self.start)
-                            .desired_width(245.0).hint_text("2026-12-31 14:00:00"));
+                        if let Some(start) = &mut self.start { start.controls(ui,"Start"); } else { ui.label(muted("Local time unavailable")); }
                         ui.end_row();
                         ui.label(text("End"));
-                        ui.add(egui::TextEdit::singleline(&mut self.end)
-                            .desired_width(245.0).hint_text("2026-12-31 14:30:00"));
+                        if let Some(end) = &mut self.end { end.controls(ui,"End"); } else { ui.label(muted("Local time unavailable")); }
                         ui.end_row();
                     });
                 let choice = (|| {
                     let raw = watermark.ok_or("Waiting for finalized history.")?;
                     let tz = local_timezone()?;
-                    let start = parse_local(&self.start, &tz)?;
-                    let end = parse_local(&self.end, &tz)?;
+                    let start = resolve_local(self.start.as_ref().ok_or("Start date unavailable")?.stamp, &tz)?;
+                    let end = resolve_local(self.end.as_ref().ok_or("End date unavailable")?.stamp, &tz)?;
                     let window = manual_window(start, end, raw)?;
                     Ok::<_, String>((window, start != window.start || end != window.end))
                 })();
                 if let Some(raw) = watermark {
-                    ui.label(muted(format!("Latest finalized: {}", local_stamp(raw))).size(11.0));
+                    ui.label(muted(format!("Latest available: {}", local_stamp(raw))).size(11.0));
                 }
                 match &choice {
                     Ok((window, true)) => {
@@ -501,6 +750,90 @@ mod tests {
         assert!(LocalStamp::parse("2027-12-01 12:60").is_err());
         assert!(LocalStamp::parse("2027-12-01 12:00").is_ok());
         assert!(LocalStamp::parse("2027-12-01 x2:00").is_err());
+    }
+
+    #[test]
+    fn calendar_month_navigation_leap_days_and_weekdays() {
+        let mut stamp = LocalStamp::parse("2027-01-31 14:23:52").unwrap();
+        let jan = CalendarMonth::of(stamp);
+        let dec = jan.shift(-1).unwrap();
+        assert_eq!(
+            dec,
+            CalendarMonth {
+                year: 2026,
+                month: 12
+            }
+        );
+        assert_eq!(dec.shift(1), Some(jan));
+        assert_eq!(jan.first_weekday(), 5);
+        let feb = jan.shift(1).unwrap();
+        assert_eq!(feb.days(), 28);
+        assert!(!feb.select(&mut stamp, 29));
+        assert!(feb.select(&mut stamp, 28));
+        assert_eq!(stamp.full(), "2027-02-28 14:23:52");
+        assert_eq!(
+            CalendarMonth {
+                year: 2028,
+                month: 2
+            }
+            .days(),
+            29
+        );
+        assert_eq!(
+            CalendarMonth {
+                year: 2100,
+                month: 2
+            }
+            .days(),
+            28
+        );
+        assert_eq!(
+            CalendarMonth {
+                year: 2000,
+                month: 2
+            }
+            .days(),
+            29
+        );
+        assert!(
+            CalendarMonth {
+                year: 1970,
+                month: 1
+            }
+            .shift(-1)
+            .is_none()
+        );
+        assert!(
+            CalendarMonth {
+                year: 9999,
+                month: 12
+            }
+            .shift(1)
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn time_steps_carry_seconds_minutes_hours_and_calendar_day() {
+        let mut editor = StampEditor::new(LocalStamp::parse("2028-02-29 23:59:59").unwrap());
+        editor.adjust_time(1);
+        assert_eq!(editor.stamp.full(), "2028-03-01 00:00:00");
+        assert_eq!(
+            editor.month,
+            CalendarMonth {
+                year: 2028,
+                month: 3
+            }
+        );
+        editor.adjust_time(-1);
+        assert_eq!(editor.stamp.full(), "2028-02-29 23:59:59");
+        editor.adjust_time(-60);
+        assert_eq!(editor.stamp.full(), "2028-02-29 23:58:59");
+        editor.adjust_time(3600);
+        assert_eq!(editor.stamp.full(), "2028-03-01 00:58:59");
+        let mut boundary = StampEditor::new(LocalStamp::parse("1970-01-01 00:00:00").unwrap());
+        boundary.adjust_time(-1);
+        assert_eq!(boundary.stamp.full(), "1970-01-01 00:00:00");
     }
 
     #[test]
