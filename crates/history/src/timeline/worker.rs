@@ -70,6 +70,10 @@ fn close(db: &mut Timeline, epoch: [u8; 16], failed: bool) -> Result<Shutdown> {
     })
 }
 enum ReadRequest {
+    KnownApps {
+        after: String,
+        reply: Reply<Vec<String>>,
+    },
     AppTotals {
         start: i64,
         end: i64,
@@ -101,6 +105,15 @@ pub struct Reader {
     tx: SyncSender<ReadRequest>,
 }
 impl Reader {
+    pub fn known_apps(&self, after: String) -> Result<Vec<String>> {
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .try_send(ReadRequest::KnownApps { after, reply })
+            .map_err(|_| io::Error::other("Timeline busy"))?;
+        Ok(rx
+            .recv_timeout(std::time::Duration::from_secs(2))?
+            .map_err(io::Error::other)?)
+    }
     pub fn app_totals(&self, start: i64, end: i64, step: i64) -> Result<AppTotals> {
         self.app_totals_scoped(start, end, step, false)
     }
@@ -186,6 +199,9 @@ impl Reader {
 }
 fn service_read(db: &mut Timeline, request: ReadRequest) {
     match request {
+        ReadRequest::KnownApps { after, reply } => {
+            let _ = reply.send(db.known_apps(&after).map_err(|e| e.to_string()));
+        }
         ReadRequest::AppTotals {
             start,
             end,

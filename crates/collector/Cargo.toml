@@ -12,6 +12,7 @@ lab-wfp = []
 
 [target.'cfg(windows)'.dependencies]
 fluorite-history = { path = "../history" }
+fluorite-gate = { path = "../gate" }
 fluorite-ipc = { path = "../ipc" }
 fluorite-geo = { path = "../geo" }
 sha2 = "0.10.9"

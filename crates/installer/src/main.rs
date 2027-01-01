@@ -1132,8 +1132,15 @@ fn uninstall(p: &Paths, remove_history: bool, validate: bool) -> Result<()> {
         "LocalSystem",
     )?;
     verify_trace(&trace, &cs)?;
+    let gate_install = fluorite_gate::Installation::parse(&guid_text(&id))?;
+    let gate_snapshot = fluorite_gate::snapshot(&gate_install)?;
     let owned = owned_rules(&guid_text(&id), false)?;
     if validate {
+        println!(
+            "Ask gate active: {}; exact app identities: {}",
+            gate_snapshot.active(),
+            gate_snapshot.allowed().len()
+        );
         println!(
             "Exact installation verified; {owned} owned block rules would be removed. No changes made."
         );
@@ -1147,6 +1154,11 @@ fn uninstall(p: &Paths, remove_history: bool, validate: bool) -> Result<()> {
     // SQLite uses delete-on-close scratch files. Refuse unknown leftovers
     // before uninstall removes rules or service registrations.
     remove_empty_scratch(&p.data)?;
+    // Disable only this installation's exact reviewed persistent desktop
+    // gate; independently configured Windows Firewall denies remain in force.
+    if gate_snapshot.active() && fluorite_gate::disable(&gate_install, &gate_snapshot)?.active() {
+        return Err(err("Ask to Connect gate removal was not verified"));
+    }
     let removed = owned_rules(&guid_text(&id), true)?;
     println!("Removed {removed} exact owned block rules.");
     remove_trace(&trace, &cs)?;
@@ -1182,13 +1194,14 @@ fn run() -> Result<()> {
         [mode] if mode == "validate-upgrade" => upgrade::run(&dir, &p, true),
         [mode] if mode == "upgrade" => upgrade::run(&dir, &p, false),
         [mode] if mode == "recover-upgrade" => upgrade::recover(&p),
+        [mode] if mode == "disable-ask" => upgrade::recover_ask(&p),
         [mode] if mode == "validate-uninstall" => uninstall(&p, false, true),
         [mode] if mode == "uninstall" => uninstall(&p, false, false),
         [mode, flag] if mode == "uninstall" && flag == "--remove-history" => {
             uninstall(&p, true, false)
         }
         _ => Err(err(
-            "Usage: fluorite-install validate-install <operator SID> | install <operator SID> [--automatic] | validate-upgrade | upgrade | recover-upgrade | validate-uninstall | uninstall [--remove-history]",
+            "Usage: fluorite-install validate-install <operator SID> | install <operator SID> [--automatic] | validate-upgrade | upgrade | recover-upgrade | disable-ask | validate-uninstall | uninstall [--remove-history]",
         )),
     }
 }

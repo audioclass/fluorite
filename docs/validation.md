@@ -512,3 +512,60 @@ exact totals in both traffic scopes, and 30 newly verified live seconds.
 Stop the collector, remove only the synthetic database files, restore the
 original lab database and restart. Verify running-service upgrade and
 uninstall validation without changing any actual firewall rules.
+
+
+### Shared graph range selection
+
+A fixed historical window is shared by the traffic chart, app detail,
+Firewall totals and country map. The graph locks its displayed interval
+during drag so the live tail cannot move the target. The manual date-time
+editor is local-time aware and rejects nonexistent and ambiguous DST
+timestamps; when retained bins require alignment it shows the actual
+selection before accepting. The ordinary rolling presets clear a fixed
+selection. Recent endpoints and mini-graphs remain independently recent.
+
+Native staged UI demo qualification on a limited Windows test account
+passed drag, fixed-window refresh, shared cross-view selection, visible
+date fields, reapplying the interval, and restoring 5-minute Live.
+Seventy-two UI tests and strict Clippy passed before the combined rollout.
+
+### Ask to Connect isolated native gate qualification
+
+An isolated WFP gate with installation-derived identities, persistent
+paired IPv4/IPv6 ALE connect filters, soft known-app permits and an exact
+null package SID condition (non-AppContainer only) passed 40 real transfer
+assertions against a controlled high loopback port. Both known and unknown
+same-basename applications passed before activation. Known remained
+allowed; unknown was denied before payload delivery for TCP/UDP and
+IPv4/IPv6. Explicit allow and revoke took effect, an independent
+lower-priority block still denied the gate-approved app, and disabling
+restored connectivity. The persistent test survived the gate writer's
+exit. All exact fixture objects were removed. A read-only native
+connect/receive-accept scan identified existing app identities including
+System, without needing a synthetic Windows rule for that identity.
+No policy defaults were changed. The null package SID condition is
+natively read back, but AppContainer network traffic is not yet a separate
+end-to-end runtime test. Larger production-scope mode qualification,
+broker/UI and unattended recovery are separate checks.
+
+### Combined native desktop Ask qualification
+
+The final release candidate was upgraded in Windows11-Lab and its installed
+binary hashes verified. A reviewed native app baseline was checked again
+inside the same WFP transaction that enabled the gate. A limited interactive
+operator proved an existing path still connected over a real LAN TCP echo,
+a new app was denied before reaching the peer, and its standalone prompt
+opened. Dismiss suppressed repeat notification without allowing traffic;
+a distinct app reopened the prompt. Allow restored the first app's exact
+1 MiB echo; Block persisted an exact Windows outbound deny for the second.
+With the firewall broker stopped, known and approved apps still connected,
+while the explicit block and a newly attempted app remained denied. Broker
+restart preserved the results; switching Ask off retained the explicit deny,
+and removing only that owned rule restored its connection. An independently
+armed SYSTEM recovery task and installer verification confirmed the gate
+inactive, zero owned test blocks and all three services running. No host
+firewall, policy defaults or checkpoint changes. The new full desktop gate
+was tested across broker stop/restart, not a separate guest reboot; earlier
+isolated persistent gate tests covered process exit. AppContainer runtime
+traffic remains a separate qualification. All 268 automated tests passed
+(14 environment-specific tests ignored), with strict all-target Clippy.

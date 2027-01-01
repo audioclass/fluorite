@@ -274,6 +274,20 @@ pub(super) fn run(dir: &Path, p: &Paths, validate: bool) -> Result<()> {
     let hashes = package(dir)?;
     let old = read_record(&p.meta.join("install.txt"))?;
     let (c, f) = validate_installed(p, &old)?;
+    let gate_install = fluorite_gate::Installation::parse(val(&old, "installation")?)?;
+    let gate_before = fluorite_gate::snapshot(&gate_install)?;
+    if gate_before.active() {
+        // Older development packages do not know how to manage this gate.
+        // Never upgrade an active mode with a package that does not declare
+        // the exact supported desktop policy format.
+        let capability = dir.join("ask-capability.txt");
+        no_reparse(&capability)?;
+        if bounded_text(&capability)?.trim() != "desktop-v1" {
+            return Err(err(
+                "Active Ask to Connect requires a desktop-v1 capable upgrade package; disable Ask safely first",
+            ));
+        }
+    }
     exact_contents(&p.meta, &["install.txt"])?;
     verify_binaries(p, &old)?;
     auto_ready(&c, true)?;
@@ -325,6 +339,12 @@ pub(super) fn run(dir: &Path, p: &Paths, validate: bool) -> Result<()> {
         prepare_sqlite_scratch(&p.data, val(&old, "collector_sid")?)?;
         replace(p, &stage, &new, false)?;
         start_after_replacement(&c, &f)?;
+        let gate_after = fluorite_gate::snapshot(&gate_install)?;
+        if gate_before.active() != gate_after.active()
+            || gate_before.allowed() != gate_after.allowed()
+        {
+            return Err(err("Ask to Connect policy changed during upgrade"));
+        }
         write_new(&stage.join("committed"), "committed\n")
     })();
     match result {
@@ -386,6 +406,25 @@ pub(super) fn recover(p: &Paths) -> Result<()> {
     println!("Recovered previous installed version; history and rules preserved.");
     Ok(())
 }
+/// Local administrator recovery path if the broker or notification UI is
+/// unavailable. Verify the installation and native scope before removing
+/// its gate alone; do not touch Windows Firewall rules, service state, or
+/// history. The broker will re-read actual native state on its next poll.
+pub(super) fn recover_ask(p: &Paths) -> Result<()> {
+    let record = read_record(&p.meta.join("install.txt"))?;
+    let (_c, _f) = validate_installed(p, &record)?;
+    verify_binaries(p, &record)?;
+    let installation = fluorite_gate::Installation::parse(val(&record, "installation")?)?;
+    let before = fluorite_gate::snapshot(&installation)?;
+    if before.active() && fluorite_gate::disable(&installation, &before)?.active() {
+        return Err(err("Ask to Connect recovery not verified"));
+    }
+    println!(
+        "Ask to Connect desktop gate is off. Existing Windows Firewall rules remain unchanged."
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 #[test]
 fn upgrade_record_rejects_different_installation_identity() {

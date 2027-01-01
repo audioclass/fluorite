@@ -78,6 +78,7 @@ fn run(h: SERVICE_STATUS_HANDLE, c: &Config) -> io::Result<()> {
     firewall::probe()?;
     let cache = crate::firewall_policy::PolicyCache::new(c.install.clone())?;
     let mut bulk = crate::firewall_policy::BulkProofJob::default();
+    let mut ask = crate::ask_broker::AskBroker::new(&c.install)?;
     let mut profile_edit = crate::firewall_policy::ProfileEditJob::default();
     let mut rules = crate::firewall_policy::RuleCache::default();
     pipe::firewall_serve(
@@ -91,6 +92,36 @@ fn run(h: SERVICE_STATUS_HANDLE, c: &Config) -> io::Result<()> {
             Ok(())
         },
         |kind, body| {
+            if (fluorite_ipc::ask::STATUS_OP..=fluorite_ipc::ask::POLL_OPERATION_OP).contains(&kind)
+            {
+                let mutation = matches!(
+                    kind,
+                    fluorite_ipc::ask::DECIDE_OP
+                        | fluorite_ipc::ask::ENABLE_OP
+                        | fluorite_ipc::ask::DISABLE_OP
+                );
+                if mutation && profile_edit.busy() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "Firewall edit active",
+                    ));
+                }
+                if mutation {
+                    bulk.invalidate();
+                    rules.clear();
+                    let _mutation = cache.mutation();
+                    return ask.handle(kind, body);
+                }
+                return ask.handle(kind, body);
+            }
+            // Serialize native Windows writes with an in-flight WFP gate
+            // enable/disable transaction, including asynchronous rule edits.
+            if ask.busy() && matches!(kind, 2 | 3 | 6 | 7 | 17 | 18 | 19 | 20 | 29 | 32) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Ask to Connect policy change active",
+                ));
+            }
             // All other native mutations are serialized with the asynchronous
             // profile edit. Never block the pipe waiting for native completion.
             if kind == 30 {

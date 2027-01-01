@@ -515,6 +515,24 @@ fn snapshot() -> Option<(u64, Vec<Entry>)> {
         }
     }
 }
+// Only paths obtained from a live process handle with lifetime checked against
+// the snapshot can seed setup. Inaccessible processes are not guessed.
+pub(super) fn verified_running_paths() -> std::io::Result<Vec<String>> {
+    let (before, entries) = snapshot()
+        .ok_or_else(|| std::io::Error::other("Running application inventory is unavailable"))?;
+    let mut paths = BTreeSet::new();
+    for entry in entries {
+        if let Some(process) = Process::query(entry.pid)
+            && process.created <= before
+            && entry.basename.eq_ignore_ascii_case(base(&process.image))
+            && process.alive()
+        {
+            paths.insert(process.image);
+        }
+    }
+    Ok(paths.into_iter().collect())
+}
+
 fn base(path: &str) -> &str {
     path.rsplit('\\').next().unwrap_or(path)
 }

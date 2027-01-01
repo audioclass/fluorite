@@ -145,7 +145,7 @@ impl DeviceMap {
         }
         Self { drives }
     }
-    fn normalize(&self, path: &str) -> Option<String> {
+    pub(crate) fn normalize(&self, path: &str) -> Option<String> {
         if let Some(p) = normalize_dos(path) {
             return Some(p);
         }

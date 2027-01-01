@@ -18,6 +18,9 @@ pub enum Request {
     },
     LiveWindow,
     LiveState,
+    KnownApps {
+        after: String,
+    },
     ObservedTraffic,
     ObservedNetwork,
     Apps {
@@ -81,6 +84,17 @@ pub fn parse(kind: u8, body: &[u8]) -> io::Result<Request> {
         }
         (4, []) => Ok(Request::LiveWindow),
         (5, []) => Ok(Request::LiveState),
+        (fluorite_ipc::ask::KNOWN_APPS_OP, b) if b.len() <= 1024 => {
+            let after = std::str::from_utf8(b).map_err(|_| invalid())?;
+            if after.chars().any(char::is_control)
+                || (!after.is_empty() && !after.starts_with("app:"))
+            {
+                return Err(invalid());
+            }
+            Ok(Request::KnownApps {
+                after: after.to_owned(),
+            })
+        }
         (fluorite_ipc::preview::OP, []) => Ok(Request::ObservedTraffic),
         (fluorite_ipc::preview::NETWORK_OP, []) => Ok(Request::ObservedNetwork),
         (6 | fluorite_ipc::model::APPS_NETWORK_OP, bytes) if bytes.len() == 24 => {
@@ -414,6 +428,9 @@ pub fn dispatch(
 ) -> io::Result<Vec<u8>> {
     let result: fluorite_history::Result<Vec<u8>> = match req {
         Request::Status => worker.read_status().map(status_body),
+        Request::KnownApps { after } => worker
+            .known_apps(after)
+            .and_then(|rows| fluorite_ipc::ask::encode_known_apps(&rows).map_err(Into::into)),
         Request::RetentionGet
         | Request::RetentionSet { .. }
         | Request::ObservedTraffic

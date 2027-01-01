@@ -2,6 +2,8 @@
 mod app_detail;
 mod app_identity;
 mod app_overview;
+mod ask_prompt;
+mod ask_setup;
 mod connections;
 mod country_view;
 mod geo;
@@ -204,6 +206,7 @@ enum Page {
 struct Fluorite {
     firewall: Option<FirewallView>,
     protect: Option<protect::ProtectView>,
+    ask_setup: ask_setup::Setup,
     connections: Option<connections::ConnectionsView>,
     advanced_rules: bool,
     profile_editor: Option<profile_editor::ProfileEditor>,
@@ -413,6 +416,7 @@ impl Fluorite {
             },
             firewall: None,
             protect: None,
+            ask_setup: ask_setup::Setup::default(),
             connections: None,
             advanced_rules: false,
             profile_editor: None,
@@ -1021,6 +1025,9 @@ impl Fluorite {
                     let view = self
                         .protect
                         .get_or_insert_with(|| protect::ProtectView::new(ui.ctx().clone(), demo));
+                    if !demo {
+                        self.ask_setup.bar(ui);
+                    }
                     view.set_window(self.range, self.scope);
                     let nav = view.ui(ui);
                     self.app_navigation(ui.ctx(), nav);
@@ -1607,6 +1614,19 @@ fn display_smoothing_never_bridges_gaps_or_mutates_samples() {
 impl eframe::App for Fluorite {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll();
+        if !self.demo
+            && self.ask_setup.poll(
+                ui.ctx(),
+                self.page == Page::Firewall && !self.advanced_rules,
+            )
+        {
+            if let Some(view) = &mut self.protect {
+                view.refresh_policy();
+            }
+            if let Some(fw) = &mut self.firewall {
+                fw.refresh();
+            }
+        }
         ui.ctx().request_repaint_after(Duration::from_millis(250));
         ui.painter().rect_filled(ui.max_rect(), 0., BG);
         egui::Frame::new()
@@ -1662,6 +1682,9 @@ impl eframe::App for Fluorite {
                 }
             }
         }
+        if !self.demo {
+            self.ask_setup.modal(ui.ctx());
+        }
         window_chrome::resize_edges(ui.ctx());
     }
 }
@@ -1714,6 +1737,13 @@ fn run_ui() -> eframe::Result<()> {
         ..Default::default()
     };
 
+    if args.iter().any(|a| a == "--ask-prompt") {
+        return ask_prompt::run(eframe::NativeOptions {
+            renderer,
+            wgpu_options,
+            ..Default::default()
+        });
+    }
     eframe::run_native(
         "fluorite",
         eframe::NativeOptions {

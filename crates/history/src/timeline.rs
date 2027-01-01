@@ -20,6 +20,7 @@ const WINDOWS: [i64; 4] = [3600, 86_400, 30 * 86_400, YEAR];
 const MAX_INPUT_ROWS: usize = 2048;
 const MAX_SECONDS: usize = 300;
 pub const MAX_GRAPH_POINTS: usize = 4096;
+pub const KNOWN_APP_PAGE: usize = 64;
 const MAX_IDENTITIES: u64 = 65_536;
 const WAL_PRESSURE: u64 = 8 * 1024 * 1024;
 
@@ -723,6 +724,23 @@ impl Timeline {
             tiers: status,
         })
     }
+    /// All retained exact application keys, not merely the traffic top 100.
+    /// A bounded lexical page keeps the writer responsive. This is a
+    /// read-only catalog, not a claim that a path currently exists.
+    pub fn known_apps(&self, after: &str) -> Result<Vec<String>> {
+        if after.len() > 1024
+            || after.chars().any(char::is_control)
+            || (!after.is_empty() && !after.starts_with("app:"))
+        {
+            return Err(err("Invalid app catalog cursor"));
+        }
+        let mut query = self.conn.prepare(
+            "SELECT key FROM apps WHERE key>?1 AND id>1 AND refs>0 ORDER BY key LIMIT ?2",
+        )?;
+        Ok(query
+            .query_map(params![after, KNOWN_APP_PAGE as i64], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?)
+    }
     /// Persisted tier floors and row counts, including after restart.
     /// No implication that every second after a floor was observed.
     pub fn status(&self) -> Result<[TierStatus; 4]> {
@@ -1243,6 +1261,17 @@ mod tests {
                 .any(|r| r.key == "@unknown" && r.sent == 200)
         );
         assert_eq!(totals.rows.first().unwrap().sent, 105);
+        let first = db.known_apps("").unwrap();
+        assert_eq!(first.len(), KNOWN_APP_PAGE);
+        let second = db.known_apps(first.last().unwrap()).unwrap();
+        assert_eq!(second.len(), 41);
+        assert!(db.known_apps(second.last().unwrap()).unwrap().is_empty());
+        let combined = first.into_iter().chain(second).collect::<Vec<_>>();
+        assert_eq!(combined.len(), 105);
+        assert!(combined.windows(2).all(|w| w[0] < w[1]));
+        assert!(!combined.iter().any(|v| v == "@unknown"));
+        assert!(db.known_apps("invalid").is_err());
+
         assert!(db.app_totals(101, 100, 1).is_err());
         assert_eq!(db.graph(100, 101, 1, None).unwrap().points[0].sent, 5765);
     }
