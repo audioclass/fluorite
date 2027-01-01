@@ -12,6 +12,7 @@ use windows_sys::Win32::{
     },
 };
 
+pub(super) const QUICK_CONTROL_MAX_WIDTH: f32 = 110.0;
 const VISIBLE_LIMIT: usize = 36;
 const ROW_HEIGHT: f32 = 30.0;
 const COLUMN_GAP: f32 = 10.0;
@@ -2421,7 +2422,7 @@ impl ProtectView {
         ui.push_id(("quick-control", path), |ui| {
             let response = egui::ComboBox::from_id_salt("aggregate")
                 .selected_text(RichText::new(caption).color(color).strong().size(12.0))
-                .width(ui.available_width().clamp(1.0, 110.0))
+                .width(ui.available_width().clamp(1.0, QUICK_CONTROL_MAX_WIDTH))
                 .wrap_mode(egui::TextWrapMode::Truncate)
                 .icon(move |ui, rect, _, open| {
                     let c = rect.center();

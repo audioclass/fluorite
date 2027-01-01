@@ -611,3 +611,8 @@ scope selector and rule dropdowns end at their zebra stripes. 90 UI tests
 passed, six environment-specific tests ignored (one explicitly run on
 ANVIL), strict UI Clippy passed. No service binary or Windows firewall
 changes were made.
+
+Follow-up: the Overview RULE heading now uses the dropdown's exact shared
+maximum width and right-edge anchor, with left-aligned heading text. The
+four-width eframe regression verifies both the heading's left edge and
+actual dropdown right edge; 90 UI tests and strict UI Clippy passed.

@@ -818,7 +818,22 @@ impl AppTable {
             ("RULE", None),
         ];
         for (i, (r, (heading, sort))) in cells(head).into_iter().zip(headings).enumerate() {
-            let mut c = cell(ui, i, r);
+            let mut c = if i == 7 {
+                // Reuse the dropdown's exact width and right edge, but align
+                // the heading to its left rather than right edge.
+                let rect =
+                    r.with_min_x(r.right() - r.width().min(protect::QUICK_CONTROL_MAX_WIDTH));
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("rule-heading")
+                        .max_rect(rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                child.set_clip_rect(ui.clip_rect().intersect(rect));
+                child
+            } else {
+                cell(ui, i, r)
+            };
             let tint = if matches!(i, 2 | 4) {
                 MINT
             } else if matches!(i, 3 | 5) {

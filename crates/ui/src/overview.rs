@@ -635,6 +635,7 @@ mod tests {
                 })
                 .collect();
             assert!(!stripes.is_empty(), "{width}: no zebra stripe");
+            let rule_header = texts.iter().find(|(t, _)| t == "RULE").unwrap().1;
             for (_, stripe) in stripes {
                 if texts
                     .iter()
@@ -649,6 +650,7 @@ mod tests {
                         && r.height() <= 28.
                         && (r.center().y - stripe.center().y).abs() < 5.
                         && (r.right() - stripe.right()).abs() < 2.
+                        && (r.left() - rule_header.left()).abs() < 3.
                 });
                 assert!(
                     aligned,
