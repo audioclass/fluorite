@@ -101,7 +101,7 @@ fn validate_installed(p: &Paths, r: &BTreeMap<String, String>) -> Result<(Sc, Sc
     verify_trace(&trace, val(r, "collector_sid")?)?;
     exact_contents(&p.collector, &FILES)?;
     exact_contents(&p.broker, &["fluorite-firewall.exe"])?;
-    exact_contents(&p.data, &HISTORY)?;
+    exact_history_contents(&p.data)?;
     Ok((c, f))
 }
 fn verify_binaries(p: &Paths, r: &BTreeMap<String, String>) -> Result<()> {
@@ -110,7 +110,7 @@ fn verify_binaries(p: &Paths, r: &BTreeMap<String, String>) -> Result<()> {
     }
     exact_hash(&p.fw(), val(r, FILES[0])?)
 }
-fn auto_running(s: &Sc) -> Result<()> {
+fn auto_ready(s: &Sc, allow_stopped: bool) -> Result<()> {
     let mut n = 0;
     unsafe {
         QueryServiceConfigW(s.0, ptr::null_mut(), 0, &mut n);
@@ -121,9 +121,10 @@ fn auto_running(s: &Sc) -> Result<()> {
     let mut buf = vec![0usize; (n as usize).div_ceil(size_of::<usize>())];
     let q = buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
     ok(unsafe { QueryServiceConfigW(s.0, q, n, &mut n) })?;
-    if unsafe { (*q).dwStartType } != SERVICE_AUTO_START || state(s)? != SERVICE_RUNNING {
+    let current = state(s)?;
+    if !upgrade_service_ready(unsafe { (*q).dwStartType }, current, allow_stopped) {
         return Err(err(
-            "Development upgrade requires both existing automatic services running",
+            "Upgrade requires validated automatic services; only the collector may be stopped",
         ));
     }
     Ok(())
@@ -195,6 +196,7 @@ fn stop_for_replacement(p: &Paths, c: &Sc, f: &Sc) -> Result<()> {
     if p.data.join("trace-owner.bin").exists() {
         return Err(err("Collector trace lease not retired"));
     }
+    ensure_empty_scratch(&p.data)?;
     ensure_no_frontend()
 }
 fn start_after_replacement(c: &Sc, f: &Sc) -> Result<()> {
@@ -274,8 +276,13 @@ pub(super) fn run(dir: &Path, p: &Paths, validate: bool) -> Result<()> {
     let (c, f) = validate_installed(p, &old)?;
     exact_contents(&p.meta, &["install.txt"])?;
     verify_binaries(p, &old)?;
-    auto_running(&c)?;
-    auto_running(&f)?;
+    auto_ready(&c, true)?;
+    auto_ready(&f, false)?;
+    if state(&c)? == SERVICE_STOPPED && p.data.join("trace-owner.bin").exists() {
+        return Err(err(
+            "Stopped collector has a trace lease; recover it before upgrading",
+        ));
+    }
     if validate {
         println!("Package and installed identities verified. History and rules will be retained.");
         return Ok(());
@@ -315,6 +322,7 @@ pub(super) fn run(dir: &Path, p: &Paths, validate: bool) -> Result<()> {
     }
     let result = (|| {
         stop_for_replacement(p, &c, &f)?;
+        prepare_sqlite_scratch(&p.data, val(&old, "collector_sid")?)?;
         replace(p, &stage, &new, false)?;
         start_after_replacement(&c, &f)?;
         write_new(&stage.join("committed"), "committed\n")
@@ -357,8 +365,8 @@ pub(super) fn recover(p: &Paths) -> Result<()> {
         // Either the new installation committed or staging never reached any
         // service mutation. Only clean protected scratch after exact readback.
         verify_binaries(p, &current)?;
-        auto_running(&c)?;
-        auto_running(&f)?;
+        auto_ready(&c, !stage.join("committed").exists())?;
+        auto_ready(&f, false)?;
         cleanup(&stage, held)?;
         println!("Verified current installation; cleaned exact upgrade scratch.");
         return Ok(());
@@ -389,4 +397,44 @@ fn upgrade_record_rejects_different_installation_identity() {
     assert!(same_identity(&a, &b).is_ok());
     b.insert("installation".into(), "different".into());
     assert!(same_identity(&a, &b).is_err());
+}
+
+fn upgrade_service_ready(start: u32, state: u32, allow_stopped: bool) -> bool {
+    start == SERVICE_AUTO_START
+        && (state == SERVICE_RUNNING || (allow_stopped && state == SERVICE_STOPPED))
+}
+
+#[cfg(test)]
+#[test]
+fn upgrade_only_allows_stopped_automatic_collector() {
+    assert!(upgrade_service_ready(
+        SERVICE_AUTO_START,
+        SERVICE_STOPPED,
+        true
+    ));
+    assert!(!upgrade_service_ready(
+        SERVICE_AUTO_START,
+        SERVICE_STOPPED,
+        false
+    ));
+    assert!(!upgrade_service_ready(
+        SERVICE_DEMAND_START,
+        SERVICE_STOPPED,
+        true
+    ));
+    assert!(!upgrade_service_ready(
+        SERVICE_DISABLED,
+        SERVICE_STOPPED,
+        true
+    ));
+    assert!(!upgrade_service_ready(
+        SERVICE_AUTO_START,
+        SERVICE_STOP_PENDING,
+        true
+    ));
+    assert!(upgrade_service_ready(
+        SERVICE_AUTO_START,
+        SERVICE_RUNNING,
+        false
+    ));
 }

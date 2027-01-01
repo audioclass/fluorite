@@ -519,6 +519,19 @@ pub fn data_directory(service: &str) -> io::Result<PathBuf> {
     }
     Ok(data)
 }
+// SQLite may spill statement journals, sorts and transient indexes to disk.
+// The restricted service cannot write to the account's default temp folder.
+// This directory is created by the installer with the same protected ACL as
+// the history root; a missing, reparse or untrusted directory fails closed.
+pub fn sqlite_scratch(data: &Path, service: &str) -> io::Result<PathBuf> {
+    let scratch = data.join("sqlite-scratch");
+    if !not_reparse(&scratch)?.is_dir() {
+        return Err(io::Error::other("SQLite scratch is not a directory"));
+    }
+    secure_acl(&scratch, service, true, None)?;
+    Ok(scratch)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -36,6 +36,7 @@ const FILES: [&str; 3] = [
     "fluorite-ui.exe",
     "fluorite-tray.exe",
 ];
+const SQLITE_SCRATCH: &str = "sqlite-scratch";
 const HISTORY: [&str; 6] = [
     "last-error.txt",
     "owner.lock",
@@ -719,6 +720,7 @@ fn rollback_fresh(p: &Paths, c: &Sc, f: &Sc, trace: &GUID, created: &[PathBuf]) 
         } else if d == &p.broker {
             &["fluorite-firewall.exe"]
         } else if d == &p.data {
+            remove_empty_scratch(d)?;
             &HISTORY
         } else if d == &p.meta {
             &["install.txt"]
@@ -779,6 +781,7 @@ fn install(dir: &Path, p: &Paths, op: &str, automatic: bool, validate: bool) -> 
         )?;
         mkdir(&p.data, &data_sddl(&cs))?;
         created.push(p.data.clone());
+        prepare_sqlite_scratch(&p.data, &cs)?;
         mkdir(&p.meta, META_SDDL)?;
         created.push(p.meta.clone());
         grant_trace(&trace, &cs)?;
@@ -980,6 +983,56 @@ fn exact_contents(p: &Path, allowed: &[&str]) -> Result<()> {
     }
     Ok(())
 }
+// History accepts exactly the known regular files plus one optional private
+// scratch directory (absent on older builds). Do not traverse or delete
+// SQLite's transient files while the collector is running.
+fn exact_history_contents(data: &Path) -> Result<()> {
+    no_reparse(data)?;
+    for entry in fs::read_dir(data)? {
+        let entry = entry?;
+        let path = entry.path();
+        no_reparse(&path)?;
+        let ty = entry.file_type()?;
+        let name = entry.file_name();
+        if name == OsStr::new(SQLITE_SCRATCH) && ty.is_dir() {
+            continue;
+        }
+        if !ty.is_file() || !HISTORY.iter().any(|n| name == OsStr::new(n)) {
+            return Err(err(format!("Unexpected history object {}", path.display())));
+        }
+    }
+    Ok(())
+}
+fn prepare_sqlite_scratch(data: &Path, sid: &str) -> Result<()> {
+    let scratch = data.join(SQLITE_SCRATCH);
+    no_reparse(&scratch)?;
+    if !scratch.exists() {
+        mkdir(&scratch, &data_sddl(sid))?;
+    }
+    ensure_empty_scratch(data)
+}
+fn ensure_empty_scratch(data: &Path) -> Result<()> {
+    let scratch = data.join(SQLITE_SCRATCH);
+    no_reparse(&scratch)?;
+    if !scratch.exists() {
+        return Ok(());
+    }
+    if !scratch.is_dir() || fs::read_dir(&scratch)?.next().is_some() {
+        return Err(err(
+            "SQLite scratch has unexpected contents; no files removed",
+        ));
+    }
+    Ok(())
+}
+fn remove_empty_scratch(data: &Path) -> Result<()> {
+    ensure_empty_scratch(data)?;
+    let scratch = data.join(SQLITE_SCRATCH);
+    if scratch.exists() {
+        fs::remove_dir(scratch)?;
+    }
+    Ok(())
+}
+
 fn delete_dir(p: &Path, allowed: &[&str]) -> Result<()> {
     exact_contents(p, allowed)?;
     for n in allowed {
@@ -1064,7 +1117,7 @@ fn uninstall(p: &Paths, remove_history: bool, validate: bool) -> Result<()> {
     exact_contents(&p.collector, &FILES)?;
     exact_contents(&p.broker, &["fluorite-firewall.exe"])?;
     exact_contents(&p.meta, &["install.txt"])?;
-    exact_contents(&p.data, &HISTORY)?;
+    exact_history_contents(&p.data)?;
     let m = manager()?;
     let c = open_service(&m, COLLECTOR, SERVICE_ALL_ACCESS)?;
     let f = open_service(&m, BROKER, SERVICE_ALL_ACCESS)?;
@@ -1091,6 +1144,9 @@ fn uninstall(p: &Paths, remove_history: bool, validate: bool) -> Result<()> {
     if p.data.join("trace-owner.bin").exists() {
         return Err(err("Trace lease remains; no grant or service removal"));
     }
+    // SQLite uses delete-on-close scratch files. Refuse unknown leftovers
+    // before uninstall removes rules or service registrations.
+    remove_empty_scratch(&p.data)?;
     let removed = owned_rules(&guid_text(&id), true)?;
     println!("Removed {removed} exact owned block rules.");
     remove_trace(&trace, &cs)?;
@@ -1160,4 +1216,46 @@ mod tests {
         );
         assert!(guid_parse("00000000-0000-0000-0000-000000000000").is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn scratch_directory_is_optional_and_never_recursively_deleted() -> Result<()> {
+    let root = std::env::temp_dir().join(format!(
+        "fluorite-installer-scratch-test-{}",
+        guid_text(&guid()?)
+    ));
+    fs::create_dir(&root)?;
+    let scratch = root.join(SQLITE_SCRATCH);
+    let file = scratch.join("unexpected");
+    let result = (|| {
+        exact_history_contents(&root)?;
+        fs::write(&scratch, b"not a directory")?;
+        assert!(exact_history_contents(&root).is_err());
+        fs::remove_file(&scratch)?;
+        fs::create_dir(&scratch)?;
+        exact_history_contents(&root)?;
+        fs::write(&file, b"do not delete")?;
+        // An active service may hold transient files; preflight never touches them.
+        exact_history_contents(&root)?;
+        assert!(remove_empty_scratch(&root).is_err());
+        assert_eq!(fs::read(&file)?, b"do not delete");
+        fs::remove_file(&file)?;
+        remove_empty_scratch(&root)?;
+        assert!(!scratch.exists());
+        exact_history_contents(&root)?;
+        Ok(())
+    })();
+    // Only clean our exact scratch test paths, even on failure.
+    if file.is_file() {
+        fs::remove_file(&file)?;
+    }
+    if scratch.is_dir() {
+        fs::remove_dir(&scratch)?;
+    }
+    if scratch.is_file() {
+        fs::remove_file(&scratch)?;
+    }
+    fs::remove_dir(&root)?;
+    result
 }

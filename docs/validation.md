@@ -481,3 +481,34 @@ The real native firewall rule browser now enumerates bounded and paged Windows P
 - Exact first integrated collector upgraded guest with preexisting app history, matched identical 30-second graph and correctly showed zero older classified coverage with all older bytes explicitly unclassified. Four 16,384B controlled DNS/CNAME peers still matched; new overall and network country totals conserved measured graph (including 66,102B each-direction exact loopback), and downgrade/reupgrade to previous DNS binary preserved the exact country response. Final integrated candidate preserves a second prior 30-second interval and country rows exactly; literal two-name DNS ambiguity fixture now verifies both names via new bounded query; 300s of live country history accounted exactly in both scopes.
 - Native guest window explicitly verified custom maximize, restore, double-click, drag, edge resize, minimize, foreground close; collector, broker, Defender Firewall remained Running. Fast edge movement fixed by hit-testing press coordinates rather than last hover. Same chrome code retained in final DNS-name candidate. Verified actual native map selection and exact US filter visually; selection details repositioned to avoid clipping at compact heights.
 - Full workspace tests passed: 77 collector, 52 history, 53 UI, 12 IPC, 3 shared geo; strict all-targets Clippy passed. No physical rule changes, no VM checkpoint operation.
+
+## Restricted SQLite temporary storage and stopped-collector recovery
+
+The collector keeps SQLite disk-backed temporary storage. Windows denies the
+restricted LocalService token access to its ordinary account temporary folder.
+A native isolated service fixture reproduced SQLITE_CANTOPEN (14) on a
+large application-total query and pruning an expired one-second history tier.
+Redirecting TMP and TEMP only inside that process to its protected directory
+allowed the identical workload to succeed.
+
+The installer creates the protected history subdirectory sqlite-scratch.
+The collector verifies its owner, ACL and non-reparse type before opening
+SQLite. The normal history inventory allows only the established regular
+files and this single directory. Upgrade/uninstall never delete arbitrary
+scratch contents: after stopping the service, the scratch directory must
+be empty. No system-wide environment variables or access grants change.
+An automatic, exact-identity collector may be stopped when upgrading;
+the broker must still run, and an unresolved trace lease refuses recovery.
+
+Native qualification: build the sqlite_recovery_seed and
+sqlite_recovery_probe examples. In an isolated Windows lab, stop the original
+collector cleanly, hold the lab-only database files aside, and seed a new
+synthetic file using the seed example. Install the synthetic file with the
+same protected history ACL. With the collector stopped and broker running,
+validate and run the exact candidate upgrade. Using the configured
+unprivileged operator, run the probe with the printed synthetic start/end
+bounds. It must verify 230,400 app samples, 64 apps, 3,600 complete seconds,
+exact totals in both traffic scopes, and 30 newly verified live seconds.
+Stop the collector, remove only the synthetic database files, restore the
+original lab database and restart. Verify running-service upgrade and
+uninstall validation without changing any actual firewall rules.

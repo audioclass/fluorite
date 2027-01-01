@@ -121,6 +121,14 @@ fn preflight(operator: &str, manifest_guid: Option<GUID>) -> Result<Config, u32>
     let sid = crate::service_security::service_identity().map_err(|_| 11u32)?;
     crate::service_security::installed_binary(&sid, &operator).map_err(|_| 12u32)?;
     let dir = crate::service_security::data_directory(&sid).map_err(|_| 13u32)?;
+    let scratch = crate::service_security::sqlite_scratch(&dir, &sid).map_err(|_| 15u32)?;
+    // On Windows these process-local environment updates are thread-safe.
+    // Set both before any SQLite connection or collector worker exists; do
+    // not change system-wide environment, privileges, or disk cache policy.
+    unsafe {
+        std::env::set_var("TMP", &scratch);
+        std::env::set_var("TEMP", &scratch);
+    }
     crate::service_security::grant_process_pin(&operator).map_err(|_| 14u32)?;
     Ok(Config {
         operator,
