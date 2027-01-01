@@ -1581,11 +1581,9 @@ fn worker(
                     return Err("Traffic collector is not available".into());
                 }
                 let end = end.ok_or("Awaiting finalized traffic")?;
-                let (length, step) = req.range.values();
-                let aligned = end - end.rem_euclid(step);
-                let list =
-                    model::apps_scoped(aligned.saturating_sub(length), aligned, step, req.scope)
-                        .map_err(|e| e.to_string())?;
+                let (start, aligned, step) = req.range.bounds(end);
+                let list = model::apps_scoped(start, aligned, step, req.scope)
+                    .map_err(|e| e.to_string())?;
                 let recent = model::apps_scoped(end.saturating_sub(40), end, 1, req.scope).ok();
                 let mut apps: Vec<_> = list
                     .rows

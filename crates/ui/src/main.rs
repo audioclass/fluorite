@@ -11,6 +11,7 @@ mod live_tail;
 mod overview;
 mod profile_editor;
 mod protect;
+mod time_range;
 mod window_chrome;
 use eframe::egui::{self, Color32, FontId, RichText, Stroke, Vec2};
 use fluorite_ipc::model::{self, AppRow, AppSelector, Apps, Graph, LiveState, Point, TrafficScope};
@@ -40,6 +41,7 @@ enum Range {
     Day,
     Month,
     Year,
+    Fixed(time_range::FixedWindow),
 }
 impl Range {
     const ALL: [Self; 5] = [Self::Live, Self::Hour, Self::Day, Self::Month, Self::Year];
@@ -50,6 +52,7 @@ impl Range {
             Self::Day => "24h",
             Self::Month => "30d",
             Self::Year => "1y",
+            Self::Fixed(_) => "Custom",
         }
     }
     fn values(self) -> (i64, i64) {
@@ -59,7 +62,18 @@ impl Range {
             Self::Day => (86400, 60),
             Self::Month => (30 * 86400, 3600),
             Self::Year => (366 * 86400, 10800),
+            Self::Fixed(w) => (w.end - w.start, w.step),
         }
+    }
+    /// One interval definition for every shared traffic view, including when
+    /// a custom date window remains pinned as the live watermark advances.
+    fn bounds(self, raw_end: i64) -> (i64, i64, i64) {
+        if let Self::Fixed(w) = self {
+            return (w.start, w.end, w.step);
+        }
+        let (duration, step) = self.values();
+        let end = raw_end - raw_end.rem_euclid(step);
+        (end.saturating_sub(duration), end, step)
     }
 }
 struct ViewRequest {
@@ -76,6 +90,7 @@ struct Snapshot {
     provisional: Option<fluorite_ipc::preview::ObservedTraffic>,
     app_meta: HashMap<String, Arc<protect::Meta>>,
     end: i64,
+    watermark: i64,
     fetch_time: Instant,
     live: bool,
 }
@@ -89,14 +104,22 @@ fn fetch(
 ) -> Result<Snapshot, String> {
     let (state, end) = model::live_state().map_err(|e| e.to_string())?;
     let raw = end.ok_or_else(|| "Waiting for the first finalized sample".to_owned())?;
-    let (length, step) = req.range.values();
-    let end = raw - raw.rem_euclid(step);
-    let start = end
-        .checked_sub(length)
-        .ok_or_else(|| "No history".to_owned())?;
+    let (start, end, step) = req.range.bounds(raw);
+    if end > raw || start < 0 || end <= start {
+        return Err("Waiting for finalized history".to_owned());
+    }
+    let history_error = |e: std::io::Error| {
+        if matches!(req.range, Range::Fixed(_)) {
+            format!(
+                "Selected interval unavailable at this resolution. Try a broader or newer range. ({e})"
+            )
+        } else {
+            e.to_string()
+        }
+    };
     let graph =
-        model::graph_scoped(start, end, step, &req.app, req.scope).map_err(|e| e.to_string())?;
-    let apps = model::apps_scoped(start, end, step, req.scope).map_err(|e| e.to_string())?;
+        model::graph_scoped(start, end, step, &req.app, req.scope).map_err(history_error)?;
+    let apps = model::apps_scoped(start, end, step, req.scope).map_err(history_error)?;
     // Resource reads are foreground-worker only and limited per refresh.
     // Keep exact executable keys for queries and firewall actions.
     if cache.len() >= 192 {
@@ -130,6 +153,7 @@ fn fetch(
         provisional: None,
         app_meta,
         end,
+        watermark: raw,
         fetch_time: Instant::now(),
         live: state == LiveState::Available,
     })
@@ -188,6 +212,8 @@ struct Fluorite {
     settings: Option<SettingsView>,
     page: Page,
     range: Range,
+    range_editor: Option<time_range::RangeEditor>,
+    drag_selection: Option<time_range::DragSelection>,
     scope: TrafficScope,
     selection: AppSelector,
     selected_name: Option<String>,
@@ -243,13 +269,9 @@ fn rate(v: u64) -> String {
     format!("{}/s", size(v))
 }
 fn demo_snapshot(range: Range, selected: &AppSelector) -> Snapshot {
-    let (duration, step) = range.values();
-    let raw = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-    let end = raw - raw.rem_euclid(step);
-    let start = end - duration;
+    let raw = time_range::now_seconds();
+    let (start, end, step) = range.bounds(raw);
+    let duration = end - start;
     let count = (duration / step) as usize;
     let mut points = Vec::with_capacity(count);
     for i in 0..count {
@@ -326,6 +348,7 @@ fn demo_snapshot(range: Range, selected: &AppSelector) -> Snapshot {
             rows,
         },
         end,
+        watermark: raw,
         fetch_time: Instant::now(),
         live: true,
     }
@@ -397,6 +420,8 @@ impl Fluorite {
             app_table: None,
             settings: None,
             range: Range::Live,
+            range_editor: None,
+            drag_selection: None,
             scope: TrafficScope::Network,
             selection: AppSelector::All,
             selected_name: None,
@@ -419,6 +444,7 @@ impl Fluorite {
         }
     }
     fn change(&mut self) {
+        self.drag_selection = None;
         self.generation = self.generation.wrapping_add(1);
         self.next = Instant::now();
         self.snapshot = None;
@@ -563,6 +589,7 @@ impl Fluorite {
                         if ui.add(button).clicked() {
                             let previous = self.page;
                             self.page = page;
+                            self.drag_selection = None;
                             if page == Page::Destinations && previous == Page::Traffic {
                                 let view = self.connections.get_or_insert_with(|| {
                                     connections::ConnectionsView::new(ui.ctx().clone(), self.demo)
@@ -611,6 +638,9 @@ impl Fluorite {
                 ui.add_space(4.0);
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
+                    if ui.available_width() < 900.0 {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                    }
                     ui.label(muted("TIME").size(11.0).strong());
                     let mut range = self.range;
                     for r in Range::ALL {
@@ -623,6 +653,19 @@ impl Fluorite {
                         {
                             range = r;
                         }
+                    }
+                    let custom = ui.add(
+                        egui::Button::selectable(matches!(range, Range::Fixed(_)), "Custom…")
+                            .min_size(Vec2::new(70., 26.))
+                    ).on_hover_text("Select explicit start and end dates/times.");
+                    if custom.clicked() {
+                        let watermark = self.snapshot.as_ref().map(|s| s.watermark)
+                            .unwrap_or_else(time_range::now_seconds);
+                        self.range_editor = Some(time_range::RangeEditor::new(self.range, watermark));
+                    }
+                    if let Range::Fixed(window) = range {
+                        ui.label(muted(time_range::range_caption(window)).size(11.0))
+                            .on_hover_text("Pinned historical interval (local time). Choose a preset to return to the rolling time window.");
                     }
                     let mut scope = self.scope;
                     scope_picker(ui, &mut scope, "global-traffic-scope");
@@ -808,11 +851,14 @@ impl Fluorite {
         if let Some(s) = snapshot {
             let summary = overview::Summary::from_graph(&s.graph);
             let fast_live = self.range == Range::Live && self.selection == AppSelector::All;
+            let mut selected_window = None;
             panel().inner_margin(10.0).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(text(if self.detail.is_some() {"Application activity"}else{"Network activity"}).strong().size(19.0))
                         .on_hover_text(format!("Verified {}-second samples. Missing data is not zero traffic.", s.graph.step));
                     ui.checkbox(&mut self.smooth, "Smooth").on_hover_text("Live display uses a weighted six-second span. Exact measured values and history are unchanged.");
+                    ui.label(muted("Drag to select").size(11.0))
+                        .on_hover_text("Click and drag across the chart to pin that time window. Choose any preset to return to rolling history.");
                     if fast_live {
                         let toggle = ui.toggle_value(&mut self.show_live_details, "Live details");
                         toggle.on_hover_text("Show the provisional 250 ms observations separate from verified history.");
@@ -837,8 +883,15 @@ impl Fluorite {
                 } else {
                     0.0
                 };
-                draw_graph(ui, &s.graph, self.smooth, shift);
+                selected_window = draw_graph(
+                    ui, &s.graph, self.smooth, shift, self.range, &mut self.drag_selection,
+                );
             });
+            if let Some(window) = selected_window {
+                self.range = Range::Fixed(window);
+                self.change();
+                return;
+            }
             if fast_live && self.show_live_details {
                 let observed = if self.demo {
                     s.provisional.as_ref()
@@ -1209,14 +1262,21 @@ fn axis_rate(v: f64) -> String {
     }
     rate(v.round() as u64)
 }
-fn draw_graph(ui: &mut egui::Ui, graph: &Graph, smooth: bool, shift: f32) {
+fn draw_graph(
+    ui: &mut egui::Ui,
+    graph: &Graph,
+    smooth: bool,
+    shift: f32,
+    range: Range,
+    drag: &mut Option<time_range::DragSelection>,
+) -> Option<time_range::FixedWindow> {
     let viewport = ui.ctx().content_rect().height();
     let height = if viewport < 720.0 {
         (viewport * 0.25 - 64.0).clamp(94.0, 140.0)
     } else {
         (viewport * 0.32 - 76.0).clamp(128.0, 300.0)
     };
-    let (rect, response) = ui.allocate_exact_size(
+    let (rect, _) = ui.allocate_exact_size(
         Vec2::new(ui.available_width(), height),
         egui::Sense::hover(),
     );
@@ -1225,6 +1285,51 @@ fn draw_graph(ui: &mut egui::Ui, graph: &Graph, smooth: bool, shift: f32) {
         rect.min + Vec2::new(72.0, 12.0),
         rect.max - Vec2::new(12.0, 27.0),
     );
+    let response = ui.interact(
+        chart,
+        ui.scope_id().with("traffic-chart-selection"),
+        egui::Sense::click_and_drag(),
+    );
+    let response = response.on_hover_cursor(egui::CursorIcon::Crosshair);
+    let primary = egui::PointerButton::Primary;
+    let (down, released, origin, pointer, cancel) = ui.input(|i| {
+        (
+            i.pointer.button_down(primary),
+            i.pointer.button_released(primary),
+            i.pointer.press_origin(),
+            i.pointer.interact_pos(),
+            i.key_pressed(egui::Key::Escape),
+        )
+    });
+    if cancel {
+        *drag = None;
+    }
+    if drag.is_none()
+        && !cancel
+        && down
+        && response.is_pointer_button_down_on()
+        && let Some(origin) = origin
+    {
+        *drag = time_range::DragSelection::new(graph, shift, chart, origin);
+    }
+    let chosen = if released || response.drag_stopped_by(primary) {
+        let choice = drag
+            .as_ref()
+            .and_then(|d| pointer.and_then(|pos| d.interval(chart, pos.x)));
+        *drag = None;
+        choice
+    } else {
+        if !down {
+            *drag = None;
+        }
+        None
+    };
+    // Freeze the exact plotted data/window and animation during a drag.
+    // Collector polling continues; it cannot move the chosen time under
+    // the pointer before the user releases.
+    let (graph, shift) = drag
+        .as_ref()
+        .map_or((graph, shift), |d| (&d.graph, d.shift));
     let plot = p.with_clip_rect(chart);
     let series = [
         display_rates(graph, false, smooth),
@@ -1256,7 +1361,10 @@ fn draw_graph(ui: &mut egui::Ui, graph: &Graph, smooth: bool, shift: f32) {
     for j in 0..=5 {
         let x = egui::lerp(chart.x_range(), j as f32 / 5.0);
         let age = total * (5 - j) / 5;
-        let label = if j == 5 {
+        let label = if matches!(range, Range::Fixed(_)) {
+            let start = graph.points.first().map_or(0, |p| p.start);
+            time_range::axis_label(start + total * j / 5, total)
+        } else if j == 5 {
             "Latest".into()
         } else if total <= 3600 {
             format!("-{}m", age / 60)
@@ -1295,7 +1403,33 @@ fn draw_graph(ui: &mut egui::Ui, graph: &Graph, smooth: bool, shift: f32) {
         }
         render_segment(&plot, &run, chart.bottom(), color, smooth);
     }
-    if let Some(pos) = response.hover_pos()
+    if let Some(selection) = drag.as_ref()
+        && let Some(pos) = pointer
+    {
+        let a = selection.anchor_x(chart);
+        let b = pos.x.clamp(chart.left(), chart.right());
+        let band = egui::Rect::from_min_max(
+            egui::pos2(a.min(b), chart.top()),
+            egui::pos2(a.max(b), chart.bottom()),
+        );
+        plot.rect_filled(band, 0.0, LILAC.gamma_multiply(0.16));
+        for x in [band.left(), band.right()] {
+            plot.line_segment(
+                [egui::pos2(x, chart.top()), egui::pos2(x, chart.bottom())],
+                Stroke::new(1.25, LILAC),
+            );
+        }
+        if let Some(window) = selection.interval(chart, pos.x) {
+            let label = time_range::range_caption(window);
+            p.text(
+                egui::pos2(chart.right() - 5., chart.top() + 7.),
+                egui::Align2::RIGHT_TOP,
+                label,
+                FontId::proportional(12.0),
+                TEXT,
+            );
+        }
+    } else if let Some(pos) = response.hover_pos()
         && !graph.points.is_empty()
         && chart.contains(pos)
     {
@@ -1326,6 +1460,7 @@ fn draw_graph(ui: &mut egui::Ui, graph: &Graph, smooth: bool, shift: f32) {
             TEXT,
         );
     }
+    chosen
 }
 
 #[cfg(test)]
@@ -1502,6 +1637,17 @@ impl eframe::App for Fluorite {
                         });
                 }
             });
+        if let Some(editor) = &mut self.range_editor {
+            match editor.ui(ui.ctx(), self.snapshot.as_ref().map(|s| s.watermark)) {
+                time_range::EditorOutcome::Open => {}
+                time_range::EditorOutcome::Cancel => self.range_editor = None,
+                time_range::EditorOutcome::Apply(window) => {
+                    self.range_editor = None;
+                    self.range = Range::Fixed(window);
+                    self.change();
+                }
+            }
+        }
         if let Some(editor) = &mut self.profile_editor {
             let (done, refresh) = editor.ui(ui.ctx());
             if done {
@@ -2141,4 +2287,86 @@ impl SettingsView {
             ui.label(muted("1-second samples for 1 hour; 5-second samples for 24 hours; minute samples for 30 days; hourly samples for up to 1 year. Disk and row limits also apply."));
         });
     }
+}
+
+#[cfg(test)]
+#[test]
+fn actual_graph_widget_pins_window_from_press_not_moving_live_data() {
+    let ctx = egui::Context::default();
+    let graph_at = |start: i64| Graph {
+        step: 1,
+        resolution: 1,
+        points: (0..300)
+            .map(|i| Point {
+                start: start + i,
+                complete: 1,
+                observed: 1,
+                ..Default::default()
+            })
+            .collect(),
+    };
+    let original = graph_at(1000);
+    let shifted = graph_at(1030);
+    let mut drag = None;
+    let mut left = egui::Pos2::ZERO;
+    let mut right = egui::Pos2::ZERO;
+    let input = |events| egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            Vec2::new(850., 640.),
+        )),
+        events,
+        ..Default::default()
+    };
+    ctx.run_ui(input(vec![]), |ui| {
+        let chart_left = ui.cursor().left() + 72.;
+        let chart_width = ui.available_width() - 84.;
+        let y = ui.cursor().top() + 35.;
+        left = egui::pos2(chart_left + chart_width * 0.2, y);
+        right = egui::pos2(chart_left + chart_width * 0.7, y);
+        assert!(draw_graph(ui, &original, true, 0., Range::Live, &mut drag).is_none());
+    })
+    .drop_without_applying_deltas();
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::default(),
+    };
+    ctx.run_ui(
+        input(vec![egui::Event::PointerMoved(left), button(left, true)]),
+        |ui| {
+            assert!(draw_graph(ui, &original, true, 0., Range::Live, &mut drag).is_none());
+        },
+    )
+    .drop_without_applying_deltas();
+    assert_eq!(drag.as_ref().unwrap().graph.points[0].start, 1000);
+    ctx.run_ui(input(vec![egui::Event::PointerMoved(right)]), |ui| {
+        assert!(draw_graph(ui, &shifted, true, 0., Range::Live, &mut drag).is_none());
+    })
+    .drop_without_applying_deltas();
+    let mut selected = None;
+    ctx.run_ui(input(vec![button(right, false)]), |ui| {
+        selected = draw_graph(ui, &shifted, true, 0., Range::Live, &mut drag);
+    })
+    .drop_without_applying_deltas();
+    assert_eq!(selected, time_range::FixedWindow::new(1060, 1210, 1));
+    assert!(drag.is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn fixed_window_bounds_are_shared_and_pinned_across_refreshes() {
+    let window = time_range::FixedWindow::new(1800, 2400, 5).unwrap();
+    let range = Range::Fixed(window);
+    assert_eq!(range.bounds(3000), (1800, 2400, 5));
+    assert_eq!(range.bounds(3600), (1800, 2400, 5));
+    assert_eq!(range.values(), (600, 5));
+    assert_eq!(Range::Live.bounds(3600), (3300, 3600, 1));
+    let demo = demo_snapshot(range, &AppSelector::All);
+    assert_eq!(demo.end, 2400);
+    assert_eq!(demo.graph.points[0].start, 1800);
+    assert_eq!(demo.graph.points.len(), 120);
+    assert_eq!(demo.apps.observed, 600);
+    assert!(demo.provisional.is_none());
 }

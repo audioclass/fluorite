@@ -98,10 +98,9 @@ impl CountryView {
                 }
             }
         }
-        let (length, step) = range.values();
         if self.demo {
-            let end = end.unwrap_or(1_800_000_000);
-            let end = end - end.rem_euclid(step);
+            let (start, end, step) = range.bounds(end.unwrap_or(1_800_000_000));
+            let length = end - start;
             let entries = [
                 (*b"US", [1300, 3400, 40]),
                 (*b"CA", [230, 1200, 14]),
@@ -123,7 +122,7 @@ impl CountryView {
                 s
             });
             self.data = Some(CountryTotals {
-                start: end - length,
+                start,
                 end,
                 source_resolution: step.min(3600),
                 observed: length as u64,
@@ -139,12 +138,12 @@ impl CountryView {
             && let Some(end) = end
             && let Some(tx) = &self.requests
         {
-            let end = end - end.rem_euclid(step);
+            let (start, end, step) = range.bounds(end);
             self.waiting = tx
                 .try_send(Request {
                     generation: self.generation,
                     range,
-                    start: end - length,
+                    start,
                     end,
                     step,
                     app: app.clone(),
