@@ -19,8 +19,11 @@ fn peer_worker(
     let (out, results) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         while let Ok(scope) = rx.recv() {
-            let peers = model::peers_scoped(&AppSelector::Path(path.clone()), scope)
+            let mut peers = model::peers_scoped(&AppSelector::Path(path.clone()), scope)
                 .map_err(|e| e.to_string());
+            if let Ok(p) = &mut peers {
+                dns_lookup::enrich(p);
+            }
             let locations = peers
                 .as_ref()
                 .map(connections::locations_for)
@@ -181,7 +184,7 @@ impl AppDetail {
                         .show(ui, |ui| {
                             for title in [
                                 "IP / PORT",
-                                "OBSERVED DNS",
+                                "DNS NAME",
                                 "LOCATION",
                                 "TRANSPORT",
                                 "DOWNLOAD",

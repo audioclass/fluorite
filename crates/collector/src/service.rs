@@ -28,6 +28,7 @@ pub struct Config {
     pub operator: String,
     pub sid: String,
     pub(crate) dir: PathBuf,
+    pub(crate) dns_store: std::sync::Arc<crate::dns_store::Store>,
     pub(crate) manifest_guid: Option<GUID>,
 }
 #[derive(Default)]
@@ -130,7 +131,9 @@ fn preflight(operator: &str, manifest_guid: Option<GUID>) -> Result<Config, u32>
         std::env::set_var("TEMP", &scratch);
     }
     crate::service_security::grant_process_pin(&operator).map_err(|_| 14u32)?;
+    let dns_store = crate::dns_store::Store::open(dir.clone());
     Ok(Config {
+        dns_store,
         operator,
         sid,
         dir,

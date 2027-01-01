@@ -155,6 +155,58 @@ pub const COUNTRIES_OP: u8 = 16;
 pub const COUNTRIES_NETWORK_OP: u8 = 17;
 pub const PEERS_DNS_NAMES_OP: u8 = 18;
 pub const PEERS_NETWORK_DNS_NAMES_OP: u8 = 19;
+pub const PEERS_DNS_POSSIBLE_OP: u8 = 21;
+pub const PEERS_NETWORK_DNS_POSSIBLE_OP: u8 = 22;
+pub const DNS_SETTINGS_GET_OP: u8 = 23;
+pub const DNS_SETTINGS_SET_OP: u8 = 24;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DnsSettings {
+    /// 0 = off, 1 = memory, 2 = 24 hours on disk, 3 = 7 days on disk.
+    pub retention: u8,
+    pub reverse: bool,
+}
+impl Default for DnsSettings {
+    fn default() -> Self {
+        Self {
+            retention: 1,
+            reverse: false,
+        }
+    }
+}
+impl DnsSettings {
+    pub fn decode(b: &[u8]) -> io::Result<Self> {
+        match b {
+            [retention @ 0..=3, reverse @ 0..=1] if *retention != 0 || *reverse == 0 => Ok(Self {
+                retention: *retention,
+                reverse: *reverse == 1,
+            }),
+            _ => Err(fail()),
+        }
+    }
+    pub fn encode(self) -> [u8; 2] {
+        [self.retention, u8::from(self.reverse)]
+    }
+    pub fn ttl(self) -> i64 {
+        match self.retention {
+            1 => 900,
+            2 => 86400,
+            3 => 604800,
+            _ => 0,
+        }
+    }
+}
+pub fn dns_settings() -> io::Result<DnsSettings> {
+    DnsSettings::decode(&request(Endpoint::Collector, DNS_SETTINGS_GET_OP, &[])?)
+}
+pub fn set_dns_settings(expected: DnsSettings, desired: DnsSettings) -> io::Result<DnsSettings> {
+    let b = [expected.encode(), desired.encode()].concat();
+    let result = DnsSettings::decode(&request(Endpoint::Collector, DNS_SETTINGS_SET_OP, &b)?)?;
+    if result != desired {
+        return Err(fail());
+    }
+    Ok(result)
+}
 pub fn graph(start: i64, end: i64, step: i64, app: &AppSelector) -> io::Result<Graph> {
     graph_scoped(start, end, step, app, TrafficScope::All)
 }
@@ -294,6 +346,12 @@ pub enum PeerName {
     #[default]
     Unknown,
     Observed(String),
+    Possible {
+        names: Vec<String>,
+        more: bool,
+    },
+    /// Foreground-only PTR result; never accepted from the collector wire.
+    Reverse(String),
     Ambiguous {
         names: Vec<String>,
         more: bool,
@@ -400,7 +458,7 @@ pub fn decode_peers_dns(b: &[u8]) -> io::Result<Peers> {
     let mut peers = decode_peers(b.get(..base).ok_or_else(fail)?)?;
     let ext = b.get(base..).ok_or_else(fail)?;
     let n = u16::from_le_bytes(ext.get(..2).ok_or_else(fail)?.try_into().unwrap()) as usize;
-    if n > 512 || n > count {
+    if n > 1024 || n > count {
         return Err(fail());
     }
     let mut at = 2;
@@ -439,10 +497,10 @@ pub fn decode_peers_dns(b: &[u8]) -> io::Result<Peers> {
                 names: Vec::new(),
                 more: false,
             },
-            3 => {
+            3 | 4 => {
                 let flags = *payload.first().ok_or_else(fail)?;
                 let count = *payload.get(1).ok_or_else(fail)? as usize;
-                if flags > 1 || !(2..=8).contains(&count) {
+                if flags > 1 || !(if kind == 4 { 1 } else { 2 }..=8).contains(&count) {
                     return Err(fail());
                 }
                 let mut cursor = 2;
@@ -466,9 +524,16 @@ pub fn decode_peers_dns(b: &[u8]) -> io::Result<Peers> {
                 if cursor != payload.len() {
                     return Err(fail());
                 }
-                PeerName::Ambiguous {
-                    names,
-                    more: flags == 1,
+                if kind == 4 {
+                    PeerName::Possible {
+                        names,
+                        more: flags == 1,
+                    }
+                } else {
+                    PeerName::Ambiguous {
+                        names,
+                        more: flags == 1,
+                    }
                 }
             }
             _ => return Err(fail()),
@@ -490,6 +555,16 @@ pub fn peers_scoped(app: &AppSelector, scope: TrafficScope) -> io::Result<Peers>
     } else {
         3
     };
+    let possible_op = if scope == TrafficScope::Network {
+        PEERS_NETWORK_DNS_POSSIBLE_OP
+    } else {
+        PEERS_DNS_POSSIBLE_OP
+    };
+    if let Ok(body) = request(Endpoint::Collector, possible_op, &req)
+        && let Ok(peers) = decode_peers_dns(&body)
+    {
+        return Ok(peers);
+    }
     let names_op = if scope == TrafficScope::Network {
         PEERS_NETWORK_DNS_NAMES_OP
     } else {
@@ -2261,4 +2336,20 @@ pub fn directional_block(path: &str, op: DirectionalOperation) -> io::Result<Dir
         }),
         _ => Err(fail()),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn dns_privacy_settings_are_strict() {
+    for retention in 0..=3 {
+        for reverse in [false, true] {
+            let p = DnsSettings { retention, reverse };
+            assert_eq!(
+                DnsSettings::decode(&p.encode()).is_ok(),
+                retention != 0 || !reverse
+            );
+        }
+    }
+    assert!(DnsSettings::decode(&[4, 0]).is_err());
+    assert!(DnsSettings::decode(&[1, 2]).is_err());
 }

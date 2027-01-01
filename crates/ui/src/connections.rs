@@ -1,5 +1,5 @@
 //! Bounded, foreground-only view of retained packet peers. Offline country estimates;
-//! passive DNS evidence, no active DNS/network lookups. Endpoint keys are measured peers, not socket inventory.
+//! passive DNS evidence and optional foreground-only PTR hints. Endpoint keys are measured peers, not socket inventory.
 use super::*;
 use fluorite_ipc::model::{PeerName, PeerRow, Peers, Transport};
 
@@ -100,6 +100,10 @@ pub(super) fn sources_button(ui: &mut egui::Ui) {
     });
 }
 pub(super) fn hostname_cell(ui: &mut egui::Ui, name: &PeerName) {
+    if !dns_lookup::display_enabled() {
+        ui.label(muted("-"));
+        return;
+    }
     match name {
         PeerName::Observed(n) => {
             ui.add(egui::Label::new(text(n)).wrap_mode(egui::TextWrapMode::Truncate)).on_hover_text(format!("{n} — Recent DNS answer observed in the same process lifetime before traffic. TTL unavailable; not verified endpoint identity."));
@@ -137,6 +141,43 @@ pub(super) fn hostname_cell(ui: &mut egui::Ui, name: &PeerName) {
             .response
             .on_hover_text(hint);
         }
+        PeerName::Possible { names, more } => {
+            if names.len() == 1 {
+                ui.add(
+                    egui::Label::new(muted(format!("{} · Possible", names[0])))
+                        .wrap_mode(egui::TextWrapMode::Truncate),
+                )
+                .on_hover_text(format!(
+                    "{} - Observed or saved DNS mapping; not attributed to this application.",
+                    names[0]
+                ));
+            } else {
+                ui.menu_button(RichText::new("Possible names").color(AMBER), |ui| {
+                    for n in names {
+                        ui.label(text(n));
+                    }
+                    if *more {
+                        ui.label(muted("Additional names may exist."));
+                    }
+                    if ui.button("Copy names").clicked() {
+                        ui.ctx().copy_text(names.join("\n"));
+                        ui.close();
+                    }
+                })
+                .response
+                .on_hover_text(
+                    "Observed or saved DNS mappings; not attributed to this application.",
+                );
+            }
+        }
+        PeerName::Reverse(n) => {
+            if dns_lookup::reverse_enabled() {
+                ui.add(egui::Label::new(muted(format!("{n} · PTR"))).wrap_mode(egui::TextWrapMode::Truncate))
+                    .on_hover_text("Reverse DNS from your configured resolver. This is not the domain the app necessarily contacted.");
+            } else {
+                ui.label(muted("-"));
+            }
+        }
         PeerName::Unknown => {
             ui.label(muted("—")).on_hover_text(
                 "No recent attributable DNS answer; IP shown without a guessed name.",
@@ -164,7 +205,7 @@ fn rank_rows(
                         .to_string()
                         .to_ascii_lowercase()
                         .contains(&filter)
-                    || matches!(&row.name, PeerName::Observed(name) if name.contains(&filter)) || matches!(&row.name,PeerName::Ambiguous{names,..} if names.iter().any(|n|n.contains(&filter)))
+                    || (dns_lookup::display_enabled() && (matches!(&row.name, PeerName::Observed(name) if name.contains(&filter)) || matches!(&row.name,PeerName::Ambiguous{names,..}|PeerName::Possible{names,..} if names.iter().any(|n|n.contains(&filter))) || (dns_lookup::reverse_enabled() && matches!(&row.name,PeerName::Reverse(name) if name.contains(&filter)))))
                     || row.transport.label().to_ascii_lowercase().contains(&filter)
                     || locations.get(*i).is_some_and(|g| {
                         g.label().to_lowercase().contains(&filter)
@@ -199,7 +240,8 @@ struct Reply {
     result: Result<Snapshot, String>,
 }
 fn fetch(req: &Request) -> Result<Snapshot, String> {
-    let peers = model::peers_scoped(&req.app, req.scope).map_err(|e| e.to_string())?;
+    let mut peers = model::peers_scoped(&req.app, req.scope).map_err(|e| e.to_string())?;
+    dns_lookup::enrich(&mut peers);
     // The application picker is the top retained apps in the *same* window.
     // An independent catalog failure must not invalidate the peer response.
     let apps = model::apps_scoped(peers.start, peers.end, 1, req.scope)
@@ -654,7 +696,7 @@ impl ConnectionsView {
             ui.columns(8, |cols| {
                 for (col, label) in cols.iter_mut().zip([
                     "IP / PORT",
-                    "OBSERVED DNS",
+                    "DNS NAME",
                     "LOCATION",
                     "TRANSPORT",
                     "DOWNLOAD",

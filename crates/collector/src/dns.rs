@@ -11,6 +11,8 @@ use windows_sys::{Win32::System::Diagnostics::Etw::EVENT_RECORD, core::GUID};
 
 pub(crate) const PROVIDER: GUID = GUID::from_u128(0x1c95126e_7eea_49a9_a3fe_a378b03ddb4d);
 pub(crate) const EVENT_ID: u16 = 3008;
+pub(crate) static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+pub(crate) static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 const MAX_ANSWERS: usize = 16;
 const MAX_OBSERVATIONS: usize = 2048;
 const MAX_NAMES_PER_PEER: usize = 16;
@@ -79,7 +81,7 @@ impl Evidence {
         }
     }
 }
-fn hostname(value: &str) -> Option<String> {
+pub(crate) fn hostname(value: &str) -> Option<String> {
     let value = value.strip_suffix('.').unwrap_or(value);
     if value.is_empty() || value.len() > 253 || value.parse::<IpAddr>().is_ok() {
         return None;

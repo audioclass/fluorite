@@ -12,6 +12,11 @@ const _: () = assert!(RESPONSE_MAX == 24 + MAX_GRAPH_POINTS * 64);
 pub enum Request {
     Status,
     RetentionGet,
+    DnsGet,
+    DnsSet {
+        expected: fluorite_ipc::model::DnsSettings,
+        desired: fluorite_ipc::model::DnsSettings,
+    },
     RetentionSet {
         expected: i64,
         desired: i64,
@@ -44,6 +49,7 @@ pub enum Request {
         app: Option<AppId>,
         network: bool,
         details: bool,
+        possible: bool,
     },
     Graph {
         start: i64,
@@ -72,6 +78,11 @@ pub fn parse(kind: u8, body: &[u8]) -> io::Result<Request> {
     match (kind, body) {
         (1, []) => Ok(Request::Status),
         (7, []) => Ok(Request::RetentionGet),
+        (fluorite_ipc::model::DNS_SETTINGS_GET_OP, []) => Ok(Request::DnsGet),
+        (fluorite_ipc::model::DNS_SETTINGS_SET_OP, b) if b.len() == 4 => Ok(Request::DnsSet {
+            expected: fluorite_ipc::model::DnsSettings::decode(&b[..2])?,
+            desired: fluorite_ipc::model::DnsSettings::decode(&b[2..])?,
+        }),
         (8, b) if b.len() == 16 => {
             let expected = i64::from_le_bytes(b[..8].try_into().unwrap());
             let desired = i64::from_le_bytes(b[8..].try_into().unwrap());
@@ -120,7 +131,9 @@ pub fn parse(kind: u8, body: &[u8]) -> io::Result<Request> {
             fluorite_ipc::model::PEERS_DNS_OP
             | fluorite_ipc::model::PEERS_NETWORK_DNS_OP
             | fluorite_ipc::model::PEERS_DNS_NAMES_OP
-            | fluorite_ipc::model::PEERS_NETWORK_DNS_NAMES_OP,
+            | fluorite_ipc::model::PEERS_NETWORK_DNS_NAMES_OP
+            | fluorite_ipc::model::PEERS_DNS_POSSIBLE_OP
+            | fluorite_ipc::model::PEERS_NETWORK_DNS_POSSIBLE_OP,
             [selector_kind, bytes @ ..],
         ) if body.len() <= REQUEST_MAX => Ok(Request::PeersDns {
             app: selector(*selector_kind, bytes)?,
@@ -128,11 +141,19 @@ pub fn parse(kind: u8, body: &[u8]) -> io::Result<Request> {
                 kind,
                 fluorite_ipc::model::PEERS_NETWORK_DNS_OP
                     | fluorite_ipc::model::PEERS_NETWORK_DNS_NAMES_OP
+                    | fluorite_ipc::model::PEERS_NETWORK_DNS_POSSIBLE_OP
             ),
             details: matches!(
                 kind,
                 fluorite_ipc::model::PEERS_DNS_NAMES_OP
                     | fluorite_ipc::model::PEERS_NETWORK_DNS_NAMES_OP
+                    | fluorite_ipc::model::PEERS_DNS_POSSIBLE_OP
+                    | fluorite_ipc::model::PEERS_NETWORK_DNS_POSSIBLE_OP
+            ),
+            possible: matches!(
+                kind,
+                fluorite_ipc::model::PEERS_DNS_POSSIBLE_OP
+                    | fluorite_ipc::model::PEERS_NETWORK_DNS_POSSIBLE_OP
             ),
         }),
         (3 | fluorite_ipc::model::PEERS_NETWORK_OP, [selector_kind, bytes @ ..])
@@ -249,15 +270,26 @@ fn app_body(g: fluorite_history::timeline::AppTotals) -> Vec<u8> {
     }
     out
 }
+#[derive(Clone, Copy)]
+struct NameFormat {
+    include: bool,
+    details: bool,
+    possible: bool,
+}
 fn peer_body(
     worker: &Reader,
     recent: &crate::destination::Recent,
     app: Option<AppId>,
     network: bool,
-    dns: bool,
-    details: bool,
+    format: NameFormat,
+    store: Option<&crate::dns_store::Store>,
 ) -> io::Result<Vec<u8>> {
     use crate::attribution::Totals;
+    let NameFormat {
+        include: dns,
+        details,
+        possible,
+    } = format;
     let selected = app
         .as_ref()
         .map(|id| id.as_str().strip_prefix("app:").unwrap_or(id.as_str()));
@@ -330,9 +362,13 @@ fn peer_body(
     let budget = RESPONSE_MAX.saturating_sub(84 + rows.len() * 44 + 2);
     let mut names = Vec::new();
     let mut name_count = 0u16;
+    let name_cap = if possible { 1024 } else { 512 };
+    let names_enabled =
+        store.is_none_or(|s| s.enabled() && s.generation() == recent.dns_generation());
     for (i, (p, t)) in rows.into_iter().enumerate() {
         if dns
-            && name_count < 512
+            && names_enabled
+            && name_count < name_cap
             && let Some(evidence) = d.names.get(&p)
         {
             let (mut kind, mut payload) = match evidence {
@@ -362,6 +398,27 @@ fn peer_body(
                 names.extend((payload.len() as u16).to_le_bytes());
                 names.extend(payload);
                 name_count += 1;
+            }
+        } else if dns
+            && possible
+            && names_enabled
+            && name_count < name_cap
+            && let Some(store) = store
+        {
+            let hints = store.hints(p.address.ip());
+            if !hints.is_empty() {
+                let mut payload = vec![u8::from(hints.len() == 8), hints.len() as u8];
+                for name in hints {
+                    payload.extend((name.len() as u16).to_le_bytes());
+                    payload.extend(name.as_bytes());
+                }
+                if names.len() + 5 + payload.len() <= budget {
+                    names.extend((i as u16).to_le_bytes());
+                    names.push(4);
+                    names.extend((payload.len() as u16).to_le_bytes());
+                    names.extend(payload);
+                    name_count += 1;
+                }
             }
         }
         out.push(match p.transport {
@@ -426,6 +483,16 @@ pub fn dispatch(
     unavailable: bool,
     req: Request,
 ) -> io::Result<Vec<u8>> {
+    dispatch_with_dns(worker, recent, last_end, unavailable, req, None)
+}
+pub(crate) fn dispatch_with_dns(
+    worker: &Reader,
+    recent: Option<&crate::destination::Recent>,
+    last_end: Option<i64>,
+    unavailable: bool,
+    req: Request,
+    store: Option<&crate::dns_store::Store>,
+) -> io::Result<Vec<u8>> {
     let result: fluorite_history::Result<Vec<u8>> = match req {
         Request::Status => worker.read_status().map(status_body),
         Request::KnownApps { after } => worker
@@ -433,6 +500,8 @@ pub fn dispatch(
             .and_then(|rows| fluorite_ipc::ask::encode_known_apps(&rows).map_err(Into::into)),
         Request::RetentionGet
         | Request::RetentionSet { .. }
+        | Request::DnsGet
+        | Request::DnsSet { .. }
         | Request::ObservedTraffic
         | Request::ObservedNetwork => Err(invalid().into()),
         Request::Apps {
@@ -470,16 +539,41 @@ pub fn dispatch(
         } => worker
             .country_totals(start, end, step, app, network)
             .map(country_body),
-        Request::Peers { app, network } => recent
-            .ok_or_else(|| invalid().into())
-            .and_then(|r| peer_body(worker, r, app, network, false, false).map_err(Into::into)),
+        Request::Peers { app, network } => recent.ok_or_else(|| invalid().into()).and_then(|r| {
+            peer_body(
+                worker,
+                r,
+                app,
+                network,
+                NameFormat {
+                    include: false,
+                    details: false,
+                    possible: false,
+                },
+                store,
+            )
+            .map_err(Into::into)
+        }),
         Request::PeersDns {
             app,
             network,
             details,
-        } => recent
-            .ok_or_else(|| invalid().into())
-            .and_then(|r| peer_body(worker, r, app, network, true, details).map_err(Into::into)),
+            possible,
+        } => recent.ok_or_else(|| invalid().into()).and_then(|r| {
+            peer_body(
+                worker,
+                r,
+                app,
+                network,
+                NameFormat {
+                    include: true,
+                    details,
+                    possible,
+                },
+                store,
+            )
+            .map_err(Into::into)
+        }),
         Request::Graph {
             start,
             end,
@@ -494,6 +588,23 @@ pub fn dispatch(
         Ok(body) => frame(0, &body, RESPONSE_MAX),
         Err(_) => frame(1, &[], RESPONSE_MAX),
     }
+}
+
+pub(crate) fn dispatch_dns_settings(
+    store: Option<&crate::dns_store::Store>,
+    req: &Request,
+) -> Option<io::Result<Vec<u8>>> {
+    let result = match *req {
+        Request::DnsGet => store.ok_or_else(invalid).and_then(|s| s.get()),
+        Request::DnsSet { expected, desired } => store
+            .ok_or_else(invalid)
+            .and_then(|s| s.set(expected, desired)),
+        _ => return None,
+    };
+    Some(match result {
+        Ok(p) => frame(0, &p.encode(), RESPONSE_MAX),
+        Err(_) => frame(1, &[], RESPONSE_MAX),
+    })
 }
 
 // These two commands are only admitted by the authenticated installed

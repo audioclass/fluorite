@@ -503,6 +503,8 @@ pub fn data_directory(service: &str) -> io::Result<PathBuf> {
         "timeline.sqlite-shm",
         "trace-owner.bin",
         "last-error.txt",
+        "dns-state.txt",
+        "dns-state.tmp",
     ] {
         let path = data.join(name);
         match not_reparse(&path) {

@@ -6,6 +6,7 @@ mod ask_prompt;
 mod ask_setup;
 mod connections;
 mod country_view;
+mod dns_lookup;
 mod geo;
 mod geo_map;
 mod gl_probe;
@@ -2190,6 +2191,7 @@ struct SettingReply {
     error: Option<String>,
 }
 struct SettingsView {
+    dns: dns_lookup::SettingsView,
     current: Option<i64>,
     desired: i64,
     confirm: bool,
@@ -2253,6 +2255,7 @@ impl SettingsView {
             (Some(tx), Some(or))
         };
         let mut v = Self {
+            dns: dns_lookup::SettingsView::new(demo),
             current: demo.then_some(model::YEAR),
             desired: model::YEAR,
             confirm: false,
@@ -2289,38 +2292,79 @@ impl SettingsView {
         ui.label(RichText::new("Settings").size(30.0).strong());
         ui.label(muted("Local-only, no telemetry or subscription."));
         ui.add_space(18.0);
-        panel().show(ui,|ui|{
+        panel().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.heading("History");
-            ui.label(muted("Keep as much history as you need. Resolution tiers remain fixed; shorter retention reduces the amount stored."));
-            ui.add_space(10.);
-            if let Some(current)=self.current{
-                ui.label(text(format!("Current retention: {}",retention_label(current))).strong());
-                ui.add_enabled_ui(!self.busy&&!self.demo,|ui|{
-                    let before=self.desired;
-                    egui::ComboBox::from_id_salt("retention-policy").selected_text(retention_label(self.desired)).show_ui(ui,|ui|{
-                        for n in [3600,86400,7*86400,30*86400,90*86400,180*86400,model::YEAR]{
-                            ui.selectable_value(&mut self.desired,n,retention_label(n));
+            if let Some(current) = self.current {
+                ui.add_enabled_ui(!self.busy && !self.demo, |ui| {
+                    let before = self.desired;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(muted("Keep traffic for"));
+                        egui::ComboBox::from_id_salt("retention-policy")
+                            .selected_text(retention_label(self.desired))
+                            .show_ui(ui, |ui| {
+                                for n in [
+                                    3600,
+                                    86400,
+                                    7 * 86400,
+                                    30 * 86400,
+                                    90 * 86400,
+                                    180 * 86400,
+                                    model::YEAR,
+                                ] {
+                                    ui.selectable_value(&mut self.desired, n, retention_label(n));
+                                }
+                            });
+                        if before != self.desired {
+                            self.confirm = false;
+                        }
+                        if ui
+                            .add_enabled(
+                                self.desired != current
+                                    && (self.desired >= current || self.confirm),
+                                egui::Button::new("Apply retention"),
+                            )
+                            .clicked()
+                        {
+                            self.send(SettingJob::Apply {
+                                expected: current,
+                                desired: self.desired,
+                            });
+                        }
+                        if ui.button("Refresh").clicked() {
+                            self.send(SettingJob::Read);
                         }
                     });
-                    if before!=self.desired{self.confirm=false;}
-                    if self.desired<current{
-                        ui.label(RichText::new("Older history will be permanently removed. Increasing retention later will not restore it.").color(AMBER));
-                        ui.checkbox(&mut self.confirm,"I understand older history will be deleted");
-                    }
-                    if ui.add_enabled(self.desired!=current&&(self.desired>=current||self.confirm),egui::Button::new("Apply retention")).clicked(){
-                        self.send(SettingJob::Apply{expected:current,desired:self.desired});
+                    if self.desired < current {
+                        ui.label(
+                            RichText::new("Older history will be permanently removed.")
+                                .color(AMBER),
+                        );
+                        ui.checkbox(
+                            &mut self.confirm,
+                            "I understand older history will be deleted",
+                        );
                     }
                 });
-            }else{
-                ui.label(muted("Retention is unavailable. Refresh when the collector is running."));
+            } else {
+                ui.label(muted("Retention unavailable."));
+                if ui
+                    .add_enabled(!self.busy && !self.demo, egui::Button::new("Refresh"))
+                    .clicked()
+                {
+                    self.send(SettingJob::Read);
+                }
             }
-            if self.demo{ui.label(muted("Demo only. No settings are changed."));}
-            if self.busy{ui.horizontal(|ui|{ui.spinner();ui.label(muted("Checking history settings..."));});}
-            if let Some(e)=&self.error{ui.label(RichText::new(e).color(AMBER));}
-            if ui.add_enabled(!self.busy&&!self.demo,egui::Button::new("Refresh")).clicked(){self.send(SettingJob::Read);}
-            ui.add_space(10.);
-            ui.label(muted("1-second samples for 1 hour; 5-second samples for 24 hours; minute samples for 30 days; hourly samples for up to 1 year. Disk and row limits also apply."));
+            if self.busy {
+                ui.spinner();
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
+            }
+            if let Some(e) = &self.error {
+                ui.label(RichText::new(e).color(AMBER));
+            }
         });
+        ui.add_space(12.0);
+        self.dns.ui(ui);
     }
 }
 

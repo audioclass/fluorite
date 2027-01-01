@@ -331,7 +331,7 @@ pub(crate) fn firewall_serve(
 
 impl LivePipe {
     pub fn start(name: String, reader: Reader) -> io::Result<Self> {
-        Self::start_with(name, reader, own_sid()?, None, None)
+        Self::start_with(name, reader, own_sid()?, None, None, None)
     }
     pub fn start_service(
         name: String,
@@ -339,8 +339,16 @@ impl LivePipe {
         operator: String,
         service_sid: String,
         settings: fluorite_history::timeline::worker::Settings,
+        dns_store: Arc<crate::dns_store::Store>,
     ) -> io::Result<Self> {
-        Self::start_with(name, reader, operator, Some(service_sid), Some(settings))
+        Self::start_with(
+            name,
+            reader,
+            operator,
+            Some(service_sid),
+            Some(settings),
+            Some(dns_store),
+        )
     }
     fn start_with(
         name: String,
@@ -348,6 +356,7 @@ impl LivePipe {
         allowed: String,
         owner: Option<String>,
         settings: Option<fluorite_history::timeline::worker::Settings>,
+        dns_store: Option<Arc<crate::dns_store::Store>>,
     ) -> io::Result<Self> {
         let shared = Arc::new(Mutex::new(Published::default()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -387,6 +396,11 @@ impl LivePipe {
                         if stopping.load(Ordering::Acquire) {
                             return Err(io::Error::other("Publisher stopping"));
                         }
+                        if let Some(reply) =
+                            protocol::dispatch_dns_settings(dns_store.as_deref(), &req)
+                        {
+                            return reply;
+                        }
                         if let Some(reply) = protocol::dispatch_settings(settings.as_ref(), &req) {
                             return reply;
                         }
@@ -421,12 +435,13 @@ impl LivePipe {
                                 None => protocol::frame(1, &[], protocol::RESPONSE_MAX)?,
                             }
                         } else {
-                            protocol::dispatch(
+                            protocol::dispatch_with_dns(
                                 &reader,
                                 snapshot.as_deref(),
                                 last_end,
                                 unavailable,
                                 req,
+                                dns_store.as_deref(),
                             )?
                         };
                         if snapshots

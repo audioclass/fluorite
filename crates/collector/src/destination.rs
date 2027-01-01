@@ -63,6 +63,7 @@ pub struct Recent {
     first: Option<i64>,
     end: i64,
     cap: usize,
+    dns_generation: u64,
 }
 impl Default for Recent {
     fn default() -> Self {
@@ -71,6 +72,7 @@ impl Default for Recent {
             first: None,
             end: 0,
             cap: PER_MINUTE,
+            dns_generation: 0,
         }
     }
 }
@@ -145,6 +147,13 @@ impl Recent {
                     .merge(proof);
             }
         }
+    }
+    pub(crate) fn dns_generation(&self) -> u64 {
+        self.dns_generation
+    }
+    pub(crate) fn set_dns_generation(&mut self, generation: u64) {
+        self.clear_dns();
+        self.dns_generation = generation;
     }
     pub(crate) fn clear_dns(&mut self) {
         for m in &mut self.minutes {

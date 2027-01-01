@@ -37,13 +37,15 @@ const FILES: [&str; 3] = [
     "fluorite-tray.exe",
 ];
 const SQLITE_SCRATCH: &str = "sqlite-scratch";
-const HISTORY: [&str; 6] = [
+const HISTORY: [&str; 8] = [
     "last-error.txt",
     "owner.lock",
     "timeline.sqlite",
     "timeline.sqlite-shm",
     "timeline.sqlite-wal",
     "trace-owner.bin",
+    "dns-state.txt",
+    "dns-state.tmp",
 ];
 type Result<T> = io::Result<T>;
 fn err(s: impl Into<String>) -> io::Error {

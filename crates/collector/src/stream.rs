@@ -103,7 +103,7 @@ impl Clock {
 }
 pub(crate) enum Event {
     Net(Net),
-    Dns(Box<crate::dns::Answer>),
+    Dns(Box<crate::dns::Answer>, u64),
     Classic(Transition),
     Modern(Transition),
     Begin {
@@ -154,8 +154,14 @@ impl Ingress {
         }
     }
     pub(crate) fn dns(&mut self, record: &EVENT_RECORD) {
-        if let Some(answer) = crate::dns::decode(record)
-            && self.tx.try_send(Event::Dns(Box::new(answer))).is_err()
+        let generation = crate::dns::GENERATION.load(Ordering::Acquire);
+        if crate::dns::ENABLED.load(Ordering::Acquire)
+            && let Some(answer) = crate::dns::decode(record)
+            && generation == crate::dns::GENERATION.load(Ordering::Acquire)
+            && self
+                .tx
+                .try_send(Event::Dns(Box::new(answer), generation))
+                .is_err()
         {
             self.dns_loss.store(true, Ordering::Release);
         }
@@ -814,6 +820,9 @@ fn aggregate_owned(
     if service.is_some() {
         model.classifier = Some(crate::country_classifier::CountryClassifier::default());
     }
+    let dns_store = service.map(|c| c.dns_store.clone());
+    let mut dns_generation = dns_store.as_ref().map_or(0, |s| s.generation());
+    model.recent.set_dns_generation(dns_generation);
     let mut history = History::new(owner)?;
     let interface = if let Some(c) = service {
         Some(crate::pipe::LivePipe::start_service(
@@ -822,6 +831,7 @@ fn aggregate_owned(
             c.operator.clone(),
             c.sid.clone(),
             history.worker.settings()?,
+            dns_store.clone().expect("service DNS store"),
         )?)
     } else if live {
         Some(crate::pipe::LivePipe::start(
@@ -845,6 +855,14 @@ fn aggregate_owned(
     let mut begun = false;
     let (end, complete_before, healthy) = loop {
         let incoming = rx.recv_timeout(Duration::from_millis(50));
+        if let Some(store) = &dns_store {
+            let generation = store.generation();
+            if generation != dns_generation {
+                dns_generation = generation;
+                model.dns = crate::dns::RecentDns::default();
+                model.recent.set_dns_generation(generation);
+            }
+        }
         let poll_due = last_poll.elapsed() >= Duration::from_millis(200);
         if begun && (poll_due || matches!(&incoming, Ok(Event::Health { .. } | Event::End { .. })))
         {
@@ -921,7 +939,13 @@ fn aggregate_owned(
                     return Err(error.into());
                 }
             }
-            Ok(Event::Dns(answer)) => {
+            Ok(Event::Dns(answer, event_generation)) => {
+                if let Some(store) = &dns_store {
+                    if !store.enabled() || event_generation != dns_generation {
+                        continue;
+                    }
+                    store.record(&answer, clock.second(answer.at), dns_generation);
+                }
                 if clock.second(answer.at) < model.next {
                     model.dns.clear_on_loss(last_clock.anchor, clock.freq);
                     model.recent.clear_dns();

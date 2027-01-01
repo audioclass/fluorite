@@ -10,6 +10,7 @@ mod country_classifier;
 mod destination;
 #[cfg(windows)]
 mod dns;
+mod dns_store;
 #[cfg(windows)]
 mod etw;
 #[cfg(windows)]
